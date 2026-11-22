@@ -43,6 +43,25 @@ final class PromptChipCoverageTests: XCTestCase {
             ["Distance", "Angle", "Trim", "Method", "Multiple", "Polyline"])
     }
 
+    func testCircleOffersKeywordChipsAtRest() {
+        XCTAssertEqual(
+            CircleCommand().commandTextOptions(for: "").map(\.value),
+            ["3P", "2P", "T"])
+        XCTAssertEqual(
+            CircleCommand().commandTextOptions(for: "d").map(\.value), [])
+    }
+
+    func testPlineLineModeOffersChipsAtRest() {
+        XCTAssertEqual(
+            PolylineCommand().commandTextOptions(for: "").map(\.value),
+            ["A", "H", "L", "U", "W"])
+    }
+
+    func testArcStartOffersCenterChip() {
+        XCTAssertEqual(
+            ArcCommand().commandTextOptions(for: "").map(\.value), ["C"])
+    }
+
     func testSelectSimilarOffersSettingsGateway() {
         XCTAssertEqual(
             SelectSimilarCommand().commandTextOptions(for: "").map(\.value),

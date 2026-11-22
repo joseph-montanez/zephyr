@@ -648,6 +648,7 @@ internal final class EngineInputHandler {
 
         let scancode = e.key.scancode
         var routedEnterToFeatureCommand = false
+        var routedTabToFeatureCommand = false
 
         // ── Unified Escape cascade ──
         // Escape always means "give me a clean state". The cascade walks the
@@ -667,6 +668,34 @@ internal final class EngineInputHandler {
            !engine.interaction.tableCellEditorActive,
            let featureCmd = engine.commandProcessor.activeFeatureCommand {
             routedEnterToFeatureCommand = true
+            let result = featureCmd.handleKeyDown(
+                scancode: scancode,
+                engine: engine,
+                processor: engine.commandProcessor)
+            switch result {
+            case .finished:
+                engine.commandProcessor.finishFeatureCommand(engine: engine)
+                return
+            case .handled, .consumed:
+                return
+            case .continue:
+                break
+            }
+        }
+
+        // ── Tab: dynamic-input field cycling (distance <-> angle) ──
+        // Same hoist as Enter: ImGui may already own the Tab keypress
+        // (handledByImGui), which would otherwise swallow the field switch
+        // entirely. Plain Tab only — Ctrl+Tab still cycles drawing tabs
+        // below; command-line Tab still completes an option (that path
+        // requires commandLineActive, which excludes this hoist).
+        if scancode == SDL_SCANCODE_TAB,
+           (UInt32(e.key.mod) & SDL_KMOD_CTRL) == 0,
+           !engine.commandProcessor.commandLineActive,
+           !engine.textManager.isEditorActive,
+           !engine.interaction.tableCellEditorActive,
+           let featureCmd = engine.commandProcessor.activeFeatureCommand {
+            routedTabToFeatureCommand = true
             let result = featureCmd.handleKeyDown(
                 scancode: scancode,
                 engine: engine,
@@ -887,7 +916,7 @@ internal final class EngineInputHandler {
                 // ── Bare key handling (no Ctrl/Cmd held) ──
                 // When a feature command is active, route ALL keys to it first.
                 // If it returns .handled or .finished, stop — don't run global behavior.
-                if !routedEnterToFeatureCommand,
+                if !routedEnterToFeatureCommand, !routedTabToFeatureCommand,
                    let featureCmd = engine.commandProcessor.activeFeatureCommand {
                     let result = featureCmd.handleKeyDown(
                         scancode: scancode, engine: engine,
@@ -977,21 +1006,29 @@ internal final class EngineInputHandler {
                         appendDistanceChar(".")
                     }
                 default:
-                    // No feature command active — typing a letter opens the command line.
-                    // Also allow during MOVE with refPoint for direct distance entry.
+                    // Typing a letter opens the command line. While a feature
+                    // command is active, the command decides the seed (its
+                    // keyword phases only), so a letter never acts alone —
+                    // Enter/Space or a chip click submits it.
                     let canOpenCommandLine = engine.commandProcessor.activeCommand == nil
                         || (engine.commandProcessor.activeCommand == "MOVE" && engine.commandProcessor.commandRefPoint != nil)
                     if !engine.commandProcessor.commandLineActive
-                                && canOpenCommandLine
-                                && engine.commandProcessor.activeFeatureCommand == nil {
+                                && canOpenCommandLine {
                         let char = keycodeToChar(e.key.key)
-                        if !char.isEmpty {
-                            engine.commandProcessor.commandLineActive = true
-                            engine.commandProcessor.commandBuffer = char
-                            engine.commandProcessor.commandSelectionIndex = 0
-                            engine.commandProcessor._lastMatchInput = ""
-                            engine.commandProcessor._cachedMatches = []
-                        }
+                        let seed: String? = {
+                            guard !char.isEmpty else { return nil }
+                            if let featureCmd = engine.commandProcessor.activeFeatureCommand {
+                                return featureCmd.commandLineSeed(forLetter: char)
+                            }
+                            return char
+                        }()
+                        if let seed {
+                                engine.commandProcessor.commandLineActive = true
+                                engine.commandProcessor.commandBuffer = seed
+                                engine.commandProcessor.commandSelectionIndex = 0
+                                engine.commandProcessor._lastMatchInput = ""
+                                engine.commandProcessor._cachedMatches = []
+                            }
                     }
                 }
             }

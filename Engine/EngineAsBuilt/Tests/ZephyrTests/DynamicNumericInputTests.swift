@@ -119,4 +119,43 @@ final class DynamicNumericInputTests: XCTestCase {
         XCTAssertEqual(deg, 45)
         XCTAssertEqual(input.activeField, .distance)
     }
+
+    // MARK: - Effective point (shared preview/commit resolver)
+
+    func testEffectivePointClampsTypedDistance() {
+        var input = DynamicNumericInput()
+        _ = input.handleKey(SDL_SCANCODE_1)
+        _ = input.handleKey(SDL_SCANCODE_0)
+        let pt = input.effectivePoint(last: Vector3(x: 0, y: 0, z: 0), mouseWorldX: 3, mouseWorldY: 4)
+        XCTAssertEqual(pt.x, 0.6 * 10, accuracy: 1e-9)
+        XCTAssertEqual(pt.y, 0.8 * 10, accuracy: 1e-9)
+    }
+
+    func testEffectivePointTypedAngleWinsOverMouseDirection() {
+        var input = DynamicNumericInput()
+        _ = input.handleKey(SDL_SCANCODE_TAB) // angle field
+        _ = input.handleKey(SDL_SCANCODE_4)
+        _ = input.handleKey(SDL_SCANCODE_5)
+        _ = input.handleKey(SDL_SCANCODE_RETURN) // locks 45deg, back to distance
+        _ = input.handleKey(SDL_SCANCODE_1)
+        _ = input.handleKey(SDL_SCANCODE_0)
+        let pt = input.effectivePoint(last: Vector3(x: 0, y: 0, z: 0), mouseWorldX: 10, mouseWorldY: 0)
+        XCTAssertEqual(pt.x, 10 * cos(Double.pi / 4), accuracy: 1e-9)
+        XCTAssertEqual(pt.y, 10 * sin(Double.pi / 4), accuracy: 1e-9)
+    }
+
+    func testEffectivePointFallsBackToMouseWithoutInput() {
+        let input = DynamicNumericInput()
+        let pt = input.effectivePoint(last: Vector3(x: 1, y: 1, z: 0), mouseWorldX: 4, mouseWorldY: 5)
+        XCTAssertEqual(pt.x, 4, accuracy: 1e-9)
+        XCTAssertEqual(pt.y, 5, accuracy: 1e-9)
+    }
+
+    func testEffectivePointIgnoresPartialInput() {
+        var input = DynamicNumericInput()
+        _ = input.handleKey(SDL_SCANCODE_MINUS)
+        let pt = input.effectivePoint(last: Vector3(x: 0, y: 0, z: 0), mouseWorldX: 3, mouseWorldY: 4)
+        XCTAssertEqual(pt.x, 3, accuracy: 1e-9)
+        XCTAssertEqual(pt.y, 4, accuracy: 1e-9)
+    }
 }
