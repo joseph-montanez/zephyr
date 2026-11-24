@@ -468,6 +468,7 @@ public struct CommandDescriptor: Sendable {
         CommandDescriptor(canonicalName: "THEME",      aliases: [], category: .settings, syntax: "[Dark/Light/Latte/Frappe/Macchiato/Mocha/Candy/Galaxy/Next/?]", description: "Choose the UI theme at a sub-prompt (bare THEME opens it; DARKMODE/LIGHTMODE are direct)"),
         CommandDescriptor(canonicalName: "DARKMODE",   aliases: [], category: .settings, syntax: "", description: "Switch to the dark UI theme"),
         CommandDescriptor(canonicalName: "LIGHTMODE",  aliases: [], category: .settings, syntax: "", description: "Switch to the light UI theme"),
+        CommandDescriptor(canonicalName: "SETUP",      aliases: [], category: .settings, syntax: "", description: "Re-open the Welcome to Zephyr setup (theme, workspace layout, DWG)"),
         CommandDescriptor(canonicalName: "FPS",        aliases: [],                        category: .settings, syntax: "", description: "Toggle FPS counter in the title bar"),
         CommandDescriptor(canonicalName: "AUTOCONTRAST", aliases: ["CONTRAST", "TRUECOLORCONTRAST"], category: .settings, syntax: "[ON|OFF]", description: "Toggle auto-contrast clamping for 24-bit TrueColors and gradients"),
         CommandDescriptor(canonicalName: "SET-BACKGROUND", aliases: ["SETBG", "BACKGROUND"], category: .settings, syntax: "<index|hex>", description: "Set viewport background color (ACI index 1-255 or hex RRGGBB)"),
@@ -2008,6 +2009,15 @@ public final class CADCommandProcessor {
             clearCommand()
         case "LIGHTMODE":
             engine?.ui.setTheme(AppTheme.light)
+            clearCommand()
+        // Re-open the first-run setup popup (theme, workspace layout,
+        // DWG intro). Clears both the persisted completion flag and the
+        // session dismissal so the popup shows on the next frame; the
+        // layout picker re-syncs to the current preset when it opens.
+        case "SETUP":
+            guard let eng = engine else { clearCommand(); return }
+            eng.ui.hasCompletedSetup = false
+            eng.ui.setupDismissedThisSession = false
             clearCommand()
         case "LANGUAGE", "LANG", "UILANGUAGE", "FONTLANG":
             if !_inPendingCompletion {

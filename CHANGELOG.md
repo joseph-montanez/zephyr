@@ -19,6 +19,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **MCP server for AI driving** - lets AI tools inspect and drive the app, now with headless open (`open_drawing`) on the same import path as the Open dialog.
 - **Native dimensions from Lisp** - create dimensions from Lisp with matching export.
 - **Background document loading** - large drawings open without freezing the app: a placeholder tab appears immediately with progress in the tab bar and status bar, you can keep working in other tabs while it loads, and the tab switches over automatically when ready; ODA conversion runs off the main thread with cancel, timeout, and one-at-a-time serialization.
+- **Starter workspace layouts** - the first-run popup offers Full (ribbon on top, Layers + Properties tabbed on the left, Blocks on the right, nav control), Semi (ribbon + nav), and Blank (file tabs only) presets with a one-shot dock arrangement; Full and Semi turn the background grid on, and the choice is saved with the settings.
 
 ### New Commands
 - **MVIEW options** - `MVIEW NEW` for interactive two-corner creation, plus `LOCK`, `UNLOCK`, `MOVE <id> <x,y>`, and `DELETE`; the viewport list reports lock state.
@@ -39,6 +40,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **PEDIT (`PE`)** - edit polylines: open/close, join, width, taper, reverse, vertex editing (move/insert/delete/break/straighten/tangent/widths), fit/spline smoothing with decurve, and linetype generation; works noun-verb on pickfirst selections and single/multiple targets, scriptable via `(command "PEDIT" ...)`, and honors `PEDITACCEPT`/`SPLINETYPE`.
 - **OVERKILL / -OVERKILL** - delete duplicate objects: removes exact duplicates, merges overlapping and end-to-end collinear lines and arcs, cleans zero-length and arc-over-circle geometry, and deletes standalone lines covered by polylines; tolerance plus ignore-property and polyline options, locked/frozen/hidden layers and associative objects protected, one undo entry; `-OVERKILL` applies without confirming for scripts.
 - **REGION (`REG`) / UNION (`UNI`) / SUBTRACT (`SU`) / INTERSECT (`IN`) / MASSPROP** - 2D region modeling: convert closed loops to regions, boolean union/subtract/intersect with holes, disjoint islands, and coplanar/region-only enforcement in one undo entry each; mass properties (area, perimeter, centroid, UCS-gated inertia suite) with optional `.mpr` file output.
+- **SETUP** - re-open the Welcome to Zephyr setup (theme, workspace layout, DWG) to switch starter presets after onboarding.
 
 ### Improvements
 - **Fit/Aligned text** - spans its two points.

@@ -107,6 +107,27 @@ final class UserSettingsTests: XCTestCase {
         XCTAssertNotNil(decoded.windowPanelLayouts[WindowSlotID.main.key])
     }
 
+    func testLegacyFileDecodesNilStarterLayout() throws {
+        let settings = try JSONDecoder().decode(
+            UserSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(settings.starterLayout)
+    }
+
+    func testStarterLayoutRoundTrip() throws {
+        var settings = UserSettings.default
+        settings.starterLayout = StarterLayout.full.rawValue
+        let decoded = try JSONDecoder().decode(
+            UserSettings.self, from: try JSONEncoder().encode(settings))
+        XCTAssertEqual(decoded.starterLayout, "full")
+    }
+
+    func testCaptureSnapshotsStarterLayout() {
+        let ui = EngineUIManager()
+        ui.applyStarterLayout(.semi)
+        let captured = UserSettings.capture(ui: ui)
+        XCTAssertEqual(captured.starterLayout, "semi")
+    }
+
     func testCaptureSnapshotsPerSlotLayouts() {
         let ui = EngineUIManager()
         ui.frameSlot = .main

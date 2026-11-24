@@ -26,8 +26,11 @@ struct AppUI {
     private static var _tabClosePendingID: UUID?
     private static var _tabClosePopupRequested = false
     private static var _windowClosePending = false
-    private static var _setupDismissedThisSession = false
     private static var _setupOdaInstalled: Bool?
+    /// Pending layout pick. Nil means "sync from the engine on open", so
+    /// re-opening the popup (SETUP command) pre-selects the current
+    /// preset instead of resetting to Full.
+    private static var _setupStarterLayout: StarterLayout?
 
     static func requestTabCloseConfirmation(tabID: UUID) {
         _tabClosePendingID = tabID
@@ -127,6 +130,7 @@ struct AppUI {
             Int32(ImGuiWindowFlags_NoBackground.rawValue)
 
         var open = true
+        var mainDockID: ImGuiID = 0
         if igBegin("MainWorkspace", &open, hostFlags) {
             // AutoHideTabBar: a node holding a single window shows no
             // tab bar (no solo "Ribbon"/"Layers" tab strip eating a
@@ -135,13 +139,20 @@ struct AppUI {
             let dockFlags = Int32(
                 ImGuiDockNodeFlags_PassthruCentralNode.rawValue)
                 | Int32(ImGuiDockNodeFlags_AutoHideTabBar.rawValue)
-            igDockSpace(
+            mainDockID = igDockSpace(
                 igGetID_Str("MainDockSpace"), ImVec2(x: 0, y: 0),
                 dockFlags, nil)
         }
         igEnd()
 
         ImGuiPopStyleVar(3)
+
+        // One-shot starter-layout dock rebuild (first-run preset). Armed
+        // by applyStarterLayout; a no-op unless a rebuild is pending.
+        if !isFloat {
+            WorkspaceDockLayout.applyIfPending(
+                engine: engine, dockID: mainDockID, width: dw, height: workH)
+        }
 
         // 0. Custom Top Chrome (window header) — main window only.
         if !isFloat && AppLayout.topChromeHeight > 0 {
@@ -482,14 +493,19 @@ struct AppUI {
     }
 
     private static func renderSetupIfNeeded(engine: PhrostEngine, dw: Float) {
-        guard !engine.ui.hasCompletedSetup, !_setupDismissedThisSession else { return }
+        guard !engine.ui.hasCompletedSetup,
+              !engine.ui.setupDismissedThisSession else { return }
+        if _setupStarterLayout == nil {
+            _setupStarterLayout = engine.ui.starterLayout ?? .full
+        }
+        let selectedLayout = _setupStarterLayout ?? .full
         if _setupOdaInstalled == nil {
             _setupOdaInstalled = ODADWGConverter.locateConverter() != nil
         }
         let popupID = "Welcome to Zephyr##Setup"
         ImGuiOpenPopup(popupID, Int32(ImGuiPopupFlags_None.rawValue))
         prepareAutoSizedModal(
-            preferredWidth: 480, minimumHeight: 330,
+            preferredWidth: 520, minimumHeight: 560,
             displayWidth: dw, engine: engine)
         let flags = Int32(ImGuiWindowFlags_NoCollapse.rawValue)
             | Int32(ImGuiWindowFlags_NoSavedSettings.rawValue)
@@ -497,7 +513,8 @@ struct AppUI {
         guard ImGuiBeginPopupModal(popupID, &open, flags) else { return }
         defer { ImGuiEndPopup() }
         if !open {
-            _setupDismissedThisSession = true
+            engine.ui.setupDismissedThisSession = true
+            _setupStarterLayout = nil
             return
         }
 
@@ -521,6 +538,28 @@ struct AppUI {
         ImGuiSeparator()
         ImGuiSpacing()
 
+        ImGuiTextV("Workspace Layout")
+        let allStarterLayouts = StarterLayout.allCases
+        for (idx, layout) in allStarterLayouts.enumerated() {
+            if ImGuiRadioButton(
+                layout.displayName, selectedLayout == layout) {
+                _setupStarterLayout = layout
+            }
+            if (idx + 1) % 3 != 0 && idx < allStarterLayouts.count - 1 {
+                ImGuiSameLine(0, 12)
+            }
+        }
+        ImGuiSpacing()
+        renderStarterThumbnails(
+            theme: engine.ui.theme, selected: selectedLayout)
+        ImGuiSpacing()
+        ImGuiTextWrappedV(selectedLayout.blurb)
+        ImGuiTextWrappedV("Applying a layout arranges these panels now. Drag panels anywhere afterwards — your arrangement is saved automatically.")
+        ImGuiTextWrappedV("You can re-open this setup any time with the SETUP command.")
+        ImGuiSpacing()
+        ImGuiSeparator()
+        ImGuiSpacing()
+
         ImGuiTextV("DWG Files")
         if _setupOdaInstalled == true {
             ImGuiTextWrappedV("ODA FileConverter is installed. DWG files will open and save directly.")
@@ -539,7 +578,8 @@ struct AppUI {
         ImGuiSpacing()
 
         if igButton("Remind Me Later", ImVec2(x: 0, y: 0)) {
-            _setupDismissedThisSession = true
+            engine.ui.setupDismissedThisSession = true
+            _setupStarterLayout = nil
             ImGuiCloseCurrentPopup()
             return
         }
@@ -550,9 +590,111 @@ struct AppUI {
         }
     }
 
+    /// Schematic thumbnails for the starter-layout picker: one small
+    /// workspace sketch per preset. Clicking a sketch selects it, same as
+    /// the radio buttons. Pure illustration — the preset policy owns what
+    /// each choice actually applies.
+    private static func renderStarterThumbnails(
+        theme: AppTheme, selected: StarterLayout
+    ) {
+        let thumbW: Float = 132
+        let thumbH: Float = 86
+        for (idx, layout) in StarterLayout.allCases.enumerated() {
+            if idx > 0 {
+                ImGuiSameLine(0, 12)
+            }
+            if igInvisibleButton(
+                "##starter-\(layout.rawValue)",
+                ImVec2(x: thumbW, y: thumbH), 0) {
+                _setupStarterLayout = layout
+            }
+            let hovered = ImGuiIsItemHovered(0)
+            let min = ImGuiGetItemRectMin()
+            let max = ImGuiGetItemRectMax()
+            let drawList = ImGuiGetWindowDrawList()
+            ImDrawListAddRectFilled(
+                drawList, min, max,
+                igGetColorU32_Vec4(theme.panelBgDim), 4, 0)
+            drawStarterGlyph(
+                layout: layout, min: min, thumbW: thumbW, thumbH: thumbH,
+                theme: theme, drawList: drawList)
+            let outline = layout == selected
+                ? theme.brandGold
+                : (hovered ? theme.textDim : theme.border)
+            let thickness: Float = layout == selected ? 2.0 : 1.0
+            ImDrawListAddRect(
+                drawList, min, max,
+                igGetColorU32_Vec4(outline), 4, thickness, 0)
+        }
+    }
+
+    /// Draws the preset's panel arrangement into a thumbnail rect: top bar
+    /// for the ribbon, side blocks for docked panels, a marker for the
+    /// radial nav, a tab strip for the file tabs.
+    private static func drawStarterGlyph(
+        layout: StarterLayout,
+        min: ImVec2,
+        thumbW: Float,
+        thumbH: Float,
+        theme: AppTheme,
+        drawList: UnsafeMutablePointer<ImDrawList>?
+    ) {
+        let mx = min.x
+        let my = min.y
+        let bar = igGetColorU32_Vec4(theme.buttonBg)
+        let side = igGetColorU32_Vec4(theme.tabBarBg)
+        let faint = igGetColorU32_Vec4(theme.textDim)
+        // File-tab strip along the top of the canvas area.
+        func tabStrip(y: Float) {
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + 5, y: y),
+                ImVec2(x: mx + 58, y: y + 9), side, 2, 0)
+        }
+        switch layout {
+        case .full:
+            // Ribbon bar across the top.
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + 5, y: my + 5),
+                ImVec2(x: mx + thumbW - 5, y: my + 18), bar, 2, 0)
+            tabStrip(y: my + 22)
+            // Left panel with a tab divider (Layers + Properties tabbed).
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + 5, y: my + 35),
+                ImVec2(x: mx + 33, y: my + thumbH - 5), side, 2, 0)
+            ImDrawListAddLine(
+                drawList, ImVec2(x: mx + 5, y: my + 43),
+                ImVec2(x: mx + 33, y: my + 43), faint, 1.0)
+            // Right panel (Blocks).
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + thumbW - 33, y: my + 35),
+                ImVec2(x: mx + thumbW - 5, y: my + thumbH - 5), side, 2, 0)
+            // Nav marker, bottom-right of the canvas.
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + thumbW - 24, y: my + thumbH - 19),
+                ImVec2(x: mx + thumbW - 14, y: my + thumbH - 9), faint, 2, 0)
+        case .semi:
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + 5, y: my + 5),
+                ImVec2(x: mx + thumbW - 5, y: my + 18), bar, 2, 0)
+            tabStrip(y: my + 22)
+            ImDrawListAddRectFilled(
+                drawList, ImVec2(x: mx + thumbW - 24, y: my + thumbH - 19),
+                ImVec2(x: mx + thumbW - 14, y: my + thumbH - 9), faint, 2, 0)
+        case .blank:
+            tabStrip(y: my + 5)
+        }
+    }
+
     private static func completeSetup(engine: PhrostEngine) {
+        let preset = _setupStarterLayout ?? .full
+        engine.ui.applyStarterLayout(preset)
+        if let gridVisible = StarterLayoutPolicy.gridVisible(for: preset) {
+            engine.snap.gridVisible = gridVisible
+            engine.commandProcessor.synchronizeToggleSysvars(engine: engine)
+        }
         engine.ui.hasCompletedSetup = true
-        _setupDismissedThisSession = true
+        engine.ui.setupDismissedThisSession = true
+        _setupStarterLayout = nil
         let regs = engine.commandProcessor.plotRegistrySnapshot()
         UserSettings.capture(ui: engine.ui, plotOffset: regs.0, paperUpdate: regs.1,
                              plotRotMode: regs.2,

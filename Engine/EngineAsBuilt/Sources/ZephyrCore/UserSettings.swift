@@ -36,6 +36,9 @@ public struct UserSettings: Codable, Sendable {
     public var ribbonMode: String
     /// Title of the active ribbon tab; nil until the user picks one.
     public var activeRibbonTab: String?
+    /// Last applied onboarding preset ("full" / "semi" / "blank").
+    /// A record only — the flags and imgui.ini stay the source of truth.
+    public var starterLayout: String?
 
     // MARK: - First-run setup
     /// Whether the welcome/setup popup was completed. Pre-flag settings
@@ -111,6 +114,7 @@ public struct UserSettings: Codable, Sendable {
         ribbonVisible: Bool = true,
         ribbonMode: String = "full",
         activeRibbonTab: String? = nil,
+        starterLayout: String? = nil,
         xrefPanelVisible: Bool = false,
         sheetSetManagerActive: Bool = false,
         xrefRefPathType: Int = 1,
@@ -158,6 +162,7 @@ public struct UserSettings: Codable, Sendable {
         self.ribbonVisible = ribbonVisible
         self.ribbonMode = ribbonMode
         self.activeRibbonTab = activeRibbonTab
+        self.starterLayout = starterLayout
         self.xrefPanelVisible = xrefPanelVisible
         self.sheetSetManagerActive = sheetSetManagerActive
         self.xrefRefPathType = xrefRefPathType
@@ -238,6 +243,7 @@ public struct UserSettings: Codable, Sendable {
         ribbonMode = try box.decodeIfPresent(String.self, forKey: .ribbonMode)
             ?? fallback.ribbonMode
         activeRibbonTab = try box.decodeIfPresent(String.self, forKey: .activeRibbonTab)
+        starterLayout = try box.decodeIfPresent(String.self, forKey: .starterLayout)
         xrefPanelVisible = try box.decodeIfPresent(Bool.self, forKey: .xrefPanelVisible)
             ?? fallback.xrefPanelVisible
         sheetSetManagerActive = try box.decodeIfPresent(Bool.self, forKey: .sheetSetManagerActive)
@@ -346,6 +352,7 @@ public struct UserSettings: Codable, Sendable {
             ribbonVisible: ui.ribbonVisible,
             ribbonMode: ui.ribbonMode.rawValue,
             activeRibbonTab: ui.activeRibbonTab,
+            starterLayout: ui.starterLayout?.rawValue,
             xrefPanelVisible: mainLayout?.xrefPanelVisible ?? ui.xrefPanelVisible,
             sheetSetManagerActive: mainLayout?.sheetSetManagerActive ?? ui.sheetSetManagerActive,
             xrefRefPathType: ui.xrefRefPathType,

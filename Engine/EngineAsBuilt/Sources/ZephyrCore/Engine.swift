@@ -902,6 +902,9 @@ public final class PhrostEngine {
         self.ui.radialNavVisible = settings.radialNavVisible
         self.ui.ribbonVisible = settings.ribbonVisible
         self.ui.activeRibbonTab = settings.activeRibbonTab
+        if let raw = settings.starterLayout, let preset = StarterLayout(rawValue: raw) {
+            self.ui.starterLayout = preset
+        }
         if let mode = RibbonDisplayMode(rawValue: settings.ribbonMode) {
             self.ui.ribbonMode = mode
         }

@@ -609,6 +609,17 @@ public final class EngineUIManager {
         savedChromeForCleanScreen = nil
         cleanScreenActive = false
     }
+    // MARK: - Starter layout
+
+    /// Last applied onboarding preset. A record only — the flags and the
+    /// dock arrangement in imgui.ini are the source of truth after the user
+    /// customizes the workspace.
+    public var starterLayout: StarterLayout? = nil
+    /// Preset awaiting its one-shot dock rebuild, consumed by
+    /// `WorkspaceDockLayout` on the next main-window frame. Nil when there
+    /// is nothing to build (including `.blank`, which is visibility-only).
+    public var pendingStarterDockLayout: StarterLayout? = nil
+
     /// Ribbon presentation: classic menu bar, labels-only, or icons + labels.
     /// Cycled by the ribbon's own mode button; persisted as its raw value.
     public var ribbonMode: RibbonDisplayMode = .full
@@ -625,6 +636,12 @@ public final class EngineUIManager {
     /// Whether the first-run setup popup was completed. Loaded from
     /// settings at startup; the popup shows while this is false.
     public var hasCompletedSetup: Bool = false
+    /// Session-only dismissal of the setup popup ("Remind Me Later" / X).
+    /// Never persisted or captured: dismissing in one session does not
+    /// suppress the popup next launch while `hasCompletedSetup` is still
+    /// false. The SETUP command clears this (and `hasCompletedSetup`) to
+    /// re-show the popup.
+    public var setupDismissedThisSession: Bool = false
 
     public var layerMoveActive: Bool = false
     public var layerMoveSelectionIndex: Int = 0
