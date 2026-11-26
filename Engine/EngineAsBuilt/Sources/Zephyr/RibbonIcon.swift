@@ -26,8 +26,14 @@ enum RibbonIconPainter {
 
     /// Icon name -> draw routine. Must cover `RibbonIconNames.all`
     /// (asserted by `RibbonIconNamesTests`).
+    // Built once: this table backs every icon in the ribbon and
+    // every panel row, so a per-access rebuild here costs O(icons)
+    // dictionary constructions per frame (measured in [FrameProfile]
+    // layers/blocks buckets).
+    private static var _painterCache: [String: Painter]?
     private static var painters: [String: Painter] {
-        [
+        if let cached = _painterCache { return cached }
+        let table: [String: Painter] = [
             // Draw
             "line": line,
             "polyline": polyline,
@@ -119,6 +125,8 @@ enum RibbonIconPainter {
             "chevron-down": chevronDown,
             "pin": pinIcon,
         ]
+        _painterCache = table
+        return table
     }
 
     /// Draws `name` into `rect`. Unknown names fall back to a letter box.

@@ -405,6 +405,11 @@ public final class PhrostEngine {
     internal var _frameTimingPrimMs: Double = 0
     internal var _frameTimingImGuiMs: Double = 0
 
+    // Phase 0 instrumentation: per-window main-thread cost breakdown.
+    // Accumulated every frame, printed and reset with the frame-timing
+    // window. See FrameProfile.swift for bucket/counter semantics.
+    internal var _frameProfile = FrameProfile()
+
     // Render-activity counters, printed and reset with the frame-timing
     // window. Distinguish a too-big static buffer (GPU-bound submit) from
     // a rebuild storm (sync rebuilds / async relaunches every frame).

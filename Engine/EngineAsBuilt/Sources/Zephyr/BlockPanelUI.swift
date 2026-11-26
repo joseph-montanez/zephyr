@@ -36,13 +36,45 @@ struct BlockPanelUI {
         var handle: UUID
         var name: String
         var count: Int
-        var preview: BlockPreview
+        var geometry: [CADPrimitive]
         var tags: [String]
+    }
+
+    /// Lazily built vector thumbnails for visible Current rows.
+    /// Keyed by block handle; cleared whenever the row key changes so
+    /// a geometry edit can never serve a stale thumbnail. A full
+    /// warmup pass builds nothing (rows measure with empty cells) —
+    /// only scrolled-into-view rows pay for BlockPreview.build.
+    private static var _previewCache: [UUID: (edit: UInt64, render: UInt64, preview: BlockPreview)] = [:]
+    private static var _previewCacheKey: (edit: UInt64, render: UInt64)?
+
+    private static func previewFor(
+        engine: PhrostEngine, doc: CADDocument, row: CurrentRow
+    ) -> BlockPreview {
+        let key = (doc.editRevision, doc.renderRevision)
+        if _previewCacheKey.map({ $0 != key }) ?? true {
+            _previewCacheKey = key
+            _previewCache.removeAll(keepingCapacity: true)
+        }
+        if let hit = _previewCache[row.handle], hit.edit == key.0, hit.render == key.1 {
+            return hit.preview
+        }
+        engine.profileCount(\.blockPreviewBuilds)
+        let preview = BlockPreview.build(geometry: row.geometry)
+        _previewCache[row.handle] = (key.0, key.1, preview)
+        return preview
     }
 
     private static var currentCache: (
         doc: ObjectIdentifier?, edit: UInt64, render: UInt64, rows: [CurrentRow]
     ) = (nil, 0, 0, [])
+    /// Virtualized Current-tab view: filtered rows plus measured heights.
+    /// Rebuilt when rows, search, or the width bucket change; text search
+    /// typing re-warms (one full pass) then scrolls smoothly again.
+    private static var _currentView: (
+        key: (ObjectIdentifier, UInt64, UInt64, String, Int),
+        rows: [CurrentRow], heights: [Float], bottoms: [Float], totalHeight: Float
+    )?
 
     /// Renders the block panel window.
     /// - Parameter engine: The engine instance for document access and command execution.
@@ -299,7 +331,7 @@ struct BlockPanelUI {
 
     // MARK: - Current tab
 
-    private static func currentRows(doc: CADDocument) -> [CurrentRow] {
+    private static func currentRows(engine: PhrostEngine, doc: CADDocument) -> [CurrentRow] {
         let key = (ObjectIdentifier(doc), doc.editRevision, doc.renderRevision)
         if currentCache.doc == key.0, currentCache.edit == key.1,
            currentCache.render == key.2 {
@@ -319,7 +351,7 @@ struct BlockPanelUI {
                     handle: block.handle,
                     name: block.name,
                     count: counts[block.handle] ?? 0,
-                    preview: BlockPreview.build(geometry: block.geometry),
+                    geometry: block.geometry,
                     tags: block.attributeDefinitions.map(\.key))
             }
             .sorted {
@@ -329,55 +361,110 @@ struct BlockPanelUI {
         return rows
     }
 
+    /// One Current-tab row. `preview` is nil during the height warmup
+    /// (empty cells measure identically; art never changes row height)
+    /// and the lazily built thumbnail on real frames.
+    private static func renderCurrentRowBody(
+        engine: PhrostEngine, doc: CADDocument,
+        row: CurrentRow, rowIdx: Int32, preview: BlockPreview?
+    ) {
+        ImGuiPushID(rowIdx)
+        previewCell(preview, size: 56)
+        ImGuiSameLine(0, 8)
+        ImGuiTextV("\(row.name) (\(row.count))")
+        if !row.tags.isEmpty {
+            ImGuiSameLine(0, 8)
+            ImGuiTextV("[\(row.tags.joined(separator: ", "))]")
+        }
+        PanelWidgets.flow(itemWidth: smallButtonWidth("Insert"), gap: 8)
+        if igSmallButton("Insert") {
+            beginInsert(
+                engine: engine,
+                source: .resident(name: row.name),
+                preview: preview,
+                record: refForCurrentBlock(name: row.name, engine: engine),
+                sessionName: engine.tabManager.activeFileURL == nil ? row.name : nil)
+        }
+        PanelWidgets.flow(itemWidth: smallButtonWidth("Edit"), gap: 4)
+        // Enter block editor — isolates this block's geometry for in-place editing.
+        if igSmallButton("Edit") {
+            engine.tabManager.enterBlockEditor(blockID: row.handle)
+            engine.cadSelection.clearSelection()
+        }
+        PanelWidgets.flow(itemWidth: smallButtonWidth("Export"), gap: 4)
+        // Write this definition to a DXF/DWG file: skips straight to
+        // the destination step (no source or base-point questions —
+        // block output is block-local at the origin).
+        if igSmallButton("Export") {
+            let cmd = WblockCommand(useFileDialog: true)
+            cmd.seedBlockExport(name: row.name)
+            engine.commandProcessor.activateFeatureCommand(cmd)
+        }
+        if let ref = refForCurrentBlock(name: row.name, engine: engine) {
+            PanelWidgets.flow(itemWidth: max(smallButtonWidth("Pin"), smallButtonWidth("Unpin")), gap: 4)
+            let star = isFavorite(engine: engine, ref: ref) ? "Unpin" : "Pin"
+            if igSmallButton(star) {
+                toggleFavorite(engine: engine, ref: ref)
+            }
+        }
+        ImGuiPopID()
+    }
+
     private static func renderCurrentTab(engine: PhrostEngine, doc: CADDocument) {
-        let rows = currentRows(doc: doc).filter { matchesSearch($0.name) }
+        let rows = currentRows(engine: engine, doc: doc).filter { matchesSearch($0.name) }
         if rows.isEmpty {
             ImGuiTextV("No blocks in this document.")
             return
         }
-        var rowIdx: Int32 = 0
-        for row in rows {
-            rowIdx &+= 1
-            ImGuiPushID(rowIdx)
-            previewCell(row.preview, size: 56)
-            ImGuiSameLine(0, 8)
-            ImGuiTextV("\(row.name) (\(row.count))")
-            if !row.tags.isEmpty {
-                ImGuiSameLine(0, 8)
-                ImGuiTextV("[\(row.tags.joined(separator: ", "))]")
+        // Virtualized Current rows with measured heights (button wrap
+        // makes heights width-dependent). Warmup renders everything once
+        // with empty preview cells (art lives in a fixed 56px cell, so
+        // heights match) and measures; steady frames render the scroll
+        // window only and build previews lazily for visible rows.
+        let widthBucket = Int(ImGuiGetContentRegionAvail().x / 16)
+        let searchKey = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let viewKey = (ObjectIdentifier(doc), doc.editRevision, doc.renderRevision, searchKey, widthBucket)
+        if _currentView.map({ $0.key != viewKey }) ?? true {
+            engine.profileCount(\.blockWarmups)
+            var heights: [Float] = []
+            heights.reserveCapacity(rows.count)
+            for (i, row) in rows.enumerated() {
+                engine.profileCount(\.blockRowsRendered)
+                let y0 = ImGuiGetCursorPosY()
+                renderCurrentRowBody(
+                    engine: engine, doc: doc, row: row,
+                    rowIdx: Int32(i + 1), preview: nil)
+                heights.append(max(1, ImGuiGetCursorPosY() - y0))
             }
-            PanelWidgets.flow(itemWidth: smallButtonWidth("Insert"), gap: 8)
-            if igSmallButton("Insert") {
-                beginInsert(
-                    engine: engine,
-                    source: .resident(name: row.name),
-                    preview: row.preview,
-                    record: refForCurrentBlock(name: row.name, engine: engine),
-                    sessionName: engine.tabManager.activeFileURL == nil ? row.name : nil)
+            var bottoms: [Float] = []
+            bottoms.reserveCapacity(rows.count)
+            var y: Float = 0
+            for h in heights {
+                y += h
+                bottoms.append(y)
             }
-            PanelWidgets.flow(itemWidth: smallButtonWidth("Edit"), gap: 4)
-            // Enter block editor — isolates this block's geometry for in-place editing.
-            if igSmallButton("Edit") {
-                engine.tabManager.enterBlockEditor(blockID: row.handle)
-                engine.cadSelection.clearSelection()
-            }
-            PanelWidgets.flow(itemWidth: smallButtonWidth("Export"), gap: 4)
-            // Write this definition to a DXF/DWG file: skips straight to
-            // the destination step (no source or base-point questions —
-            // block output is block-local at the origin).
-            if igSmallButton("Export") {
-                let cmd = WblockCommand(useFileDialog: true)
-                cmd.seedBlockExport(name: row.name)
-                engine.commandProcessor.activateFeatureCommand(cmd)
-            }
-            if let ref = refForCurrentBlock(name: row.name, engine: engine) {
-                PanelWidgets.flow(itemWidth: max(smallButtonWidth("Pin"), smallButtonWidth("Unpin")), gap: 4)
-                let star = isFavorite(engine: engine, ref: ref) ? "Unpin" : "Pin"
-                if igSmallButton(star) {
-                    toggleFavorite(engine: engine, ref: ref)
-                }
-            }
-            ImGuiPopID()
+            _currentView = (viewKey, rows, heights, bottoms, y)
+        }
+        let view = _currentView!
+        let window = ListVirtualization.visibleRange(
+            itemCount: view.rows.count,
+            itemBottom: { view.bottoms[$0] },
+            totalHeight: view.totalHeight,
+            scrollY: ImGuiGetScrollY(),
+            viewHeight: ImGuiGetWindowHeight())
+        if window.topSpacer > 0 {
+            ImGuiDummy(ImVec2(x: 0, y: window.topSpacer))
+        }
+        for i in window.first..<window.last {
+            engine.profileCount(\.blockRowsRendered)
+            let row = view.rows[i]
+            renderCurrentRowBody(
+                engine: engine, doc: doc, row: row,
+                rowIdx: Int32(i + 1),
+                preview: previewFor(engine: engine, doc: doc, row: row))
+        }
+        if window.bottomSpacer > 0 {
+            ImGuiDummy(ImVec2(x: 0, y: window.bottomSpacer))
         }
     }
 
@@ -426,6 +513,7 @@ struct BlockPanelUI {
             ImGuiTextV("\(name) (this drawing)")
             PanelWidgets.flow(itemWidth: smallButtonWidth("Insert"), gap: 8)
             if igSmallButton("Insert") {
+                engine.profileCount(\.blockPreviewBuilds)
                 beginInsert(
                     engine: engine,
                     source: .resident(name: name),

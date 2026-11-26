@@ -360,7 +360,8 @@ public enum CADPrimitiveGenerator {
         textMirrorX: Bool = false,
         textMirrorY: Bool = false,
         textVertical: Bool = false,
-        textLineSpacing: Double = 1.0
+        textLineSpacing: Double = 1.0,
+        splineDecompositionCache: SplineDecompositionCache? = nil
     ) -> [PrimitiveSpec] {
         var discarded = CurveTessellationDiagnostics()
         return computePrimitiveSpecs(
@@ -383,7 +384,8 @@ public enum CADPrimitiveGenerator {
             textMirrorX: textMirrorX,
             textMirrorY: textMirrorY,
             textVertical: textVertical,
-            textLineSpacing: textLineSpacing)
+            textLineSpacing: textLineSpacing,
+            splineDecompositionCache: splineDecompositionCache)
     }
 
     static func computePrimitiveSpecs(
@@ -409,7 +411,8 @@ public enum CADPrimitiveGenerator {
         textMirrorX: Bool = false,
         textMirrorY: Bool = false,
         textVertical: Bool = false,
-        textLineSpacing: Double = 1.0
+        textLineSpacing: Double = 1.0,
+        splineDecompositionCache: SplineDecompositionCache? = nil
     ) -> [PrimitiveSpec] {
         // Extract primitive color override if present
         let primColor: ColorRGBA?
@@ -935,12 +938,27 @@ public enum CADPrimitiveGenerator {
             let w = weights ?? Array(repeating: 1.0, count: controlPoints.count)
 
             if let curveTessellation {
-                let tessellation = CurveScreenTessellation.tessellateSpline(
-                    degree: degree,
-                    knots: knots,
-                    controlPoints: worldControlPoints,
-                    weights: w,
-                    context: curveTessellation)
+                let tessellation: SplineScreenTessellation
+                if splineDecompositionCache != nil {
+                    // Local-space decomposition (cached across block
+                    // inserts), spans transformed exactly under the
+                    // affine entity transform, subdivision shared.
+                    tessellation = CurveScreenTessellation.tessellateSplineTransformed(
+                        degree: degree,
+                        knots: knots,
+                        localControlPoints: controlPoints,
+                        transform: transform,
+                        weights: w,
+                        context: curveTessellation,
+                        decompositionCache: splineDecompositionCache)
+                } else {
+                    tessellation = CurveScreenTessellation.tessellateSpline(
+                        degree: degree,
+                        knots: knots,
+                        controlPoints: worldControlPoints,
+                        weights: w,
+                        context: curveTessellation)
+                }
                 diagnostics.recordCurve(
                     requestedSegments: tessellation.requestedSegments,
                     emittedSegments: tessellation.points.count,
@@ -1129,8 +1147,8 @@ public enum CADPrimitiveGenerator {
                         splineTessellationDivisor: splineTessellationDivisor,
                         curveTessellation: curveTessellation,
                         diagnostics: &diagnostics,
-                        isTrueColor: effectiveIsTrueColor
-                    )
+                        isTrueColor: effectiveIsTrueColor,
+                        splineDecompositionCache: splineDecompositionCache)
                     localSpecs.append(contentsOf: s)
                     localZ += 0.01
                 }
@@ -1439,7 +1457,8 @@ public enum CADPrimitiveGenerator {
                     splineTessellationDivisor: splineTessellationDivisor,
                     curveTessellation: curveTessellation,
                     diagnostics: &diagnostics,
-                    isTrueColor: effectiveIsTrueColor))
+                    isTrueColor: effectiveIsTrueColor,
+                    splineDecompositionCache: splineDecompositionCache))
             }
         }
         return specs

@@ -1242,6 +1242,8 @@ public final class EngineRenderer {
         }
         if ctx.cachedMutationGen == -1 {
 
+            engine.profileSample(\.syncRebuildMs) {
+
             rebuildCadVertexBuffer(
 
                 ctx: ctx, camera: camera,
@@ -1256,7 +1258,11 @@ public final class EngineRenderer {
 
                 viewportBackground: bgTuple(background))
 
+            }
+
         } else if (!renderCacheHit || wantPrefetch) && interactive {
+
+            engine.profileSample(\.asyncLaunchMs) {
 
             launchAsyncVertexBuildIfNeeded(
 
@@ -1272,10 +1278,21 @@ public final class EngineRenderer {
 
                 viewportBackground: bgTuple(background))
 
+            }
+
         }
 
-        applyPendingVertexBuildIfReady(ctx: ctx, currentLineZoom: lineZoom)
-        pollPendingVertexSwap(ctx: ctx)
+        engine.profileSample(\.applyMs) {
+
+            applyPendingVertexBuildIfReady(ctx: ctx, currentLineZoom: lineZoom)
+
+        }
+
+        engine.profileSample(\.swapPollMs) {
+
+            pollPendingVertexSwap(ctx: ctx)
+
+        }
 
     }
 
@@ -2301,6 +2318,7 @@ public final class EngineRenderer {
 
 
         // Pre-UI: focused-leaf vector overlays (mirrors the primary order).
+        let overlayStartNs = SDL_GetTicksNS()
 
         _foregroundVertexEstimate = 0
 
@@ -2356,9 +2374,11 @@ public final class EngineRenderer {
 
 
 
+        engine._frameProfile.overlayMs += Double(SDL_GetTicksNS() &- overlayStartNs) / 1_000_000.0
+
         // 2. ImGui user panels/callbacks + divider widgets.
 
-        uiBuilder()
+        engine.profileSample(\.panelsMs) { uiBuilder() }
 
         renderPaneDividers(canvas: canvas, focusedID: focusedLeaf.id)
 
@@ -2397,6 +2417,7 @@ public final class EngineRenderer {
 
 
         // Post-UI sprites: focused leaf first, then secondary leaves.
+        let spritesStartNs = SDL_GetTicksNS()
 
         if focusedShowsActive {
 
@@ -2460,6 +2481,8 @@ public final class EngineRenderer {
 
         // 3. Feature commands UI
 
+        engine._frameProfile.spritesMs += Double(SDL_GetTicksNS() &- spritesStartNs) / 1_000_000.0
+
         engine.commandProcessor.activeFeatureCommand?.renderImGui(engine: engine)
 
 
@@ -2476,11 +2499,12 @@ public final class EngineRenderer {
 
 
 
-        let imguiDrawDataReady = uploadImGuiDrawData()
+        let imguiDrawDataReady = engine.profileSample(\.imguiUploadMs) { uploadImGuiDrawData() }
 
 
 
         // Pick pass for the focused pane (pending coords are pane-local).
+        let pickStartNs = SDL_GetTicksNS()
 
         if focusedShowsActive,
 
@@ -2628,6 +2652,8 @@ public final class EngineRenderer {
 
         }
 
+        engine._frameProfile.pickMs += Double(SDL_GetTicksNS() &- pickStartNs) / 1_000_000.0
+
         uploadPaneBgQuads(leaves: leaves, plans: plans)
 
 
@@ -2644,7 +2670,10 @@ public final class EngineRenderer {
 
         var swapchainTexture: OpaquePointer? = nil
 
-        if !SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil) {
+        let swapWaitStartNs = SDL_GetTicksNS()
+        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil)
+        engine._frameProfile.swapWaitMs += Double(SDL_GetTicksNS() &- swapWaitStartNs) / 1_000_000.0
+        if !swapAcquired {
 
             print("Failed to acquire swapchain texture. Window may be minimized or occluded.")
 
@@ -2781,6 +2810,13 @@ public final class EngineRenderer {
             print(perfLine)
 
             print(drawCallsLine())
+
+            engine._frameProfile.splineDecompositions += CurveScreenTessellation.takeDecompositionCount()
+            engine._frameProfile.splineCacheHits += CurveScreenTessellation.takeDecompositionCacheHits()
+            engine._frameProfile.textTextureHits += engine.textManager._textTextureHits
+            engine.textManager._textTextureHits = 0
+            print(engine._frameProfile.reportLine(frames: n))
+            engine._frameProfile.reset()
 
         }
 
@@ -3464,7 +3500,9 @@ public final class EngineRenderer {
 
         if let ctx = plan.ctx, !ctx.vertexChunks.isEmpty {
             let hiddenTextured = hiddenTexturedEntityIndices(in: ctx.geometry)
-            drawCADChunks(ctx.vertexChunks, into: renderPass, cmd: cmd, hiddenTextured: hiddenTextured)
+            engine.profileSample(\.cadPassMs) {
+                drawCADChunks(ctx.vertexChunks, into: renderPass, cmd: cmd, hiddenTextured: hiddenTextured)
+            }
         }
 
 
@@ -4123,6 +4161,8 @@ public final class EngineRenderer {
 
         refreshGripCache(transform: transform)
 
+        let overlayStartNs = SDL_GetTicksNS()
+
         if target.isMain, let canvasF = engine.ui.drawingViewportRect {
 
             let canvas = PaneRect(
@@ -4153,11 +4193,13 @@ public final class EngineRenderer {
 
 
 
+        engine._frameProfile.overlayMs += Double(SDL_GetTicksNS() &- overlayStartNs) / 1_000_000.0
+
         // 2. ImGui user panels/callbacks. Some controls (notably radial Pan)
 
         // mutate the camera here, so sprite transforms must be calculated after it.
 
-        uiBuilder()
+        engine.profileSample(\.panelsMs) { uiBuilder() }
 
 
 
@@ -4205,7 +4247,9 @@ public final class EngineRenderer {
 
         // Draw sprites late in the frame so TTF quads never use a pre-pan camera.
 
-        renderPrimarySprites(transform: transform, deltaSec: deltaSec)
+        engine.profileSample(\.spritesMs) {
+            renderPrimarySprites(transform: transform, deltaSec: deltaSec)
+        }
 
         
 
@@ -4225,11 +4269,12 @@ public final class EngineRenderer {
 
 
 
-        let imguiDrawDataReady = uploadImGuiDrawData()
+        let imguiDrawDataReady = engine.profileSample(\.imguiUploadMs) { uploadImGuiDrawData() }
 
 
 
         // --- Phase 2: GPU ID-buffer pick pass ---
+        let pickStartNs = SDL_GetTicksNS()
 
         if let pickX = _pendingPickScreenX, let pickY = _pendingPickScreenY,
 
@@ -4369,6 +4414,8 @@ public final class EngineRenderer {
 
 
 
+        engine._frameProfile.pickMs += Double(SDL_GetTicksNS() &- pickStartNs) / 1_000_000.0
+
         guard let cmd = acquireRenderCommandBuffer(tag: "primary swapchain") else {
 
             return
@@ -4379,7 +4426,10 @@ public final class EngineRenderer {
 
         var swapchainTexture: OpaquePointer? = nil
 
-        if !SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil) {
+        let swapWaitStartNs = SDL_GetTicksNS()
+        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil)
+        engine._frameProfile.swapWaitMs += Double(SDL_GetTicksNS() &- swapWaitStartNs) / 1_000_000.0
+        if !swapAcquired {
 
             print("Failed to acquire swapchain texture")
 
@@ -4436,7 +4486,9 @@ public final class EngineRenderer {
 
 
                     let hiddenTexturedActx = hiddenTexturedEntityIndices(in: actx.geometry)
-                    drawCADChunks(actx.vertexChunks, into: renderPass!, cmd: cmd, hiddenTextured: hiddenTexturedActx)
+                    engine.profileSample(\.cadPassMs) {
+                        drawCADChunks(actx.vertexChunks, into: renderPass!, cmd: cmd, hiddenTextured: hiddenTexturedActx)
+                    }
 
                 }
 
@@ -4515,6 +4567,13 @@ public final class EngineRenderer {
             print(perfLine)
 
             print(drawCallsLine())
+
+            engine._frameProfile.splineDecompositions += CurveScreenTessellation.takeDecompositionCount()
+            engine._frameProfile.splineCacheHits += CurveScreenTessellation.takeDecompositionCacheHits()
+            engine._frameProfile.textTextureHits += engine.textManager._textTextureHits
+            engine.textManager._textTextureHits = 0
+            print(engine._frameProfile.reportLine(frames: n))
+            engine._frameProfile.reset()
 
         }
 
@@ -4679,7 +4738,7 @@ public final class EngineRenderer {
 
 
 
-        uiBuilder()
+        engine.profileSample(\.panelsMs) { uiBuilder() }
 
 
 
@@ -4737,7 +4796,7 @@ public final class EngineRenderer {
 
 
 
-        let imguiDrawDataReady = uploadImGuiDrawData()
+        let imguiDrawDataReady = engine.profileSample(\.imguiUploadMs) { uploadImGuiDrawData() }
 
 
 
@@ -4751,7 +4810,10 @@ public final class EngineRenderer {
 
         var swapchainTexture: OpaquePointer? = nil
 
-        if !SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil) {
+        let swapWaitStartNs = SDL_GetTicksNS()
+        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil)
+        engine._frameProfile.swapWaitMs += Double(SDL_GetTicksNS() &- swapWaitStartNs) / 1_000_000.0
+        if !swapAcquired {
 
             print("Failed to acquire swapchain texture (secondary window)")
 
@@ -5273,7 +5335,7 @@ public final class EngineRenderer {
 
 
 
-        let imguiDrawDataReady = uploadImGuiDrawData()
+        let imguiDrawDataReady = engine.profileSample(\.imguiUploadMs) { uploadImGuiDrawData() }
 
 
 

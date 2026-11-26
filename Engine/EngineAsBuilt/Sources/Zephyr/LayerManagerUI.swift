@@ -12,9 +12,10 @@ import ImGui
 //
 // The classic per-row list keeps rendering in `LayerPanelUI`; this type
 // supplies its scope (`scopedLayers`), the selected-viewport frozen
-// markers (`vpMarker`), and the render cap (`renderRowLimit`). Panel
-// search stays the single text scope: `LayerPanelUI` mirrors its search
-// box into `searchText` each frame.
+// markers (`vpMarker`), and the selection model. Panel search stays the
+// single text scope: `LayerPanelUI` mirrors its search box into
+// `searchText` each frame. Row virtualization (visible-range clipping)
+// lives in `LayerPanelUI`; every in-scope row stays reachable by scroll.
 
 @MainActor
 struct LayerManagerUI {
@@ -34,15 +35,10 @@ struct LayerManagerUI {
     /// Reset whenever the panel switches documents.
     static var selection = LayerSelectionModel()
     static var selectionDocID: ObjectIdentifier? = nil
-    /// Full visible display order (uncapped), refreshed by the panel
-    /// each frame before the toolbar renders. Selection commands and
-    /// Shift-range math use this, never the 500-row render window.
+    /// Full visible display order, refreshed by the panel whenever the
+    /// layer list key changes (not every frame). Selection commands and
+    /// Shift-range math use this, never the virtualized render window.
     static var visibleOrder: [UUID] = []
-
-    /// Hard cap on rendered rows per layer group. The scope itself is
-    /// uncapped (bulk edits hit every in-scope layer); only ImGui row
-    /// submission is bounded.
-    static let renderRowLimit = 500
 
     // MARK: Marker cache
 
@@ -202,11 +198,18 @@ struct LayerManagerUI {
     /// Reset the selection when the panel switches documents and drop
     /// handles for layers that no longer exist (deleted/undone).
     static func ensureSelection(for doc: CADDocument) {
+        ensureSelection(for: doc, valid: Set(doc.allLayers.map(\.handle)))
+    }
+
+    /// Prune against a precomputed handle set. The panel passes the set
+    /// it already built for its memoized order so steady frames skip
+    /// the per-frame Set assembly.
+    static func ensureSelection(for doc: CADDocument, valid: Set<UUID>) {
         if selectionDocID != ObjectIdentifier(doc) {
             selection = LayerSelectionModel()
             selectionDocID = ObjectIdentifier(doc)
         }
-        selection.prune(valid: Set(doc.allLayers.map(\.handle)))
+        selection.prune(valid: valid)
     }
 
     /// Bulk target: the selection when one exists, else the scope.
@@ -227,6 +230,31 @@ struct LayerManagerUI {
     /// "(N selected)" vs "(N in scope)" for dialog titles.
     static func targetCountLabel(for doc: CADDocument) -> String {
         let target = targetHandles(for: doc)
+        return target.isSelection
+            ? "(\(target.handles.count) selected)"
+            : "(\(target.handles.count) in scope)"
+    }
+
+    /// Same bulk target, cheaper inputs. The caller (panel render)
+    /// passes its memoized scope, display order, and valid-handle set,
+    /// so the per-frame toolbar label skips the scope recompute, the
+    /// locale-aware sort, and both Set assemblies of the slow path.
+    /// Selection state is ensured first, exactly like the slow path.
+    static func targetHandlesFast(
+        for doc: CADDocument, scoped: [Layer], order: [UUID], valid: Set<UUID>
+    ) -> (handles: [UUID], isSelection: Bool) {
+        ensureSelection(for: doc, valid: valid)
+        let picked = selection.orderedSelection(in: order) {
+            doc.layer(for: $0)?.name
+        }.filter { valid.contains($0) }
+        if !picked.isEmpty { return (picked, true) }
+        return (scoped.map(\.handle), false)
+    }
+
+    static func targetCountLabelFast(
+        for doc: CADDocument, scoped: [Layer], order: [UUID], valid: Set<UUID>
+    ) -> String {
+        let target = targetHandlesFast(for: doc, scoped: scoped, order: order, valid: valid)
         return target.isSelection
             ? "(\(target.handles.count) selected)"
             : "(\(target.handles.count) in scope)"
@@ -290,10 +318,9 @@ struct LayerManagerUI {
     /// strip; refreshes the scope (and marker cache) for the row list.
     @discardableResult
     static func renderStrips(
-        engine: PhrostEngine, document doc: CADDocument
+        engine: PhrostEngine, document doc: CADDocument, scoped: [Layer], valid: Set<UUID>
     ) -> [Layer] {
-        let scoped = scopedLayers(for: doc)
-        renderToolbar(engine: engine, document: doc)
+        renderToolbar(engine: engine, document: doc, scoped: scoped, valid: valid)
         renderScopeStrip(engine: engine, document: doc)
         renderSummary(engine: engine, document: doc, scopedCount: scoped.count)
         renderDialogs(engine: engine, document: doc)
@@ -407,15 +434,15 @@ struct LayerManagerUI {
     }
 
     private static func renderToolbar(
-        engine: PhrostEngine, document doc: CADDocument
+        engine: PhrostEngine, document doc: CADDocument, scoped: [Layer], valid: Set<UUID>
     ) {
         let service = LayerTransactionService()
-        ensureSelection(for: doc)
+        ensureSelection(for: doc, valid: valid)
         let theme = engine.ui.theme
         let policy = LayerPanelPolicy(frameHeight: ImGuiGetFrameHeight())
         let size = policy.toolbarButtonSize
         let groupGap = policy.toolbarGroupGap
-        let targetLabel = targetCountLabel(for: doc)
+        let targetLabel = targetCountLabelFast(for: doc, scoped: scoped, order: visibleOrder, valid: valid)
         func btn(
             _ id: String, _ icon: String, _ tooltip: String,
             gap: Float = 4, first: Bool = false,
@@ -677,9 +704,6 @@ struct LayerManagerUI {
         var summary = LayerManagerModel.headerSummary(
             in: doc, viewportID: selectedViewportID)
         summary += " · Scope: \(scopedCount)"
-        if scopedCount > renderRowLimit {
-            summary += " (first \(renderRowLimit) shown)"
-        }
         if !selection.isEmpty {
             summary += " · Selected: \(selection.count)"
         }

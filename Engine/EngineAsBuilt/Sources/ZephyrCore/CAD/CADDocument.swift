@@ -1433,6 +1433,7 @@ public final class CADDocument {
     // Legacy Array copy (Avoid using in performance loops)
     public var allLayers: [Layer] { documentLock.withLock { Array(layerTable.values) } }
 
+
     // Fast O(1) properties for UI and Rendering
     public var layerCount: Int { documentLock.withLock { layerTable.count } }
     public var layersView: Dictionary<UUID, Layer>.Values {

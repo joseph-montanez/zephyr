@@ -25,6 +25,37 @@ public enum CurveScreenTessellation: Sendable {
     /// with many curves cannot turn one zoom-band change into unbounded work.
     public static let defaultTotalMaximumSegments = 262_144
 
+    /// Diagnostic counter for the frame-profile window: how many Bezier
+    /// decompositions ran. Incremented on whichever thread tessellates;
+    /// drained on the main thread when the [FrameProfile] line prints.
+    private nonisolated(unsafe) static var decompositionCount: UInt64 = 0
+    private nonisolated(unsafe) static var decompositionCacheHits: UInt64 = 0
+
+    public static func recordDecompositionCacheHit() {
+        decompositionCacheHits &+= 1
+    }
+
+    /// Read-and-clear for the 60-frame print, alongside
+    /// takeDecompositionCount (misses). A concurrent increment only
+    /// moves one count between windows.
+    public static func takeDecompositionCacheHits() -> UInt64 {
+        let n = decompositionCacheHits
+        decompositionCacheHits = 0
+        return n
+    }
+
+    public static func recordDecomposition() {
+        decompositionCount &+= 1
+    }
+
+    /// Read-and-clear for the 60-frame print. A torn read under a
+    /// concurrent increment only moves one count between windows.
+    public static func takeDecompositionCount() -> UInt64 {
+        let n = decompositionCount
+        decompositionCount = 0
+        return n
+    }
+
     /// 2x zoom band containing a finite positive pixels-per-unit value.
     public static func zoomBand(for pixelsPerUnit: Double, referencePixelsPerUnit: Double = 1.0) -> Int {
         guard pixelsPerUnit.isFinite, referencePixelsPerUnit.isFinite,
@@ -356,7 +387,8 @@ extension CurveScreenTessellation {
         degree: Int,
         knots: [Double],
         controlPoints: [Vector3],
-        weights: [Double]
+        weights: [Double],
+        cache: SplineDecompositionCache? = nil
     ) -> [RationalBezierSpan]? {
         let p = degree
         let n = controlPoints.count - 1
@@ -366,6 +398,17 @@ extension CurveScreenTessellation {
         let domainLower = knots[p]
         let domainUpper = knots[n + 1]
         guard domainUpper > domainLower else { return nil }
+        // Content-keyed lookup: identical definitions (repeat block
+        // inserts, repeat regens) share one decomposition. Points are
+        // in the caller's space (local for block instances, world for
+        // direct tessellation); each space hits its own key.
+        let cacheKey = SplineDecompositionKey(
+            degree: p, knots: knots,
+            points: controlPoints, weights: weights)
+        if let cache, let hit = cache.spans(for: cacheKey) {
+            recordDecompositionCacheHit()
+            return hit
+        }
         var currentKnots = knots
         var currentPoints = controlPoints
         var currentWeights = weights
@@ -413,6 +456,10 @@ extension CurveScreenTessellation {
             pointIndex += p
         }
         guard !spans.isEmpty, pointIndex == currentPoints.count - 1 else { return nil }
+        CurveScreenTessellation.recordDecomposition()
+        if let cache {
+            cache.store(spans, for: cacheKey)
+        }
         return spans
     }
 
@@ -436,14 +483,63 @@ extension CurveScreenTessellation {
         return (left, right)
     }
 
-    static func euclideanBezierPoints(_ span: RationalBezierSpan) -> [Vector3]? {
-        var points: [Vector3] = []
-        points.reserveCapacity(span.points.count)
+    static func euclideanBezierPoints(_ span: RationalBezierSpan) -> [Vector3]? {
+        var points: [Vector3] = []
+        points.reserveCapacity(span.points.count)
+        for point in span.points {
+            guard point.w > 0 else { return nil }
+            points.append(Vector3(x: point.x / point.w, y: point.y / point.w, z: point.z / point.w))
+        }
+        return points
+    }
+
+    /// Affine transform of one Bezier span in homogeneous form.
+    /// Transform3D's projection row is (0, 0, 0, 1) by construction,
+    /// so mapping the Euclidean point and re-homogenizing is exact
+    /// for every transform the renderer can produce. Nil on
+    /// non-finite input (caller falls back to world-space sampling).
+    static func transformed(
+        _ span: RationalBezierSpan,
+        by transform: Transform3D
+    ) -> RationalBezierSpan? {
+        var out: [HomogeneousControlPoint] = []
+        out.reserveCapacity(span.points.count)
         for point in span.points {
-            guard point.w > 0 else { return nil }
-            points.append(Vector3(x: point.x / point.w, y: point.y / point.w, z: point.z / point.w))
+            guard point.w > 0, point.w.isFinite else { return nil }
+            let euclidean = Vector3(
+                x: point.x / point.w, y: point.y / point.w, z: point.z / point.w)
+            let mapped = transform.transformPoint(euclidean)
+            guard mapped.x.isFinite, mapped.y.isFinite, mapped.z.isFinite else { return nil }
+            out.append(HomogeneousControlPoint(
+                x: mapped.x * point.w, y: mapped.y * point.w,
+                z: mapped.z * point.w, w: point.w))
         }
-        return points
+        return RationalBezierSpan(points: out)
+    }
+
+    /// Two-point chord for control hulls below ~2 screen pixels.
+    /// Subdivision cannot improve on a chord the rasterizer cannot
+    /// resolve; callers skip decomposition entirely in that case.
+    static func subpixelChord(
+        controlPoints: [Vector3],
+        pixelsPerUnit: Double
+    ) -> [Vector3]? {
+        guard controlPoints.count >= 2,
+              pixelsPerUnit.isFinite, pixelsPerUnit > 0 else { return nil }
+        let budget = 2.0 / pixelsPerUnit
+        var minX = Double.infinity
+        var minY = Double.infinity
+        var maxX = -Double.infinity
+        var maxY = -Double.infinity
+        for point in controlPoints {
+            minX = min(minX, point.x)
+            minY = min(minY, point.y)
+            maxX = max(maxX, point.x)
+            maxY = max(maxY, point.y)
+        }
+        guard maxX - minX < budget, maxY - minY < budget else { return nil }
+        guard let first = controlPoints.first, let last = controlPoints.last else { return nil }
+        return [first, last]
     }
 
     public static func tessellateSpline(
@@ -455,7 +551,8 @@ extension CurveScreenTessellation {
         targetPixels: Double = targetPixelError,
         viewport: ScreenTessellationViewport? = nil,
         maximumSegments: Int = defaultMaximumSegments,
-        maximumDepth: Int = 32
+        maximumDepth: Int = 32,
+        decompositionCache: SplineDecompositionCache? = nil
     ) -> SplineScreenTessellation {
         let band = zoomBand(for: pixelsPerUnit)
         let context = CurveScreenTessellationContext(
@@ -471,124 +568,250 @@ extension CurveScreenTessellation {
             controlPoints: controlPoints,
             weights: weights,
             targetPixels: targetPixels,
-            context: context)
+            context: context,
+            decompositionCache: decompositionCache)
     }
 
-    public static func tessellateSpline(
-        degree: Int,
-        knots: [Double],
-        controlPoints: [Vector3],
-        weights: [Double]? = nil,
-        targetPixels: Double = targetPixelError,
-        context: CurveScreenTessellationContext
-    ) -> SplineScreenTessellation {
-        let p = max(1, degree)
-        guard controlPoints.count > p,
-              knots.count == controlPoints.count + p + 1,
-              context.maximumSegments > 0 else {
-            return SplineScreenTessellation(points: [], didHitMaximumSegments: true)
-        }
-        var normalizedWeights = weights ?? Array(repeating: 1.0, count: controlPoints.count)
-        if normalizedWeights.count != controlPoints.count {
-            normalizedWeights = Array(repeating: 1.0, count: controlPoints.count)
-        }
-        let tolerance = context.worldTolerance(targetPixels: targetPixels)
-        let coarseTolerance = tolerance * offscreenToleranceMultiplier
-        let segmentLimit = context.maximumSegments
-        let depthLimit = context.maximumDepth
-        let viewport = context.viewport
+    public static func tessellateSpline(
+        degree: Int,
+        knots: [Double],
+        controlPoints: [Vector3],
+        weights: [Double]? = nil,
+        targetPixels: Double = targetPixelError,
+        context: CurveScreenTessellationContext,
+        decompositionCache: SplineDecompositionCache? = nil
+    ) -> SplineScreenTessellation {
+        let p = max(1, degree)
+        guard controlPoints.count > p,
+              knots.count == controlPoints.count + p + 1,
+              context.maximumSegments > 0 else {
+            return SplineScreenTessellation(points: [], didHitMaximumSegments: true)
+        }
+        var normalizedWeights = weights ?? Array(repeating: 1.0, count: controlPoints.count)
+        if normalizedWeights.count != controlPoints.count {
+            normalizedWeights = Array(repeating: 1.0, count: controlPoints.count)
+        }
+        let tolerance = context.worldTolerance(targetPixels: targetPixels)
+        let coarseTolerance = tolerance * offscreenToleranceMultiplier
+        let segmentLimit = context.maximumSegments
+        let depthLimit = context.maximumDepth
+        let viewport = context.viewport
+
+        // Sub-pixel shortcut before paying for knot insertion: a
+        // control hull below ~2 screen pixels cannot show more detail
+        // than its chord.
+        if normalizedWeights.allSatisfy({ $0 > 0 }),
+           let chord = subpixelChord(
+               controlPoints: controlPoints,
+               pixelsPerUnit: context.pixelsPerUnit) {
+            return SplineScreenTessellation(
+                points: chord,
+                didHitMaximumSegments: false,
+                usedCoarseTolerance: false)
+        }
+
+        // Bézier extraction can fail for unclamped or otherwise malformed
+        // input. Keep legacy sampled display output in that fallback rather
+        // than hiding the curve.
+        guard normalizedWeights.allSatisfy({ $0 > 0 }),
+              let spans = bezierSpans(
+                degree: p, knots: knots,
+                controlPoints: controlPoints,
+                weights: normalizedWeights,
+                cache: decompositionCache) else {
+            var onScreen = true
+            if let viewport, normalizedWeights.allSatisfy({ $0 > 0 }) {
+                var minX = Double.infinity
+                var minY = Double.infinity
+                var maxX = -Double.infinity
+                var maxY = -Double.infinity
+                for point in controlPoints {
+                    minX = min(minX, point.x)
+                    minY = min(minY, point.y)
+                    maxX = max(maxX, point.x)
+                    maxY = max(maxY, point.y)
+                }
+                onScreen = viewport.intersects(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+            }
+            let points = NURBSEvaluator.evaluateAdaptiveByKnotSpans(
+                degree: p,
+                knots: knots,
+                controlPoints: controlPoints,
+                weights: normalizedWeights,
+                chordTolerance: onScreen ? tolerance : coarseTolerance,
+                maxDepth: depthLimit,
+                maxSegments: segmentLimit)
+            return SplineScreenTessellation(
+                points: points,
+                didHitMaximumSegments: max(0, points.count - 1) >= segmentLimit,
+                usedCoarseTolerance: !onScreen)
+        }
+        return subdivideSpans(
+            spans,
+            tolerance: tolerance,
+            coarseTolerance: coarseTolerance,
+            viewport: viewport,
+            segmentLimit: segmentLimit,
+            depthLimit: depthLimit)
+    }
+
+    /// Adaptive midpoint subdivision of Bezier spans to a screen-space
+    /// tolerance. Shared by the world-space entry and the local-space
+    /// (block-instance) entry, so both tessellate identically.
+    static func subdivideSpans(
+        _ spans: [RationalBezierSpan],
+        tolerance: Double,
+        coarseTolerance: Double,
+        viewport: ScreenTessellationViewport?,
+        segmentLimit: Int,
+        depthLimit: Int
+    ) -> SplineScreenTessellation {
+        var points: [Vector3] = []
+        points.reserveCapacity(min(segmentLimit + 1, 1025))
+        var emittedSegments = 0
+        var didHitMaximum = false
+        var usedCoarseTolerance = false
+
+        func appendEndpoint(_ point: Vector3) {
+            if points.last != point { points.append(point) }
+            emittedSegments += 1
+        }
+
+        func emit(span: RationalBezierSpan, depth: Int) {
+            guard let euclidean = euclideanBezierPoints(span),
+                  let start = euclidean.first,
+                  let end = euclidean.last else { return }
+            if emittedSegments >= segmentLimit {
+                didHitMaximum = true
+                appendEndpoint(end)
+                return
+            }
+            if points.isEmpty { appendEndpoint(start) }
+            var hullMinX = Double.infinity
+            var hullMinY = Double.infinity
+            var hullMaxX = -Double.infinity
+            var hullMaxY = -Double.infinity
+            var hullDeviation = 0.0
+            for controlPoint in euclidean {
+                hullMinX = min(hullMinX, controlPoint.x)
+                hullMinY = min(hullMinY, controlPoint.y)
+                hullMaxX = max(hullMaxX, controlPoint.x)
+                hullMaxY = max(hullMaxY, controlPoint.y)
+                hullDeviation = max(hullDeviation, segmentDeviation(controlPoint, start, end))
+            }
+            let onScreen = viewport?.intersects(
+                minX: hullMinX, minY: hullMinY, maxX: hullMaxX, maxY: hullMaxY) ?? true
+            if !onScreen { usedCoarseTolerance = true }
+            let effectiveTolerance = onScreen ? tolerance : coarseTolerance
+            if hullDeviation <= effectiveTolerance || depth >= depthLimit {
+                appendEndpoint(end)
+                return
+            }
+            let (left, right) = deCasteljauSplit(span)
+            emit(span: left, depth: depth + 1)
+            emit(span: right, depth: depth + 1)
+        }
+
+        for span in spans {
+            emit(span: span, depth: 0)
+            if didHitMaximum { break }
+        }
+        return SplineScreenTessellation(
+            points: points,
+            didHitMaximumSegments: didHitMaximum,
+            usedCoarseTolerance: usedCoarseTolerance)
+    }
+
+    /// Local-space spline tessellation for block instances. Bezier
+    /// decomposition runs on the untransformed definition (cached across
+    /// inserts of the same block), spans transform exactly under the
+    /// affine entity transform, and subdivision proceeds in world space
+    /// through the shared subdivideSpans — identical output to the
+    /// world-space entry up to floating-point reassociation.
+    public static func tessellateSplineTransformed(
+        degree: Int,
+        knots: [Double],
+        localControlPoints: [Vector3],
+        transform: Transform3D,
+        weights: [Double]? = nil,
+        targetPixels: Double = targetPixelError,
+        context: CurveScreenTessellationContext,
+        decompositionCache: SplineDecompositionCache? = nil
+    ) -> SplineScreenTessellation {
+        func worldFallback(normalized: [Double]) -> SplineScreenTessellation {
+            tessellateSpline(
+                degree: degree,
+                knots: knots,
+                controlPoints: localControlPoints.map(transform.transformPoint),
+                weights: normalized,
+                targetPixels: targetPixels,
+                context: context,
+                decompositionCache: decompositionCache)
+        }
+        let p = max(1, degree)
+        guard localControlPoints.count > p,
+              knots.count == localControlPoints.count + p + 1,
+              context.maximumSegments > 0 else {
+            return SplineScreenTessellation(points: [], didHitMaximumSegments: true)
+        }
+        var normalizedWeights = weights ?? Array(repeating: 1.0, count: localControlPoints.count)
+        if normalizedWeights.count != localControlPoints.count {
+            normalizedWeights = Array(repeating: 1.0, count: localControlPoints.count)
+        }
+        guard normalizedWeights.allSatisfy({ $0 > 0 }) else {
+            return worldFallback(normalized: normalizedWeights)
+        }
+        // Sub-pixel shortcut scaled by the transform's largest planar
+        // stretch (conservative under non-uniform scale and rotation),
+        // without transforming every control point first.
+        let worldScale = max(maximumPlanarScale(transform), 1e-12)
+        let pixelBudget = 2.0 / max(context.pixelsPerUnit, 1e-12)
+        var lMinX = Double.infinity
+        var lMinY = Double.infinity
+        var lMaxX = -Double.infinity
+        var lMaxY = -Double.infinity
+        for point in localControlPoints {
+            lMinX = min(lMinX, point.x)
+            lMinY = min(lMinY, point.y)
+            lMaxX = max(lMaxX, point.x)
+            lMaxY = max(lMaxY, point.y)
+        }
+        if (lMaxX - lMinX) * worldScale < pixelBudget,
+           (lMaxY - lMinY) * worldScale < pixelBudget,
+           localControlPoints.count >= 2 {
+            let a = transform.transformPoint(localControlPoints.first!)
+            let b = transform.transformPoint(localControlPoints.last!)
+            return SplineScreenTessellation(
+                points: [a, b],
+                didHitMaximumSegments: false,
+                usedCoarseTolerance: false)
+        }
+        guard let spans = bezierSpans(
+            degree: p, knots: knots,
+            controlPoints: localControlPoints,
+            weights: normalizedWeights,
+            cache: decompositionCache) else {
+            return worldFallback(normalized: normalizedWeights)
+        }
+        var worldSpans: [RationalBezierSpan] = []
+        worldSpans.reserveCapacity(spans.count)
+        for span in spans {
+            guard let world = transformed(span, by: transform) else {
+                return worldFallback(normalized: normalizedWeights)
+            }
+            worldSpans.append(world)
+        }
+        let tolerance = context.worldTolerance(targetPixels: targetPixels)
+        let coarseTolerance = tolerance * offscreenToleranceMultiplier
+        return subdivideSpans(
+            worldSpans,
+            tolerance: tolerance,
+            coarseTolerance: coarseTolerance,
+            viewport: context.viewport,
+            segmentLimit: context.maximumSegments,
+            depthLimit: context.maximumDepth)
+    }
 
-        // Bézier extraction can fail for unclamped or otherwise malformed
-        // input. Keep legacy sampled display output in that fallback rather
-        // than hiding the curve.
-        guard normalizedWeights.allSatisfy({ $0 > 0 }),
-              let spans = bezierSpans(
-                degree: p, knots: knots,
-                controlPoints: controlPoints,
-                weights: normalizedWeights) else {
-            var onScreen = true
-            if let viewport, normalizedWeights.allSatisfy({ $0 > 0 }) {
-                var minX = Double.infinity
-                var minY = Double.infinity
-                var maxX = -Double.infinity
-                var maxY = -Double.infinity
-                for point in controlPoints {
-                    minX = min(minX, point.x)
-                    minY = min(minY, point.y)
-                    maxX = max(maxX, point.x)
-                    maxY = max(maxY, point.y)
-                }
-                onScreen = viewport.intersects(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
-            }
-            let points = NURBSEvaluator.evaluateAdaptiveByKnotSpans(
-                degree: p,
-                knots: knots,
-                controlPoints: controlPoints,
-                weights: normalizedWeights,
-                chordTolerance: onScreen ? tolerance : coarseTolerance,
-                maxDepth: depthLimit,
-                maxSegments: segmentLimit)
-            return SplineScreenTessellation(
-                points: points,
-                didHitMaximumSegments: max(0, points.count - 1) >= segmentLimit,
-                usedCoarseTolerance: !onScreen)
-        }
-
-        var points: [Vector3] = []
-        points.reserveCapacity(min(segmentLimit + 1, 1025))
-        var emittedSegments = 0
-        var didHitMaximum = false
-        var usedCoarseTolerance = false
-
-        func appendEndpoint(_ point: Vector3) {
-            if points.last != point { points.append(point) }
-            emittedSegments += 1
-        }
-
-        func emit(span: RationalBezierSpan, depth: Int) {
-            guard let euclidean = euclideanBezierPoints(span),
-                  let start = euclidean.first,
-                  let end = euclidean.last else { return }
-            if emittedSegments >= segmentLimit {
-                didHitMaximum = true
-                appendEndpoint(end)
-                return
-            }
-            if points.isEmpty { appendEndpoint(start) }
-            var hullMinX = Double.infinity
-            var hullMinY = Double.infinity
-            var hullMaxX = -Double.infinity
-            var hullMaxY = -Double.infinity
-            var hullDeviation = 0.0
-            for controlPoint in euclidean {
-                hullMinX = min(hullMinX, controlPoint.x)
-                hullMinY = min(hullMinY, controlPoint.y)
-                hullMaxX = max(hullMaxX, controlPoint.x)
-                hullMaxY = max(hullMaxY, controlPoint.y)
-                hullDeviation = max(hullDeviation, segmentDeviation(controlPoint, start, end))
-            }
-            let onScreen = viewport?.intersects(
-                minX: hullMinX, minY: hullMinY, maxX: hullMaxX, maxY: hullMaxY) ?? true
-            if !onScreen { usedCoarseTolerance = true }
-            let effectiveTolerance = onScreen ? tolerance : coarseTolerance
-            if hullDeviation <= effectiveTolerance || depth >= depthLimit {
-                appendEndpoint(end)
-                return
-            }
-            let (left, right) = deCasteljauSplit(span)
-            emit(span: left, depth: depth + 1)
-            emit(span: right, depth: depth + 1)
-        }
-
-        for span in spans {
-            emit(span: span, depth: 0)
-            if didHitMaximum { break }
-        }
-        return SplineScreenTessellation(
-            points: points,
-            didHitMaximumSegments: didHitMaximum,
-            usedCoarseTolerance: usedCoarseTolerance)
-    }
 
     // MARK: - Conic and bulged-polyline subdivision
 

@@ -148,6 +148,12 @@ public final class CADRendererBridge {
     private var curveInFlight: CurveScreenTessellationContext?
     private var curveTask: Task<Void, Never>?
 
+    /// Shared Bezier-decomposition cache for spline tessellation.
+    /// Content-keyed and thread-safe; full regens and curve-only LOD
+    /// refreshes on any thread share repeat definitions instead of
+    /// re-running knot insertion.
+    public let splineDecompositionCache = SplineDecompositionCache()
+
 
     public init() {}
 
@@ -176,7 +182,8 @@ public final class CADRendererBridge {
             renderOrigin: renderOrigin,
             splineTessellationDivisor: splineTessellationDivisor,
             curveTessellation: curveTessellation,
-            blockLOD: blockLOD)
+            blockLOD: blockLOD,
+            splineDecompositionCache: splineDecompositionCache)
         print("[CADBridge] computeSpecs (gen \(generation)) returned \(plan.results.count) entity results")
         // Best-effort early-out: if a newer tab/edit cancelled this task, don't publish.
         // The generation guards below + in applyPendingIfNeeded are the authoritative checks.
@@ -383,8 +390,9 @@ public final class CADRendererBridge {
         curveInFlight = desired
         let plans = curveSlots.map(\.plan)
         curveTask = Task { [weak self] in
+            let splineCache = self?.splineDecompositionCache
             let updates = await Self.computeCurveLODUpdates(
-                plans: plans, context: desired)
+                plans: plans, context: desired, cache: splineCache)
             guard !Task.isCancelled else { return }
             self?.publishCurveLODUpdates(
                 updates,
@@ -430,7 +438,8 @@ public final class CADRendererBridge {
 
     nonisolated static func computeCurveLODUpdates(
         plans: [CurveLODEntityPlan],
-        context: CurveScreenTessellationContext
+        context: CurveScreenTessellationContext,
+        cache: SplineDecompositionCache? = nil
     ) async -> [CurveLODUpdate] {
         // Count curve-bearing primitives (not plans) so the shared refresh
         // budget matches the full-regen path, which divides the same total
@@ -490,7 +499,7 @@ public final class CADRendererBridge {
                         chunkUpdates.reserveCapacity(chunk.count)
                         for plan in chunk {
                             if let update = Self.makeCurveLODUpdate(
-                                for: plan, context: chunkContext)
+                                for: plan, context: chunkContext, cache: cache)
                             {
                                 chunkUpdates.append(update)
                             }
@@ -518,7 +527,8 @@ public final class CADRendererBridge {
     /// Pure compute (no geometry writes), safe to run on a task-group worker.
     private nonisolated static func makeCurveLODUpdate(
         for plan: CurveLODEntityPlan,
-        context planContext: CurveScreenTessellationContext
+        context planContext: CurveScreenTessellationContext,
+        cache: SplineDecompositionCache? = nil
     ) -> CurveLODUpdate? {
         var specs: [PrimitiveSpec] = []
         var diagnostics = CurveTessellationDiagnostics()
@@ -544,7 +554,8 @@ public final class CADRendererBridge {
                 splineTessellationDivisor: 5000.0,
                 curveTessellation: planContext,
                 diagnostics: &diagnostics,
-                isTrueColor: item.isTrueColor)
+                isTrueColor: item.isTrueColor,
+                splineDecompositionCache: cache)
             specs.append(contentsOf: generated)
         }
         if let clipWorld = plan.clipPolygonWorld, clipWorld.count >= 3 {
@@ -1065,7 +1076,8 @@ public final class CADRendererBridge {
         renderOrigin: CADRenderOrigin = .zero,
         splineTessellationDivisor: Double = 5000.0,
         curveTessellation: CurveScreenTessellationContext? = nil,
-        blockLOD: BlockLODContext? = nil
+        blockLOD: BlockLODContext? = nil,
+        splineDecompositionCache: SplineDecompositionCache? = nil
     ) async -> (
         results: [EntityResult],
         curvePlans: [CurveLODEntityPlan],
@@ -1944,7 +1956,8 @@ public final class CADRendererBridge {
                                     textMirrorX: primitiveMirrorX,
                                     textMirrorY: primitiveMirrorY,
                                     textVertical: primitiveVertical,
-                                    textLineSpacing: primitiveLineSpacing)
+                                    textLineSpacing: primitiveLineSpacing,
+                                    splineDecompositionCache: splineDecompositionCache)
                                 if s.count > 10000 {
                                     let typeStr: String
                                     switch primitive {

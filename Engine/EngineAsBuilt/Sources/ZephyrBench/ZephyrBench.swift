@@ -425,6 +425,90 @@ enum Cases {
         }
         print("gathered: culled \(culled) / full \(all) of \(count)")
     }
+
+    /// Spline tessellation benchmark for the decomposition cache.
+    /// 200 distinct degree-3 splines (~37 control points each, the
+    /// block-spline shape from the reference census) through three
+    /// arms: uncached world tessellation, cold local-space (fills the
+    /// cache), and hot local-space (all hits). The hot arm measures
+    /// the per-regen steady state; cold vs hot is the cache dividend.
+    /// Run with `-c release`: `ZephyrBench spline-tess`.
+    static func splineTess() {
+        print("Spline tessellation: 200 degree-3 splines, 37 control points each")
+        let degree = 3
+        let count = 37
+        var splines: [(knots: [Double], points: [Vector3], weights: [Double])] = []
+        splines.reserveCapacity(200)
+        for s in 0..<200 {
+            var seed = UInt64(s + 1)
+            func next() -> Double {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407
+                return Double(seed >> 33) / Double(1 << 31)
+            }
+            let pts = (0..<count).map { i in
+                Vector3(x: Double(i) * 2.0 + next() * 4.0,
+                        y: sin(Double(i) * 0.7 + Double(s)) * 10.0,
+                        z: next() - 0.5)
+            }
+            let interior = (1...(count - degree - 1)).map { Double($0) / Double(count - degree) }
+            let knots = [Double](repeating: 0, count: degree + 1)
+                + interior + [Double](repeating: 1, count: degree + 1)
+            splines.append((knots, pts, Array(repeating: 1.0, count: count)))
+        }
+        let c = cos(0.35), sn = sin(0.35)
+        let t = Transform3D(raw: [2.0 * c, -1.0 * sn, 0, 1000,
+                                 2.0 * sn, 1.0 * c, 0, -500,
+                                 0, 0, 1.5, 25,
+                                 0, 0, 0, 1])
+        let context = CurveScreenTessellationContext(
+            pixelsPerUnit: 2.0, band: 1, designZoom: 4.0, viewport: nil)
+        var worldCounts: [Int] = []
+        _ = CurveScreenTessellation.takeDecompositionCount()
+        _ = CurveScreenTessellation.takeDecompositionCacheHits()
+        measure("tessellate world, uncached", repeats: 3) {
+            worldCounts = splines.map { sp in
+                CurveScreenTessellation.tessellateSpline(
+                    degree: degree, knots: sp.knots,
+                    controlPoints: sp.points.map(t.transformPoint),
+                    weights: sp.weights, context: context).points.count
+            }
+            if worldCounts.contains(0) { fatalError("empty tessellation") }
+        }
+        print("world arm: misses=\(CurveScreenTessellation.takeDecompositionCount()) hits=\(CurveScreenTessellation.takeDecompositionCacheHits())")
+        let cache = SplineDecompositionCache()
+        var coldCounts: [Int] = []
+        _ = CurveScreenTessellation.takeDecompositionCount()
+        _ = CurveScreenTessellation.takeDecompositionCacheHits()
+        measure("tessellate local, cold cache", repeats: 1) {
+            coldCounts = splines.map { sp in
+                CurveScreenTessellation.tessellateSplineTransformed(
+                    degree: degree, knots: sp.knots,
+                    localControlPoints: sp.points, transform: t,
+                    weights: sp.weights, context: context,
+                    decompositionCache: cache).points.count
+            }
+            if coldCounts.contains(0) { fatalError("empty tessellation") }
+        }
+        print("cold arm: misses=\(CurveScreenTessellation.takeDecompositionCount()) hits=\(CurveScreenTessellation.takeDecompositionCacheHits())")
+        var hotCounts: [Int] = []
+        _ = CurveScreenTessellation.takeDecompositionCount()
+        _ = CurveScreenTessellation.takeDecompositionCacheHits()
+        measure("tessellate local, hot cache", repeats: 5) {
+            hotCounts = splines.map { sp in
+                CurveScreenTessellation.tessellateSplineTransformed(
+                    degree: degree, knots: sp.knots,
+                    localControlPoints: sp.points, transform: t,
+                    weights: sp.weights, context: context,
+                    decompositionCache: cache).points.count
+            }
+            if hotCounts.contains(0) { fatalError("empty tessellation") }
+        }
+        print("hot arm: misses=\(CurveScreenTessellation.takeDecompositionCount()) hits=\(CurveScreenTessellation.takeDecompositionCacheHits())")
+        guard worldCounts == coldCounts, coldCounts == hotCounts else {
+            fatalError("cached/local paths disagree with the world reference")
+        }
+        print("tessellated \(splines.count) splines, \(worldCounts.reduce(0, +)) points total (all arms agree)")
+    }
 }
 
 // MARK: - Entry point
@@ -442,7 +526,7 @@ struct ZephyrBench {
         print("")
 
         guard !arguments.isEmpty else {
-            print("usage: ZephyrBench [canary] [kernel] [dxf <file>] [shx <file>] [nurbs] [gather [count]] [dxf-digest <file>] [dxf-compare <file>] [dxf-goldens <dir>] [dxf-goldens-write <dir>] [eab-scalars] [eab-roundtrip] [lisp [--eval EXPR]... [file.lsp]...] [all <dxf> <shx>]")
+            print("usage: ZephyrBench [canary] [kernel] [dxf <file>] [shx <file>] [nurbs] [gather [count]] [spline-tess] [dxf-digest <file>] [dxf-compare <file>] [dxf-goldens <dir>] [dxf-goldens-write <dir>] [eab-scalars] [eab-roundtrip] [lisp [--eval EXPR]... [file.lsp]...] [all <dxf> <shx>]")
             return
         }
 
@@ -468,6 +552,8 @@ struct ZephyrBench {
                 run("shx") { try Cases.shx(path: path) }
             case "nurbs":
                 run("nurbs") { Cases.nurbs() }
+            case "spline-tess":
+                run("spline-tess") { Cases.splineTess() }
             case "gather":
                 var count = 30_000
                 if index + 1 < arguments.count, let parsed = Int(arguments[index + 1]) {

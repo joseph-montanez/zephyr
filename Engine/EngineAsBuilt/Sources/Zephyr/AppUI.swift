@@ -171,7 +171,7 @@ struct AppUI {
         // 1b. Ribbon — AutoLISP-defined command chrome in a dockable window
         //     (menu bar, labels, or icons + labels). Toggled by RIBBON.
         if !isFloat {
-            RibbonUI.render(engine: engine, dw: dw)
+            engine.profileSample(\.ribbonMs) { RibbonUI.render(engine: engine, dw: dw) }
         }
 
         // 2. Side panels — Layers on the left. Layers are document-local,
@@ -180,7 +180,7 @@ struct AppUI {
             isVisible: engine.ui.layersPanelVisible,
             hasShownTab: shownTab != nil),
            let shownTab {
-            LayerPanelUI.render(engine: engine, document: shownTab.document)
+            engine.profileSample(\.layersMs) { LayerPanelUI.render(engine: engine, document: shownTab.document) }
         }
 
         // 3. Draw palette — optional side panel for drawing tools.
@@ -200,7 +200,7 @@ struct AppUI {
         // contextual ribbons below, it reads the shared active selection,
         // so it belongs only in the window showing the active tab.
         if SelectionContextUIPolicy.shouldRender(showsActiveTab: showsActiveTab) {
-            PropertiesPanelUI.render(engine: engine)
+            engine.profileSample(\.propertiesMs) { PropertiesPanelUI.render(engine: engine) }
         }
 
         // 6b. Hatch editing ribbon — appears when a hatch entity is selected
@@ -228,7 +228,7 @@ struct AppUI {
         if DocumentPanelUIPolicy.shouldRenderActiveDocumentPanel(
             isVisible: engine.ui.blockPanelVisible,
             showsActiveTab: showsActiveTab) {
-            BlockPanelUI.render(engine: engine)
+            engine.profileSample(\.blocksMs) { BlockPanelUI.render(engine: engine) }
         }
 
         // 7b. Data Table panel — list/create/edit ACAD_TABLE entities.
@@ -257,7 +257,7 @@ struct AppUI {
         // so rendering in every window duplicates the prompt and splits
         // keyboard focus across per-window ImGui contexts.
         if CommandLineUIPolicy.shouldRender(showsActiveTab: showsActiveTab) {
-            CommandLineUI.render(engine: engine, dw: dw, dh: dh)
+            engine.profileSample(\.commandLineMs) { CommandLineUI.render(engine: engine, dw: dw, dh: dh) }
         }
 
         // 9. Layer-move modal dialog (when moving entities between layers).

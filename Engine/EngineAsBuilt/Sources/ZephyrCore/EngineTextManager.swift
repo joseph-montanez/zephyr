@@ -265,6 +265,60 @@ public final class EngineTextManager {
         return (texture, w, h)
     }
 
+    // Phase 4: shared raster cache for text runs. Full regens used to
+    // re-rasterize and re-upload every text sprite (~80 MB per regen
+    // window); identical runs now share one GPU texture through the
+    // existing dataTextureRefs counting (cache holds one reference,
+    // each sprite retains its own, eviction drops only the cache's).
+    private var textTextureStore = TextTextureStore()
+    internal var _textTextureHits: UInt64 = 0
+
+    /// Shared raster for one text run. Hit: retains one reference for
+    /// the calling sprite. Miss: renders, registers the cache
+    /// reference, retains the sprite reference, stores (evicting past
+    /// the cap), and hands the caller a texture it must publish with
+    /// ownsTexture + textureIsRefCounted so removal balances exactly.
+    private func sharedTextTexture(
+        text: String,
+        fontPath: String,
+        fontSize: Float,
+        alpha: UInt8,
+        font: OpaquePointer?,
+        color: SDL_Color,
+        renderer: EngineRenderer,
+        gpuDevice: OpaquePointer
+    ) -> (texture: OpaquePointer?, w: Double, h: Double) {
+        let key = TextTextureKey(
+            text: text, fontPath: fontPath,
+            fontSizeBits: fontSize.bitPattern, alpha: alpha)
+        // The manager is always set on a live engine; fall back to a
+        // direct (uncached, single-owner) raster if it ever is not.
+        guard let textureManager = renderer.engine.textureManager else {
+            let rendered = renderTextToTexture(
+                font: font, text: text, color: color,
+                renderer: renderer, gpuDevice: gpuDevice)
+            guard let texture = rendered.texture else { return (nil, 0, 0) }
+            return (texture, rendered.w, rendered.h)
+        }
+        if let hit = textTextureStore.lookup(key) {
+            _textTextureHits &+= 1
+            textureManager.retainDataTexture(hit.texture)
+            return (hit.texture, hit.w, hit.h)
+        }
+        let rendered = renderTextToTexture(
+            font: font, text: text, color: color,
+            renderer: renderer, gpuDevice: gpuDevice)
+        guard let texture = rendered.texture else { return (nil, 0, 0) }
+        textureManager.dataTextureRefs.register(texture)
+        textureManager.retainDataTexture(texture)
+        let entry = TextTextureStore.Entry(
+            texture: texture, w: rendered.w, h: rendered.h)
+        if let evicted = textTextureStore.store(entry, for: key) {
+            textureManager.releaseTextureRef(evicted)
+        }
+        return (texture, rendered.w, rendered.h)
+    }
+
     // MARK: - Public Text API
 
     /// Creates a text sprite. Returns the SpriteID.
@@ -289,8 +343,9 @@ public final class EngineTextManager {
         // ImDrawListAddImageQuad in renderSprite) produces the exact adjusted color.
         // sprite.color preserves the original for the tint calculation.
         let sdlColor = SDL_Color(r: 255, g: 255, b: 255, a: color.3)
-        let (texture, w, h) = renderTextToTexture(
-            font: font, text: text, color: sdlColor, renderer: renderer, gpuDevice: gpuDevice)
+        let (texture, w, h) = sharedTextTexture(
+            text: text, fontPath: fontPath, fontSize: fontSize, alpha: color.3,
+            font: font, color: sdlColor, renderer: renderer, gpuDevice: gpuDevice)
 
         let spriteID = SpriteID(id1: id1, id2: id2)
         let textSprite = Sprite(
@@ -306,6 +361,7 @@ public final class EngineTextManager {
             text: text,
             font: font
         )
+        textSprite.textureIsRefCounted = texture != nil
         spriteManager.addRawSprite(textSprite)
         return spriteID
     }
@@ -344,6 +400,7 @@ public final class EngineTextManager {
 
         sprite.texture = newTexture
         sprite.ownsTexture = newTexture != nil
+        sprite.textureIsRefCounted = false
         sprite.size = (newWidth, newHeight)
         sprite.text = newText
     }
@@ -716,16 +773,20 @@ public final class EngineTextManager {
                     basePath: fontPath,
                     bold: segment.bold,
                     italic: segment.italic)
+                let openSize = fontSize * Float(min(max(segment.scale, 0.001), 1000.0))
                 let segmentFont =
                     // Open the segment's own size so mixed `\H` runs render at
                     // their laid-out height. World mapping is size-invariant
                     // (height/capHeight), so cursor pixels convert uniformly.
                     // Absurd scales clamp for the font open (wrapping stays
                     // exact); a failed open falls back to the base font.
-                    getOrCreateFont(path: segmentPath, size: fontSize * Float(min(max(segment.scale, 0.001), 1000.0))) ?? font
-                let rendered = renderTextToTexture(
-                    font: segmentFont,
+                    getOrCreateFont(path: segmentPath, size: openSize) ?? font
+                let rendered = sharedTextTexture(
                     text: segment.text,
+                    fontPath: segmentPath,
+                    fontSize: openSize,
+                    alpha: sdlColor.a,
+                    font: segmentFont,
                     color: sdlColor,
                     renderer: renderer,
                     gpuDevice: gpuDevice)
@@ -768,6 +829,7 @@ public final class EngineTextManager {
                         text: segment.text,
                         font: segmentFont,
                         useBoundsWhilePanning: true)
+                    sprite.textureIsRefCounted = true
                     spriteManager.addRawSprite(sprite)
                     spriteIDs.append(id)
                 }

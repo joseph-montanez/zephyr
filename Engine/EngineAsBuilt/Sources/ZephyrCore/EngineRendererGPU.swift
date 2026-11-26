@@ -604,6 +604,8 @@ extension EngineRenderer {
             return nil
         }
         memcpy(mapped, pixelData, Int(sizeInBytes))
+        engine.profileCount(\.textureUploads)
+        engine.profileCount(\.textureUploadBytes, by: UInt64(Int64(width) * Int64(height) * 4))
         SDL_UnmapGPUTransferBuffer(engine.gpuDevice, transferBuf)
 
         guard let cmd = SDL_AcquireGPUCommandBuffer(engine.gpuDevice) else {

@@ -20,6 +20,86 @@ struct LayerPanelUI {
     static var _cachedCountsRevision: UInt64 = .max
     static var _cachedCounts: [UUID: Int] = [:]
 
+    // -- Memoized display list + manual row virtualization (Phase 1) --
+    //
+    // The order used to re-sort, re-filter, and re-resolve xref owners
+    // for every row every frame (~26 ms on the reference drawing), and
+    // every row submitted widgets whether scrolled into view or not.
+    // Now the order rebuilds only when this key changes, and render
+    // touches visible rows only (ImGuiListClipper is avoided on
+    // purpose: its C struct ABI does not round-trip on arm64e).
+    private struct LayerListKey: Equatable {
+        var docID: ObjectIdentifier
+        var editRevision: UInt64
+        var layerCount: Int
+        var filterCount: Int
+        var stateCount: Int
+        var overrideCount: Int
+        var filterName: String?
+        var stateName: String?
+        var unreconciledOnly: Bool
+        var viewportFrozenOnly: Bool
+        var viewportID: String?
+        var search: String
+        var settings: LayerSortSettings
+        var frameHeight: Float
+    }
+
+    private enum LayerListItem {
+        case header(owner: String, count: Int)
+        case row(layer: Layer, uuid: String, owner: String?)
+
+        var isHeader: Bool {
+            if case .header = self { return true }
+            return false
+        }
+    }
+
+    private struct LayerDisplayList {
+        var items: [LayerListItem]
+        var handles: [UUID]
+        var handleSet: Set<UUID>
+        var scoped: [Layer]
+        var rowH: Float
+        var headerH: Float?
+        var bottoms: [Float]
+        var totalHeight: Float
+
+        /// True while header pixels are still unknown: the next frame
+        /// renders everything and measures the first header. Headerless
+        /// lists never need this (rows are a uniform rowH).
+        var needsHeights: Bool {
+            headerH == nil && items.contains(where: { $0.isHeader })
+        }
+
+        mutating func assignHeights(headerH: Float) {
+            self.headerH = max(headerH, 1)
+            assignBottoms()
+        }
+
+        mutating func assignRowOnlyHeights() {
+            headerH = 0
+            assignBottoms()
+        }
+
+        private mutating func assignBottoms() {
+            let hh = headerH ?? 0
+            bottoms = []
+            bottoms.reserveCapacity(items.count)
+            var y: Float = 0
+            for item in items {
+                switch item {
+                case .header: y += hh
+                case .row: y += rowH
+                }
+                bottoms.append(y)
+            }
+            totalHeight = y
+        }
+    }
+
+    private static var _listCache: (key: LayerListKey, list: LayerDisplayList)?
+
     /// Read the shared persisted settings each frame so LAYERSORT
     /// commands take effect immediately in an already-open panel.
     private static func sortSettings() -> LayerSortSettings {
@@ -41,36 +121,88 @@ struct LayerPanelUI {
         return _cachedCounts
     }
 
-    /// Flat visible layer order (uncapped): host layers first, then
+    /// Cache key for the display list. Covers everything the order
+    /// depends on: document revision and table sizes, the scope filter
+    /// state, the trimmed search, the sort settings, and the UI scale
+    /// (row/header heights derive from it). Layer edits funnel through
+    /// markEdited, which bumps editRevision — the same contract the
+    /// entity-count cache already relies on.
+    private static func layerListKey(
+        for doc: CADDocument, search: String,
+        settings: LayerSortSettings, frameHeight: Float
+    ) -> LayerListKey {
+        LayerListKey(
+            docID: ObjectIdentifier(doc),
+            editRevision: doc.editRevision,
+            layerCount: doc.layerCount,
+            filterCount: doc.layerFilters.count,
+            stateCount: doc.layerStates.count,
+            overrideCount: doc.viewportLayerOverrides.count,
+            filterName: LayerManagerUI.activeFilterName,
+            stateName: LayerManagerUI.activeStateName,
+            unreconciledOnly: LayerManagerUI.unreconciledOnly,
+            viewportFrozenOnly: LayerManagerUI.viewportFrozenOnly,
+            viewportID: LayerManagerUI.selectedViewportID,
+            search: search,
+            settings: settings,
+            frameHeight: frameHeight)
+    }
+
+    /// Flat visible layer order: host layers first, then
     /// xref-dependent layers grouped by owning xref. Follows the shared
     /// sort settings (LAYERSORT command / sort strip) and name search —
-    /// the same order the rows render in.
-    private static func orderedVisibleLayers(for doc: CADDocument) -> [Layer] {
+    /// the same order the rows render in. Runs only on a key change;
+    /// per-layer owner/uuid strings resolve once here, not per frame.
+    private static func buildDisplayList(
+        for doc: CADDocument, settings: LayerSortSettings,
+        search: String, counts: [UUID: Int], rowH: Float
+    ) -> LayerDisplayList {
         let layers = LayerManagerUI.displayLayers(for: doc)
-        let settings = sortSettings()
-        let counts = settings.key == .used ? entityCounts(for: doc) : [:]
-        let search = _searchText.trimmingCharacters(
-            in: .whitespacesAndNewlines)
-        func visibleLayers(_ list: [Layer]) -> [Layer] {
-            let sorted = LayerSortPolicy.sorted(
-                list, entityCounts: counts, settings: settings)
-            guard !search.isEmpty else { return sorted }
-            return sorted.filter {
+        let sorted = LayerSortPolicy.sorted(
+            layers, entityCounts: counts, settings: settings)
+        let scoped: [Layer]
+        if search.isEmpty {
+            scoped = sorted
+        } else {
+            scoped = sorted.filter {
                 $0.name.localizedCaseInsensitiveContains(search)
             }
         }
-        var ordered = visibleLayers(
-            layers.filter { !doc.isXrefDependentLayer($0) })
-        let dependent = layers.filter { doc.isXrefDependentLayer($0) }
-        let owners = Array(Set(dependent.compactMap {
-            doc.xrefOwnerBlockName(forLayerName: $0.name)
-        })).sorted()
-        for owner in owners {
-            ordered.append(contentsOf: visibleLayers(dependent.filter {
-                doc.xrefOwnerBlockName(forLayerName: $0.name) == owner
-            }))
+        var items: [LayerListItem] = []
+        items.reserveCapacity(scoped.count + 8)
+        var handles: [UUID] = []
+        handles.reserveCapacity(scoped.count)
+        var handleSet = Set<UUID>(minimumCapacity: scoped.count)
+        var byOwner: [String: [Layer]] = [:]
+        var ownerOrder: [String] = []
+        for layer in scoped {
+            handles.append(layer.handle)
+            handleSet.insert(layer.handle)
+            if doc.isXrefDependentLayer(layer) {
+                let owner = doc.xrefOwnerBlockName(forLayerName: layer.name) ?? ""
+                if byOwner[owner] == nil { ownerOrder.append(owner) }
+                byOwner[owner, default: []].append(layer)
+            } else {
+                items.append(.row(layer: layer, uuid: layer.handle.uuidString, owner: nil))
+            }
         }
-        return ordered
+        for owner in ownerOrder.sorted() {
+            let rows = byOwner[owner] ?? []
+            items.append(.header(owner: owner, count: rows.count))
+            for layer in rows {
+                items.append(.row(layer: layer, uuid: layer.handle.uuidString, owner: owner))
+            }
+        }
+        var list = LayerDisplayList(
+            items: items, handles: handles, handleSet: handleSet,
+            scoped: scoped, rowH: rowH, headerH: nil,
+            bottoms: [], totalHeight: 0)
+        if !list.needsHeights {
+            // No xref headers: every row is rowH, known without
+            // measuring. Lists with headers warm up on first render.
+            list.assignRowOnlyHeights()
+        }
+        return list
     }
 
     /// Panel-scoped keys: Ctrl+A selects all visible layers, F2 starts
@@ -160,68 +292,129 @@ struct LayerPanelUI {
                 renderHeader(engine: engine, document: doc, isDocked: wasDocked)
                 renderSortStrip(engine: engine)
                 LayerManagerUI.searchText = _searchText
-                // Flat visible order (uncapped): selection commands and
-                // Shift-range math use this, never the render window.
-                let ordered = orderedVisibleLayers(for: doc)
-                LayerManagerUI.visibleOrder = ordered.map(\.handle)
-                LayerManagerUI.ensureSelection(for: doc)
-                _ = LayerManagerUI.renderStrips(engine: engine, document: doc)
+                // Memoized order: rebuilt only when the key changes.
+                // Selection commands and Shift-range math use the full
+                // order, never the virtualized render window.
+                let frameH = ImGuiGetFrameHeight()
+                let policy = LayerPanelPolicy(frameHeight: frameH)
+                let settings = sortSettings()
+                let search = _searchText.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
+                let key = layerListKey(
+                    for: doc, search: search,
+                    settings: settings, frameHeight: frameH)
+                if _listCache.map({ $0.key != key }) ?? true {
+                    engine.profileCount(\.layerOrderRecomputes)
+                    let counts = entityCounts(for: doc)
+                    _listCache = (key, buildDisplayList(
+                        for: doc, settings: settings, search: search,
+                        counts: counts, rowH: policy.rowHeight))
+                }
+                var listed = _listCache!.list
+                LayerManagerUI.visibleOrder = listed.handles
+                LayerManagerUI.ensureSelection(for: doc, valid: listed.handleSet)
+                engine.profileSample(\.layersStripsMs) {
+                    _ = LayerManagerUI.renderStrips(
+                        engine: engine, document: doc, scoped: listed.scoped, valid: listed.handleSet)
+                }
 
-                if ordered.isEmpty {
+                let isEditing = _editingLayerHandle != nil
+                    && _editingDocumentID == ObjectIdentifier(doc)
+                if listed.items.isEmpty {
                     ImGuiSetCursorPosX(10)
                     ImGuiTextV(layers.isEmpty ? "(no layers)" : "(no matches)")
-                } else {
-                    // Host layers first; xref-dependent layers grouped
-                    // under a header per owning xref.
-                    // Direct iteration — avoid ImGuiListClipper due to arm64e C struct ABI mismatch.
-                    var groupCounts: [String: Int] = [:]
-                    for layer in ordered {
-                        if let owner = doc.xrefOwnerBlockName(
-                            forLayerName: layer.name) {
-                            groupCounts[owner, default: 0] += 1
+                } else if isEditing || listed.needsHeights
+                    || listed.bottoms.count != listed.items.count {
+                    // Warmup (order changed while xref groups exist) or
+                    // rename editing (row heights differ): render every
+                    // item and measure the first header exactly.
+                    engine.profileCount(\.layerWarmups)
+                    var measuredHeaderH: Float?
+                    let rowsStartNs = engine.nowNs()
+                    for (displayIndex, item) in listed.items.enumerated() {
+                        engine.profileCount(\.layerRowsRendered)
+                        switch item {
+                        case .header(let owner, let count):
+                            if measuredHeaderH == nil {
+                                let y0 = ImGuiGetCursorPosY()
+                                renderOwnerHeader(engine: engine, owner: owner, count: count)
+                                measuredHeaderH = ImGuiGetCursorPosY() - y0
+                            } else {
+                                renderOwnerHeader(engine: engine, owner: owner, count: count)
+                            }
+                        case .row(let layer, _, _):
+                            renderLayerRow(
+                                engine: engine, document: doc, layer: layer,
+                                index: displayIndex, rowHeight: layerRowH,
+                                fontSize: fontSize, policy: policy)
                         }
                     }
-                    var emittedOwners = Set<String>()
-                    var rendered = 0
-                    for (displayIndex, layer) in ordered.enumerated() {
-                        if rendered >= LayerManagerUI.renderRowLimit { break }
-                        if let owner = doc.xrefOwnerBlockName(
-                            forLayerName: layer.name),
-                           !emittedOwners.contains(owner) {
-                            emittedOwners.insert(owner)
-                            let headerPos = ImGuiGetCursorScreenPos()
-                            PanelWidgets.drawIcon(
-                                "xref",
-                                drawList: ImGuiGetWindowDrawList(),
-                                center: ImVec2(
-                                    x: headerPos.x + 14,
-                                    y: headerPos.y
-                                        + ImGuiGetTextLineHeight() * 0.5),
-                                size: 14, color: engine.ui.theme.textDim)
-                            ImGuiSetCursorPosX(26)
-                            ImGuiPushStyleColor(
-                                Int32(ImGuiCol_Text.rawValue),
-                                engine.ui.theme.textDim)
-                            ImGuiTextV(
-                                "Xref: \(owner) (\(groupCounts[owner] ?? 0))")
-                            ImGuiPopStyleColor(1)
+                    engine.profileAdd(\.layersRowsMs, milliseconds: Double(engine.nowNs() &- rowsStartNs) / 1_000_000.0)
+                    if let h = measuredHeaderH {
+                        listed.assignHeights(headerH: h)
+                    } else {
+                        listed.assignRowOnlyHeights()
+                    }
+                    _listCache = (key, listed)
+                } else {
+                    // Steady state: the scroll window only. Dummy
+                    // spacers preserve the scrollbar; widget IDs stay
+                    // global (displayIndex) so selection/focus survive.
+                    let bottoms = listed.bottoms
+                    let window = ListVirtualization.visibleRange(
+                        itemCount: listed.items.count,
+                        itemBottom: { bottoms[$0] },
+                        totalHeight: listed.totalHeight,
+                        scrollY: ImGuiGetScrollY(),
+                        viewHeight: ImGuiGetWindowHeight())
+                    if window.topSpacer > 0 {
+                        ImGuiDummy(ImVec2(x: 0, y: window.topSpacer))
+                    }
+                    let rowsStartNs = engine.nowNs()
+                    for displayIndex in window.first..<window.last {
+                        engine.profileCount(\.layerRowsRendered)
+                        switch listed.items[displayIndex] {
+                        case .header(let owner, let count):
+                            renderOwnerHeader(engine: engine, owner: owner, count: count)
+                        case .row(let layer, _, _):
+                            renderLayerRow(
+                                engine: engine, document: doc, layer: layer,
+                                index: displayIndex, rowHeight: layerRowH,
+                                fontSize: fontSize, policy: policy)
                         }
-                        renderLayerRow(
-                            engine: engine,
-                            document: doc,
-                            layer: layer,
-                            index: displayIndex,
-                            rowHeight: layerRowH,
-                            fontSize: fontSize)
-                        rendered += 1
+                    }
+                    engine.profileAdd(\.layersRowsMs, milliseconds: Double(engine.nowNs() &- rowsStartNs) / 1_000_000.0)
+                    if window.bottomSpacer > 0 {
+                        ImGuiDummy(ImVec2(x: 0, y: window.bottomSpacer))
                     }
                 }
+
                 handlePanelKeys(document: doc)
             }
         }
 
         igEnd()
         ImGuiPopStyleVar(2)
+        ImGuiPopStyleColor(1)
+    }
+
+    /// Xref group header: icon + "Xref: owner (n)". Extracted so the
+    /// warmup and virtualized paths share one implementation (and the
+    /// warmup can measure its exact height).
+    private static func renderOwnerHeader(engine: PhrostEngine, owner: String, count: Int) {
+        let headerPos = ImGuiGetCursorScreenPos()
+        PanelWidgets.drawIcon(
+            "xref",
+            drawList: ImGuiGetWindowDrawList(),
+            center: ImVec2(
+                x: headerPos.x + 14,
+                y: headerPos.y + ImGuiGetTextLineHeight() * 0.5),
+            size: 14, color: engine.ui.theme.textDim)
+        ImGuiSetCursorPosX(26)
+        ImGuiPushStyleColor(
+            Int32(ImGuiCol_Text.rawValue),
+            engine.ui.theme.textDim)
+        ImGuiTextV("Xref: \(owner) (\(count))")
         ImGuiPopStyleColor(1)
     }
 
@@ -344,7 +537,8 @@ struct LayerPanelUI {
         layer: Layer,
         index: Int,
         rowHeight: Float,
-        fontSize: Float
+        fontSize: Float,
+        policy: LayerPanelPolicy
     ) {
         ImGuiPushID(Int32(index))
         defer { ImGuiPopID() }
@@ -353,13 +547,20 @@ struct LayerPanelUI {
             && _editingDocumentID == ObjectIdentifier(document) {
             renderRenameField(document: document, layer: layer, rowHeight: rowHeight)
         } else {
+            let zones = policy.rowZones
+            let isSelected = LayerManagerUI.selection.selected.contains(
+                layer.handle)
             renderSelectableRow(
                 engine: engine,
                 document: document,
                 layer: layer,
                 index: index,
                 rowHeight: rowHeight,
-                fontSize: fontSize)
+                fontSize: fontSize,
+                policy: policy,
+                zones: zones,
+                isSelected: isSelected,
+                uuid: layer.handle.uuidString)
         }
 
         renderColorPopup(document: document, layer: layer, index: index)
@@ -372,11 +573,13 @@ struct LayerPanelUI {
         layer: Layer,
         index: Int,
         rowHeight: Float,
-        fontSize: Float
+        fontSize: Float,
+        policy: LayerPanelPolicy,
+        zones: LayerPanelPolicy.RowZones,
+        isSelected: Bool,
+        uuid: String
     ) {
         let isActive = document.activeLayerID == layer.handle
-        let isSelected = LayerManagerUI.selection.selected.contains(
-            layer.handle)
 
         ImGuiSetCursorPosX(0)
         ImGuiPushStyleColor(
@@ -402,8 +605,6 @@ struct LayerPanelUI {
         // Status (current-layer check) | eye | swatch | name | props.
         // Zones come from the shared policy so drawing, hit-testing,
         // and the rename field can never drift apart.
-        let policy = LayerPanelPolicy(frameHeight: ImGuiGetFrameHeight())
-        let zones = policy.rowZones
         let statusMaxX = rowMin.x + zones.statusEnd
         let eyeMaxX = rowMin.x + zones.eyeEnd
         let swatchMaxX = rowMin.x + zones.swatchEnd
@@ -419,9 +620,9 @@ struct LayerPanelUI {
             } else if mouse.x < eyeMaxX {
                 toggleRowVisibility(document: document, layer: layer)
             } else if mouse.x < swatchMaxX {
-                ImGuiOpenPopup("##LayerColorPopup\(layer.handle.uuidString)", 0)
+                ImGuiOpenPopup("##LayerColorPopup\(uuid)", 0)
             } else if mouse.x >= propsMinX {
-                ImGuiOpenPopup("##LayerPropsPopup\(layer.handle.uuidString)", 0)
+                ImGuiOpenPopup("##LayerPropsPopup\(uuid)", 0)
             } else {
                 LayerManagerUI.selection.click(
                     handle: layer.handle,
