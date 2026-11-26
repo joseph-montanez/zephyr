@@ -13,6 +13,35 @@ import SwiftSDL
 // MARK: - Tessellation Input / Output Types
 // =========================================================================
 
+/// One SDF glyph quad in renderOrigin-local coordinates, produced by the
+/// Step 3 main-actor pre-pass. Corners are in text-local order: `c0`/`c1`
+/// on the bearing (ink-top) edge — the larger local Y, which renders at
+/// the visual bottom in this Y-down world — and `c2`/`c3` on the opposite
+/// edge. `uv` is the normalized atlas cell rect (v grows through cell
+/// rows from glyph top). The
+/// tessellator emits two triangles per quad with mode=1 and applies the
+/// zoom fade to `color` before emission. `color` is the RAW entity color;
+/// display adjustment happens at merge time (see `mergeImageInputs`),
+/// mirroring the sprite path.
+public struct GlyphQuad: Sendable {
+    public var corners: [SDL_FPoint]
+    public var uv: SDL_FRect
+    public var color: (UInt8, UInt8, UInt8, UInt8)
+    public var entityIndex: UInt32
+
+    public init(
+        corners: [SDL_FPoint],
+        uv: SDL_FRect,
+        color: (UInt8, UInt8, UInt8, UInt8),
+        entityIndex: UInt32
+    ) {
+        self.corners = corners
+        self.uv = uv
+        self.color = color
+        self.entityIndex = entityIndex
+    }
+}
+
 /// Value-type snapshot of a RenderPrimitive's tessellation-relevant fields.
 /// Safe to pass across actor boundaries — the detached build task never touches
 /// the live RenderPrimitive.
@@ -46,6 +75,11 @@ public struct TessInput: Sendable {
     /// of vector geometry. Nil for vectors.
     public let imageName: String?
 
+    /// SDF glyph quads for Step 3 text inputs. When non-empty, `tessellate`
+    /// emits one 2-triangle quad per entry with mode=1 instead of vector
+    /// geometry (the `type` field is then an unused placeholder).
+    public let glyphs: [GlyphQuad]
+
     public init(
         type: PrimitiveType,
         points: [SDL_FPoint],
@@ -63,7 +97,8 @@ public struct TessInput: Sendable {
         pointStyle: Int = 0,
         pointSize: Double = 0,
         sortZ: Double = 0,
-        imageName: String? = nil
+        imageName: String? = nil,
+        glyphs: [GlyphQuad] = []
     ) {
         self.type = type
         self.points = points
@@ -82,6 +117,7 @@ public struct TessInput: Sendable {
         self.pointSize = pointSize
         self.sortZ = sortZ
         self.imageName = imageName
+        self.glyphs = glyphs
     }
 
     /// Resolve a raw PDSIZE to world units against the region height.
@@ -121,6 +157,13 @@ public struct VertexBuildResult: Sendable {
     /// Displayed in PerfStats; zoom in to recover full detail.
     public let capped: Bool
 
+    /// Atlas generation this build tessellated against. `applyVertexBuild`
+    /// discards the result when it no longer matches the live atlas, so a
+    /// build that started before an overflow reset can never upload stale
+    /// UVs. Step 1 never bumps the generation, so this is always 0 until
+    /// Step 3 packs glyphs.
+    public let atlasGeneration: Int
+
     public init(
         vertices: [CADVertex],
         batches: [CADDrawBatch],
@@ -132,7 +175,8 @@ public struct VertexBuildResult: Sendable {
         regionMaxX: Double,
         regionMaxY: Double,
         builtZoom: Double,
-        mutationGen: Int
+        mutationGen: Int,
+        atlasGeneration: Int = 0
     ) {
         self.vertices = vertices
         self.batches = batches
@@ -145,6 +189,7 @@ public struct VertexBuildResult: Sendable {
         self.regionMaxY = regionMaxY
         self.builtZoom = builtZoom
         self.mutationGen = mutationGen
+        self.atlasGeneration = atlasGeneration
     }
 }
 
@@ -184,12 +229,13 @@ public final class CADVertexBufferBuilder {
     /// killing the GPU device. Chunked upload is the follow-up.
     internal static let maxSingleVertexUploadBytes: UInt64 = 512 * 1024 * 1024
 
-    /// Upload size for a vertex count, or nil when it cannot be created:
-    /// empty, overflowing a 32-bit GPU size, or over the single-buffer
-    /// budget. Callers keep the previous buffer on nil.
+    /// Upload size for a vertex count in the unified 32-byte layout, or
+    /// nil when it cannot be created: empty, overflowing a 32-bit GPU
+    /// size, or over the single-buffer budget. Callers keep the previous
+    /// buffer on nil.
     internal static func vertexUploadByteSize(vertexCount: Int) -> UInt64? {
         guard vertexCount > 0 else { return nil }
-        let bytes = UInt64(vertexCount) * UInt64(MemoryLayout<CADVertex>.stride)
+        let bytes = UInt64(vertexCount) * UInt64(MemoryLayout<UnifiedCADVertex>.stride)
         guard bytes <= UInt64(UInt32.max), bytes <= maxSingleVertexUploadBytes else { return nil }
         return bytes
     }
@@ -256,7 +302,7 @@ public final class CADVertexBufferBuilder {
             // triangles draw as long streaks across the map).
             let granularity: UInt32
             switch batch.pipelineType {
-            case .triangle, .aaLine, .textured: granularity = 3
+            case .triangle, .aaLine, .textured, .glyphs: granularity = 3
             case .line: granularity = 2
             case .point: granularity = 1
             }
@@ -307,7 +353,8 @@ public final class CADVertexBufferBuilder {
         region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
         mutationGen: Int,
         hairlineBudgetOverride: Int? = nil,
-        maxTotalVertsOverride: Int? = nil
+        maxTotalVertsOverride: Int? = nil,
+        atlasGeneration: Int = 0
     ) -> VertexBuildResult? {
         // Pre-allocate array capacities.
         var estimatedVertices = 0
@@ -316,6 +363,7 @@ public final class CADVertexBufferBuilder {
             estimatedVertices += input.points.count * 6
             estimatedVertices += input.corners.count
             estimatedVertices += input.rects.count * 6
+            estimatedVertices += input.glyphs.count * 6
             // Hairline-eligible inputs mirror the pipeType branch below:
             // plain hairlines that would be upgraded to 1px quads.
             switch input.type {
@@ -779,6 +827,43 @@ public final class CADVertexBufferBuilder {
                         }
                     }
                 }
+            } else if !input.glyphs.isEmpty {
+                // Step 3: SDF glyph quads share the atlas, so every glyph
+                // rides the .glyphs pipeline and consecutive runs merge.
+                // uv carries the atlas cell; mode=1 is tagged at sidecar
+                // conversion. Zoom fade mirrors the sprite path: below 3px
+                // a glyph is unreadable speckle (skip), 3-5px fades out.
+                for quad in input.glyphs where quad.corners.count >= 4 {
+                    let c = quad.corners
+                    var finite = true
+                    for q in c where !q.x.isFinite || !q.y.isFinite { finite = false }
+                    guard finite else { continue }
+                    let hWorld = hypot(c[0].x - c[3].x, c[0].y - c[3].y)
+                    let pxH = Double(hWorld) * Double(safePixelZoom)
+                    guard pxH > 3.0 else { continue }
+                    var qa = Float(quad.color.3) / 255.0
+                    if pxH < 5.0 { qa *= Float((pxH - 3.0) / 2.0) }
+                    let qr = Float(quad.color.0) / 255.0
+                    let qg = Float(quad.color.1) / 255.0
+                    let qb = Float(quad.color.2) / 255.0
+                    let u0 = quad.uv.x, v0 = quad.uv.y
+                    let u1 = quad.uv.x + quad.uv.w, v1 = quad.uv.y + quad.uv.h
+                    // World is Y-down (camera maps +Y down-screen), so the
+                    // quad's bearing edge c0/c1 (larger local Y) renders at
+                    // the visual bottom while c2/c3 (smaller Y) render at
+                    // the top. The atlas cell's first rows (v0, glyph top)
+                    // therefore pair with the min-Y edge c2/c3 — the same
+                    // min-Y→v0 pairing the sprite renderer uses — NOT the
+                    // image index convention (image c0 is the insertion
+                    // corner, a different geometric corner than glyph c0).
+                    // c0→(u0,v1), c1→(u1,v1), c2→(u1,v0), c3→(u0,v0).
+                    vertices.append(CADVertex(x: c[0].x, y: c[0].y, r: qr, g: qg, b: qb, a: qa, u: u0, v: v1))
+                    vertices.append(CADVertex(x: c[1].x, y: c[1].y, r: qr, g: qg, b: qb, a: qa, u: u1, v: v1))
+                    vertices.append(CADVertex(x: c[2].x, y: c[2].y, r: qr, g: qg, b: qb, a: qa, u: u1, v: v0))
+                    vertices.append(CADVertex(x: c[0].x, y: c[0].y, r: qr, g: qg, b: qb, a: qa, u: u0, v: v1))
+                    vertices.append(CADVertex(x: c[2].x, y: c[2].y, r: qr, g: qg, b: qb, a: qa, u: u1, v: v0))
+                    vertices.append(CADVertex(x: c[3].x, y: c[3].y, r: qr, g: qg, b: qb, a: qa, u: u0, v: v0))
+                }
             } else {
                 switch input.type {
                 case .point, .points:
@@ -1029,6 +1114,9 @@ public final class CADVertexBufferBuilder {
             if let imageName = input.imageName, !imageName.isEmpty {
                 pipeType = .textured
                 batchImageName = imageName
+            } else if !input.glyphs.isEmpty {
+                pipeType = .glyphs
+                batchImageName = nil
             } else {
                 batchImageName = nil
                 switch input.type {
@@ -1092,7 +1180,8 @@ public final class CADVertexBufferBuilder {
             regionMaxX: region.maxX,
             regionMaxY: region.maxY,
             builtZoom: Double(safePixelZoom),
-            mutationGen: mutationGen
+            mutationGen: mutationGen,
+            atlasGeneration: atlasGeneration
         )
     }
 
@@ -1108,11 +1197,13 @@ public final class CADVertexBufferBuilder {
         antiAliasLines: Bool,
         hairlineQuads: Bool,
         region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
-        mutationGen: Int
+        mutationGen: Int,
+        atlasGeneration: Int = 0
     ) async {
         guard let result = Self.tessellate(
             inputs, cameraZoom: cameraZoom, pixelScale: pixelScale, antiAliasLines: antiAliasLines,
-            hairlineQuads: hairlineQuads, region: region, mutationGen: mutationGen)
+            hairlineQuads: hairlineQuads, region: region, mutationGen: mutationGen,
+            atlasGeneration: atlasGeneration)
         else {
             // Cancelled mid-loop — don't stash anything.
             return

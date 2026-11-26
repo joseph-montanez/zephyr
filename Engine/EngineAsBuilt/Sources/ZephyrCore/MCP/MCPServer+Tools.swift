@@ -684,9 +684,10 @@ extension MCPServer {
                                          r: c.r, g: c.g, b: c.b, a: c.a)
                     }
                 }
-            case .triangle, .aaLine, .textured:
+            case .triangle, .aaLine, .textured, .glyphs:
                 // Textured quads rasterize with their tint color (the MCP
-                // thumbnail has no GPU texture sampling).
+                // thumbnail has no GPU texture sampling); glyph quads
+                // likewise (no SDF in the CPU rasterizer).
                 var i = start
                 while i + 2 < end {
                     let v0 = result.vertices[i]

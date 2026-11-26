@@ -192,14 +192,13 @@ if ($dxcCandidates) {
     
     # Needs to be wrapped in vcvars context for ARM64 runtime dependencies
     $dxcLines = @(
-        "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad.vert.dxil`" `"$swiftBuildDir\Shaders\cad.vert.hlsl`"",
-        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad.frag.dxil`" `"$swiftBuildDir\Shaders\cad.frag.hlsl`"",
-        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_aa.frag.dxil`" `"$swiftBuildDir\Shaders\cad_aa.frag.hlsl`"",
-        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_textured.frag.dxil`" `"$swiftBuildDir\Shaders\cad_textured.frag.hlsl`"",
+        "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad_unified.vert.dxil`" `"$swiftBuildDir\Shaders\cad_unified.vert.hlsl`"",
+        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_unified.frag.dxil`" `"$swiftBuildDir\Shaders\cad_unified.frag.hlsl`"",
+        "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad_unified_id.vert.dxil`" `"$swiftBuildDir\Shaders\cad_unified_id.vert.hlsl`"",
+        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_unified_id.frag.dxil`" `"$swiftBuildDir\Shaders\cad_unified_id.frag.hlsl`"",
+        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_unified_textured.frag.dxil`" `"$swiftBuildDir\Shaders\cad_unified_textured.frag.hlsl`"",
         "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\imgui.vert.dxil`" `"$swiftBuildDir\Shaders\imgui.vert.hlsl`"",
-        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\imgui.frag.dxil`" `"$swiftBuildDir\Shaders\imgui.frag.hlsl`"",
-        "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad_id.vert.dxil`" `"$swiftBuildDir\Shaders\cad_id.vert.hlsl`"",
-        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_id.frag.dxil`" `"$swiftBuildDir\Shaders\cad_id.frag.hlsl`""
+        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\imgui.frag.dxil`" `"$swiftBuildDir\Shaders\imgui.frag.hlsl`""
     )
     $dxcScriptPath = "$env:TEMP\compile-shaders-local-$PID.cmd"
     Set-Content -Path $dxcScriptPath -Encoding ASCII -Value (@(

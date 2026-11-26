@@ -52,6 +52,10 @@ public final class CADRendererBridge {
     /// legacy sprite path. Rebuilt in `applySpecs`, cleared in `clear()`.
     /// Main-thread only.
     internal var imageTessInputs: [TessInput] = []
+    /// Step 3 glyph quads in draw order (stable-sorted by sortZ like
+    /// images). Populated by the main-actor pre-pass in `applySpecs`;
+    /// merged into the tessellator stream in `mergeImageInputs`.
+    internal var glyphTessInputs: [TessInput] = []
     /// Image asset snapshot backing `imageTessInputs`, for main-thread GPU
     /// texture resolution at vertex-buffer upload time. Main-thread only.
     internal var imageAssetsForGPU: [String: CADImageAsset] = [:]
@@ -2355,6 +2359,9 @@ public final class CADRendererBridge {
 
 
     /// Apply computed specs to geometryManager. Must run on main actor.
+    /// `glyphResetUsed` is the Step 3 single-reset latch: the first atlas
+    /// overflow resets the atlas and replays the whole build once; a
+    /// second overflow degrades the remaining text to sprites.
     private func applySpecs(
         _ results: [EntityResult],
         into geometryManager: GeometryManager,
@@ -2362,7 +2369,8 @@ public final class CADRendererBridge {
         imageStore: [String: CADImageAsset],
         viewportBackground: (UInt8, UInt8, UInt8, UInt8),
         splineTessellationDivisor: Double = 5000.0,
-        engine: PhrostEngine
+        engine: PhrostEngine,
+        glyphResetUsed: Bool = false
     ) -> [UUID: UInt32] {
         // Clear old primitives atomically
         geometryManager.clearAll()
@@ -2374,6 +2382,7 @@ public final class CADRendererBridge {
         entityPrimitiveMap.removeAll()
         entitySpriteMap.removeAll()
         imageTessInputs.removeAll()
+        glyphTessInputs.removeAll()
         imageAssetsForGPU.removeAll()
         var newEntityIndexToHandle: [UInt32: UUID] = [:]
         var newHandleToEntityIndex: [UUID: UInt32] = [:]
@@ -2406,7 +2415,14 @@ public final class CADRendererBridge {
 
             var spriteIDs: [SpriteID] = []
             spriteIDs.reserveCapacity(res.textSprites.count)
-            for ts in res.textSprites {
+            // Step 3 glyph pre-pass gate (mirrors the image gpuImagePath
+            // gate): unclipped text takes interleaved atlas quads when the
+            // unified pipeline + texture exist; clipped text has no
+            // UV-aware clip in the GPU pass and keeps sprites.
+            let glyphPathReady = engine.renderer.cadTrianglePipeline != nil
+                && engine.renderer.unifiedAtlasTexture != nil
+                && res.clipPolygon == nil
+            func renderSprites(_ ts: TextSpriteSpec) {
                 let rendered = engine.textManager.addCADTextSprites(
                     text: ts.text,
                     fontPath: ts.fontPath,
@@ -2447,6 +2463,72 @@ public final class CADRendererBridge {
                         }
                     }
                 }
+            }
+            for ts in res.textSprites {
+                if glyphPathReady {
+                    switch engine.textManager.layoutGlyphQuads(
+                        spec: ts,
+                        entityIndex: idx,
+                        atlas: engine.renderer.unifiedAtlas,
+                        renderOrigin: geometryManager.renderOrigin,
+                        viewportBackground: viewportBackground)
+                    {
+                    case .quads(let laidOut):
+                        // Masks + underlines are vector geometry shared by
+                        // both paths; only the text quads differ.
+                        if let corners = laidOut.maskCorners {
+                            let maskID = geometryManager.addFillCorners(
+                                corners, z: laidOut.maskZ, color: laidOut.maskColor)
+                            if let mask = geometryManager.getPrimitive(id: maskID) {
+                                mask.entityIndex = idx
+                                mask.usesViewportBackgroundColor = laidOut.maskUsesViewportBackground
+                            }
+                            primIDs.append(maskID)
+                        }
+                        for (a, b) in laidOut.underlineSegments {
+                            let underlineID = geometryManager.addLine(
+                                x1: a.x, y1: a.y, x2: b.x, y2: b.y,
+                                z: laidOut.underlineZ, color: laidOut.underlineColor)
+                            if let prim = geometryManager.getPrimitive(id: underlineID) {
+                                prim.entityIndex = idx
+                            }
+                            primIDs.append(underlineID)
+                        }
+                        glyphTessInputs.append(TessInput(
+                            type: .fillRect,
+                            points: [], rects: [], corners: [],
+                            color: ts.color,
+                            lineWeight: 0,
+                            geomWidth: 0,
+                            entityIndex: idx,
+                            sortZ: laidOut.sortZ,
+                            glyphs: laidOut.quads))
+                        continue
+                    case .fallback:
+                        break
+                    case .overflow:
+                        if !glyphResetUsed {
+                            // Single-reset rule: evict stale drawings, drop
+                            // every cached chunk, and replay the whole build
+                            // so only current-build glyphs get packed.
+                            let atlas = engine.renderer.unifiedAtlas
+                            atlas.resetForCurrentBuild()
+                            atlas.bumpGeneration()
+                            engine.renderer.invalidateAllBuiltState()
+                            return applySpecs(
+                                results,
+                                into: geometryManager,
+                                spriteManager: spriteManager,
+                                imageStore: imageStore,
+                                viewportBackground: viewportBackground,
+                                splineTessellationDivisor: splineTessellationDivisor,
+                                engine: engine,
+                                glyphResetUsed: true)
+                        }
+                        break
+                    }
+                }
+                renderSprites(ts)
             }
             if !spriteIDs.isEmpty {
                 entitySpriteMap[res.handle, default: []].append(contentsOf: spriteIDs)
@@ -2560,6 +2642,13 @@ public final class CADRendererBridge {
         if !imageTessInputs.isEmpty {
             print("[CADBridge] \(imageTessInputs.count) image(s) in GPU pass (draw-ordered textured quads)")
         }
+        // Glyph draw order likewise (stable sort keeps same-entity runs).
+        if glyphTessInputs.count > 1 {
+            glyphTessInputs.sort { $0.sortZ < $1.sortZ }
+        }
+        if !glyphTessInputs.isEmpty {
+            print("[CADBridge] \(glyphTessInputs.count) text entit(ies) in GPU pass (draw-ordered SDF quads)")
+        }
         imageAssetsForGPU = imageStore
 
         // Store entity index → handle mapping for GPU ID-buffer pass
@@ -2583,6 +2672,7 @@ public final class CADRendererBridge {
         entityPrimitiveMap.removeAll()
         entitySpriteMap.removeAll()
         imageTessInputs.removeAll()
+        glyphTessInputs.removeAll()
         imageAssetsForGPU.removeAll()
     }
 

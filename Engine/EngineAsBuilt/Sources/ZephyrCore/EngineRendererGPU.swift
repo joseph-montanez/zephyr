@@ -7,6 +7,9 @@ import ImGui
 // Windows builds. Construct the typed values from SDL_gpu.h raw values.
 private let gpuTextureFormatInvalid = SDL_GPUTextureFormat(rawValue: 0)
 private let gpuTextureFormatRGBA8UNorm = SDL_GPUTextureFormat(rawValue: 4)
+// SDL_gpu.h order: INVALID=0, A8_UNORM=1, R8_UNORM=2, ... (RGBA8_UNORM=4
+// and R32_UINT=40 already match, anchoring this).
+private let gpuTextureFormatR8UNorm = SDL_GPUTextureFormat(rawValue: 2)
 private let gpuTextureFormatR32UInt = SDL_GPUTextureFormat(rawValue: 40)
 private let gpuTextureType2D = SDL_GPUTextureType(rawValue: 0)
 private let gpuSampleCount1 = SDL_GPUSampleCount(rawValue: 0)
@@ -109,28 +112,31 @@ extension EngineRenderer {
     // MARK: - GPU Pipeline Initialization
 
     /// Creates all GPU pipelines: CAD geometry pipelines (lines, points,
-    /// triangles, anti-aliased variants), ImGui pipeline, and ID-buffer
-    /// pipeline for GPU-based entity picking.
+    /// triangles incl. analytical-AA and SDF-glyph variants, textured
+    /// images), ImGui pipeline, and ID-buffer pipelines for GPU picking.
+    /// Every CAD pipeline shares the 32-byte unified vertex layout.
     ///
     /// - Returns: `true` if all required pipelines were created successfully.
     internal func initGPUPipelines() -> Bool {
-        // Load shaders
-        cadVertShader = loadGPUShader(name: "cad.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
-        cadFragShader = loadGPUShader(name: "cad.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT)
-        cadAAFragShader = loadGPUShader(name: "cad_aa.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT)
-        cadTexturedFragShader = loadGPUShader(name: "cad_textured.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT, samplerCount: 1)
+        // Load shaders (all CAD shaders on the unified layout)
+        cadUnifiedVertShader = loadGPUShader(name: "cad_unified.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
+        cadUnifiedFragShader = loadGPUShader(name: "cad_unified.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT, samplerCount: 1, uniformBufferCount: 1)
+        cadUnifiedTexturedFragShader = loadGPUShader(name: "cad_unified_textured.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT, samplerCount: 1)
+        cadUnifiedIDVertShader = loadGPUShader(name: "cad_unified_id.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
+        cadUnifiedIDFragShader = loadGPUShader(name: "cad_unified_id.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT)
         imguiVertShader = loadGPUShader(name: "imgui.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1)
         imguiFragShader = loadGPUShader(name: "imgui.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT, samplerCount: 1)
 
-        guard cadVertShader != nil, cadFragShader != nil, cadAAFragShader != nil,
+        guard cadUnifiedVertShader != nil, cadUnifiedFragShader != nil,
+              cadUnifiedIDVertShader != nil, cadUnifiedIDFragShader != nil,
               imguiVertShader != nil, imguiFragShader != nil else {
             print("Failed to load shaders.")
             return false
         }
         // Textured image quads are optional: without the shader, images
-        // keep the legacy sprite path (batches skip at draw time).
-        if cadTexturedFragShader == nil {
-            print("No cad_textured.frag shader; raster images fall back to sprites.")
+        // keep the sprite path (batches skip at draw time).
+        if cadUnifiedTexturedFragShader == nil {
+            print("No cad_unified_textured.frag shader; raster images fall back to sprites.")
         }
 
         let swapchainFormat = SDL_GetGPUSwapchainTextureFormat(engine.gpuDevice, engine.window)
@@ -171,9 +177,30 @@ extension EngineRenderer {
         guard createCADPipelines(swapchainFormat: swapchainFormat, blendState: blendState) else {
             return false
         }
+        cadPipelineSwapchainFormat = swapchainFormat
 
-        // --- ID-Buffer Pipeline (GPU entity picking) ---
+        // --- ID-Buffer Pipelines (GPU entity picking, unified layout) ---
         createIDBufferPipeline()
+
+        // --- Unified atlas texture (R8 SDF coverage; the uber-shader
+        // reads .r). fontSampler already matches the required
+        // linear/clamp/no-mips setup, so the atlas reuses it instead of
+        // a duplicate sampler.
+        var atlasInfo = SDL_GPUTextureCreateInfo()
+        atlasInfo.type = gpuTextureType2D
+        atlasInfo.format = gpuTextureFormatR8UNorm
+        atlasInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER
+        atlasInfo.width = UInt32(UnifiedAtlas.size)
+        atlasInfo.height = UInt32(UnifiedAtlas.size)
+        atlasInfo.layer_count_or_depth = 1
+        atlasInfo.num_levels = 1
+        atlasInfo.sample_count = gpuSampleCount1
+        unifiedAtlasTexture = SDL_CreateGPUTexture(engine.gpuDevice, &atlasInfo)
+        if unifiedAtlasTexture == nil {
+            print("Failed to create unified atlas texture: \(String(cString: SDL_GetError()))")
+        } else {
+            uploadAtlasWhiteBlock()
+        }
 
         // --- ImGui Pipeline ---
         guard createImGuiPipeline(swapchainFormat: swapchainFormat, blendState: blendState) else {
@@ -183,8 +210,10 @@ extension EngineRenderer {
         return true
     }
 
-    /// Creates the CAD geometry pipelines: line-list, point-list, triangle-list,
-    /// and anti-aliased triangle-list variants.
+    /// Creates the CAD geometry pipelines: line-list, point-list,
+    /// triangle-list (solids, analytical-AA quads, and SDF glyphs share
+    /// the uber-shader), plus the textured-image variant. All on the
+    /// 32-byte unified vertex layout.
     private func createCADPipelines(
         swapchainFormat: SDL_GPUTextureFormat,
         blendState: SDL_GPUColorTargetBlendState
@@ -195,15 +224,18 @@ extension EngineRenderer {
         )
         var cadColorDescs = [cadColorDesc]
 
-        // Vertex attributes for CADVertex (stride = 36 with entityIndex, u, v)
+        // Unified 32-byte vertex: pos float2@0, uv float2@8,
+        // color UBYTE4_NORM@16, entityIndex uint@20, mode uint@24, aux@28.
         let cadAttributes = [
             SDL_GPUVertexAttribute(location: 0, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 0),
-            SDL_GPUVertexAttribute(location: 1, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 8),
-            SDL_GPUVertexAttribute(location: 2, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 32),
-            SDL_GPUVertexAttribute(location: 3, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 24)
+            SDL_GPUVertexAttribute(location: 1, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 8),
+            SDL_GPUVertexAttribute(location: 2, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offset: 16),
+            SDL_GPUVertexAttribute(location: 3, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 20),
+            SDL_GPUVertexAttribute(location: 4, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 24),
+            SDL_GPUVertexAttribute(location: 5, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 28)
         ]
         let cadBindings = [
-            SDL_GPUVertexBufferDescription(slot: 0, pitch: 36, input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX, instance_step_rate: 0)
+            SDL_GPUVertexBufferDescription(slot: 0, pitch: 32, input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX, instance_step_rate: 0)
         ]
 
         let success = cadAttributes.withUnsafeBufferPointer { attrBuf in
@@ -214,7 +246,7 @@ extension EngineRenderer {
                         vertex_buffer_descriptions: bindBuf.baseAddress,
                         num_vertex_buffers: 1,
                         vertex_attributes: attrBuf.baseAddress,
-                        num_vertex_attributes: 4
+                        num_vertex_attributes: 6
                     )
 
                     let targetInfo = SDL_GPUGraphicsPipelineTargetInfo(
@@ -253,8 +285,8 @@ extension EngineRenderer {
                     )
 
                     var pipelineCreateInfo = SDL_GPUGraphicsPipelineCreateInfo(
-                        vertex_shader: cadVertShader,
-                        fragment_shader: cadFragShader,
+                        vertex_shader: cadUnifiedVertShader,
+                        fragment_shader: cadUnifiedFragShader,
                         vertex_input_state: vertexInput,
                         primitive_type: SDL_GPU_PRIMITIVETYPE_LINELIST,
                         rasterizer_state: rasterizer,
@@ -269,28 +301,25 @@ extension EngineRenderer {
                     pipelineCreateInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_POINTLIST
                     cadPointPipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &pipelineCreateInfo)
 
+                    // Fills, analytical-AA quads, and SDF glyphs share the
+                    // uber-shader on one triangle-list pipeline; the vertex
+                    // mode tag selects the fragment path per batch.
                     pipelineCreateInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST
                     cadTrianglePipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &pipelineCreateInfo)
 
-                    // AA pipelines — use cad_aa.frag, TRIANGLELIST only
-                    pipelineCreateInfo.fragment_shader = cadAAFragShader
-                    pipelineCreateInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST
-                    cadLineAAPipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &pipelineCreateInfo)
-                    cadTriangleAAPipeline = cadLineAAPipeline
-
                     // Textured image quads — same triangle-list layout and
                     // blend state; the fragment shader samples the bound
-                    // texture (one sampler) instead of emitting flat color.
-                    // Missing shader file (older packaging) disables images
-                    // in the GPU pass; batches then skip at draw time.
-                    if let texturedFrag = cadTexturedFragShader {
+                    // texture (one sampler) instead of flat color or SDF.
+                    // Missing shader disables images in the GPU pass;
+                    // batches skip at draw time and fall back to sprites.
+                    if let texturedFrag = cadUnifiedTexturedFragShader {
                         pipelineCreateInfo.fragment_shader = texturedFrag
                         pipelineCreateInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST
                         cadTexturedPipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &pipelineCreateInfo)
                     }
 
                     return cadLinePipeline != nil && cadPointPipeline != nil
-                        && cadTrianglePipeline != nil && cadLineAAPipeline != nil
+                        && cadTrianglePipeline != nil
                 }
             }
         }
@@ -307,10 +336,9 @@ extension EngineRenderer {
     /// A ring buffer of 3 transfer buffers enables async readback without
     /// CPU stalls.
     private func createIDBufferPipeline() {
-        cadIDVertShader = loadGPUShader(name: "cad_id.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
-        cadIDFragShader = loadGPUShader(name: "cad_id.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT)
-
-        guard cadIDVertShader != nil, cadIDFragShader != nil else { return }
+        // Same unified vertex as the color pass; the ID fragment only
+        // needs entityIndex, so it is layout-independent.
+        guard cadUnifiedIDVertShader != nil, cadUnifiedIDFragShader != nil else { return }
 
         // No blending — just write entity index as uint
         var idBlendState = SDL_GPUColorTargetBlendState()
@@ -324,15 +352,17 @@ extension EngineRenderer {
         )
         var idColorDescs = [idColorDesc]
 
-        // Same vertex layout as main CAD pipeline (stride=36)
+        // Unified 32-byte vertex layout (same as the color pass).
         let idAttributes = [
             SDL_GPUVertexAttribute(location: 0, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 0),
-            SDL_GPUVertexAttribute(location: 1, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offset: 8),
-            SDL_GPUVertexAttribute(location: 2, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 32),
-            SDL_GPUVertexAttribute(location: 3, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 24)
+            SDL_GPUVertexAttribute(location: 1, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 8),
+            SDL_GPUVertexAttribute(location: 2, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offset: 16),
+            SDL_GPUVertexAttribute(location: 3, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 20),
+            SDL_GPUVertexAttribute(location: 4, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 24),
+            SDL_GPUVertexAttribute(location: 5, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 28)
         ]
         let idBindings = [
-            SDL_GPUVertexBufferDescription(slot: 0, pitch: 36, input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX, instance_step_rate: 0)
+            SDL_GPUVertexBufferDescription(slot: 0, pitch: 32, input_rate: SDL_GPU_VERTEXINPUTRATE_VERTEX, instance_step_rate: 0)
         ]
 
         let idSuccess = idAttributes.withUnsafeBufferPointer { attrBuf in
@@ -342,7 +372,7 @@ extension EngineRenderer {
                         vertex_buffer_descriptions: bindBuf.baseAddress,
                         num_vertex_buffers: 1,
                         vertex_attributes: attrBuf.baseAddress,
-                        num_vertex_attributes: 4
+                        num_vertex_attributes: 6
                     )
                     let targetInfo = SDL_GPUGraphicsPipelineTargetInfo(
                         color_target_descriptions: colorBuf.baseAddress,
@@ -379,8 +409,8 @@ extension EngineRenderer {
                     )
 
                     var pipelineCreateInfo = SDL_GPUGraphicsPipelineCreateInfo(
-                        vertex_shader: cadIDVertShader,
-                        fragment_shader: cadIDFragShader,
+                        vertex_shader: cadUnifiedIDVertShader,
+                        fragment_shader: cadUnifiedIDFragShader,
                         vertex_input_state: vertexInput,
                         primitive_type: SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
                         rasterizer_state: rasterizer,
@@ -618,6 +648,50 @@ extension EngineRenderer {
         return texture
     }
 
+    /// Uploads the atlas white block (4x4 of 255 at origin) once at init.
+    /// Submitted with a fence wait so the texture is valid before any
+    /// render pass can sample it.
+    private func uploadAtlasWhiteBlock() {
+        guard let texture = unifiedAtlasTexture else { return }
+        let b = UnifiedAtlas.whiteBlockPixels
+        let bytes = b * b
+        let white = [UInt8](repeating: 255, count: bytes)
+        var bufferCreateInfo = SDL_GPUTransferBufferCreateInfo()
+        bufferCreateInfo.usage = SDL_GPUTransferBufferUsage(rawValue: 0)
+        bufferCreateInfo.size = UInt32(bytes)
+        guard let tb = SDL_CreateGPUTransferBuffer(engine.gpuDevice, &bufferCreateInfo),
+              let mapped = SDL_MapGPUTransferBuffer(engine.gpuDevice, tb, false)
+        else { return }
+        _ = white.withUnsafeBytes { ptr in
+            memcpy(mapped, ptr.baseAddress!, bytes)
+        }
+        SDL_UnmapGPUTransferBuffer(engine.gpuDevice, tb)
+        guard let cmd = SDL_AcquireGPUCommandBuffer(engine.gpuDevice),
+              let cp = SDL_BeginGPUCopyPass(cmd)
+        else {
+            SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, tb)
+            return
+        }
+        var src = SDL_GPUTextureTransferInfo()
+        src.transfer_buffer = tb
+        src.offset = 0
+        src.pixels_per_row = UInt32(b)
+        src.rows_per_layer = UInt32(b)
+        var dstRegion = SDL_GPUTextureRegion()
+        dstRegion.texture = texture
+        dstRegion.w = UInt32(b)
+        dstRegion.h = UInt32(b)
+        dstRegion.d = 1
+        SDL_UploadToGPUTexture(cp, &src, &dstRegion, false)
+        SDL_EndGPUCopyPass(cp)
+        if let fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) {
+            var fences: [OpaquePointer?] = [fence]
+            _ = SDL_WaitForGPUFences(engine.gpuDevice, true, &fences, 1)
+            SDL_ReleaseGPUFence(engine.gpuDevice, fence)
+        }
+        SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, tb)
+    }
+
     // MARK: - Cleanup
 
     /// Performs all GPU resource cleanup. Called from `deinit` via
@@ -648,17 +722,22 @@ extension EngineRenderer {
         engine.textManager.fontCache.removeAll()
         engine.fontCache.removeAll()
 
-        // Release pipelines, shaders, sampler
+        // Release pipelines, shaders, sampler (all CAD on the unified layout)
         if let p = cadLinePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadPointPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadTrianglePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
-        if let p = cadLineAAPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadTexturedPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
+        if let p = cadIDPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
+        if let p = cadIDLinePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
+        if let p = cadIDPointPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
+        if let tex = unifiedAtlasTexture { SDL_ReleaseGPUTexture(engine.gpuDevice, tex) }
+        unifiedAtlasTexture = nil
         if let p = imguiPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
-        if let s = cadVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
-        if let s = cadFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
-        if let s = cadAAFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
-        if let s = cadTexturedFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadUnifiedVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadUnifiedFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadUnifiedTexturedFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadUnifiedIDVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadUnifiedIDFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = imguiVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = imguiFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = fontSampler { SDL_ReleaseGPUSampler(engine.gpuDevice, s) }

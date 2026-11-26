@@ -1,0 +1,354 @@
+import XCTest
+@testable import ZephyrCore
+import SwiftSDL
+import SwiftSDL_ttf
+
+// =========================================================================
+// MARK: - Step 3 glyph atlas + emission tests
+// =========================================================================
+
+@MainActor
+final class UnifiedAtlasPackerTests: XCTestCase {
+    private func packOne(_ atlas: UnifiedAtlas, key: GlyphCacheKey, w: Int = 20, h: Int = 30) -> GlyphEntry? {
+        atlas.pack(
+            key: key,
+            bytes: [UInt8](repeating: 200, count: w * h),
+            w: w, h: h,
+            padL: 8, padT: 8,
+            padR: 8, padB: 8,
+            bearingX: 5, bearingY: 46,
+            advance: 43,
+            measuredSpread: 8)
+    }
+
+    func testPackLookupAndDedup() {
+        let atlas = UnifiedAtlas()
+        let key = GlyphCacheKey(fontPath: "f.ttf", codepoint: 65)
+        XCTAssertNil(atlas.entry(for: key))
+        guard let e = packOne(atlas, key: key) else { XCTFail("pack"); return }
+        XCTAssertEqual(atlas.packedGlyphCount, 1)
+        guard let e2 = packOne(atlas, key: key) else { XCTFail("repack"); return }
+        XCTAssertEqual(e2.uvX, e.uvX)
+        XCTAssertEqual(e2.uvY, e.uvY)
+        XCTAssertEqual(atlas.packedGlyphCount, 1)
+        XCTAssertEqual(e.cellW, 20)
+        XCTAssertEqual(e.advance, 43)
+        XCTAssertTrue(atlas.hasPendingUploads)
+    }
+
+    func testWhiteBlockStripReserved() {
+        let atlas = UnifiedAtlas()
+        let key = GlyphCacheKey(fontPath: "f.ttf", codepoint: 65)
+        guard let e = packOne(atlas, key: key, w: 20, h: 30) else { XCTFail("pack"); return }
+        let ax = e.uvX * Float(UnifiedAtlas.size)
+        let ay = e.uvY * Float(UnifiedAtlas.size)
+        // First cell starts at cursor (8+margin, 0+margin): clear of the
+        // 4px white block + 2px margin strip.
+        XCTAssertGreaterThanOrEqual(ax, 6)
+        XCTAssertGreaterThanOrEqual(ay, 2)
+        XCTAssertLessThan(ax + Float(e.cellW), ax + Float(e.cellW) + 1) // sanity
+        XCTAssertLessThanOrEqual(ax + Float(e.cellW), Float(UnifiedAtlas.size))
+    }
+
+    func testOversizedCellRejected() {
+        let atlas = UnifiedAtlas()
+        let key = GlyphCacheKey(fontPath: "f.ttf", codepoint: 65)
+        XCTAssertNil(atlas.pack(
+            key: key, bytes: [UInt8](repeating: 0, count: 100),
+            w: 3000, h: 10, padL: 0, padT: 0, padR: 0, padB: 0,
+            bearingX: 0, bearingY: 0, advance: 10, measuredSpread: 8))
+        XCTAssertEqual(atlas.packedGlyphCount, 0)
+    }
+
+    func testResetClearsEntries() {
+        let atlas = UnifiedAtlas()
+        let key = GlyphCacheKey(fontPath: "f.ttf", codepoint: 65)
+        XCTAssertNotNil(packOne(atlas, key: key))
+        atlas.resetForCurrentBuild()
+        XCTAssertNil(atlas.entry(for: key))
+        XCTAssertEqual(atlas.packedGlyphCount, 0)
+        _ = atlas.takeDirty()
+        XCTAssertFalse(atlas.hasPendingUploads)
+    }
+}
+
+final class GlyphTessellationTests: XCTestCase {
+    private func glyphQuad(
+        x: Float, y: Float, w: Float, h: Float,
+        color: (UInt8, UInt8, UInt8, UInt8) = (255, 255, 255, 255)
+    ) -> GlyphQuad {
+        GlyphQuad(
+            corners: [
+                SDL_FPoint(x: x, y: y + h), SDL_FPoint(x: x + w, y: y + h),
+                SDL_FPoint(x: x + w, y: y), SDL_FPoint(x: x, y: y),
+            ],
+            uv: SDL_FRect(x: 0, y: 0, w: 0.25, h: 0.25),
+            color: color,
+            entityIndex: 9)
+    }
+
+    private func glyphInput(_ quads: [GlyphQuad], sortZ: Double = 0) -> TessInput {
+        TessInput(
+            type: .fillRect, points: [], rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0, geomWidth: 0,
+            entityIndex: 9, sortZ: sortZ, glyphs: quads)
+    }
+
+    private func tessellate(
+        _ inputs: [TessInput], cameraZoom: Double
+    ) -> VertexBuildResult? {
+        CADVertexBufferBuilder.tessellate(
+            inputs,
+            cameraZoom: cameraZoom,
+            pixelScale: 1.0,
+            antiAliasLines: false,
+            hairlineQuads: true,
+            region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            mutationGen: 0)
+    }
+
+    func testGlyphEmission() {
+        // 10 world units at 10 px/unit = 100px tall: no fade.
+        guard let result = tessellate([glyphInput([glyphQuad(x: 0, y: 0, w: 10, h: 10)])], cameraZoom: 10) else {
+            XCTFail("tessellate"); return
+        }
+        XCTAssertEqual(result.batches.count, 1)
+        XCTAssertEqual(result.batches.first?.pipelineType, .glyphs)
+        XCTAssertEqual(result.batches.first?.vertexCount, 6)
+        let v = result.vertices
+        XCTAssertEqual(v.count, 6)
+        XCTAssertEqual(v[0].u, 0)
+        XCTAssertEqual(v[0].v, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(v[2].u, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(v[2].v, 0)
+        XCTAssertTrue(v.allSatisfy { $0.entityIndex == 9 })
+    }
+
+    /// Regression (Vivienda DWG upside-down title text): the world is
+    /// Y-down, so the quad's min-Y edge renders at the screen top and must
+    /// sample the atlas cell's first rows (v == uv.y, glyph ink top), the
+    /// same pairing the sprite renderer uses. The bearing edge (c0/c1,
+    /// larger Y) takes the cell-bottom V.
+    func testGlyphCellTopPairsWithMinYEdge() {
+        let quad = glyphQuad(x: 0, y: 0, w: 10, h: 10)
+        guard let result = tessellate([glyphInput([quad])], cameraZoom: 10) else {
+            XCTFail("tessellate"); return
+        }
+        let v = result.vertices
+        XCTAssertEqual(v.count, 6)
+        guard let minY = v.map(\.y).min(), let maxY = v.map(\.y).max() else { return }
+        for vertex in v {
+            if vertex.y == minY {
+                XCTAssertEqual(vertex.v, quad.uv.y, accuracy: 1e-6,
+                               "min-Y (screen-top) edge must sample cell top rows")
+            } else if vertex.y == maxY {
+                XCTAssertEqual(vertex.v, quad.uv.y + quad.uv.h, accuracy: 1e-6,
+                               "max-Y (screen-bottom) edge must sample cell bottom rows")
+            }
+        }
+    }
+
+    func testZoomFadeSkipsTinyGlyphs() {
+        // 10 world units at 0.2 px/unit = 2px: unreadable speckle, skip.
+        guard let result = tessellate([glyphInput([glyphQuad(x: 0, y: 0, w: 10, h: 10)])], cameraZoom: 0.2) else {
+            XCTFail("tessellate"); return
+        }
+        XCTAssertTrue(result.batches.isEmpty)
+        XCTAssertTrue(result.vertices.isEmpty)
+    }
+
+    func testZoomFadeDimsSmallGlyphs() {
+        // 4px tall: alpha *= (4-3)/2 = 0.5.
+        guard let result = tessellate(
+            [glyphInput([glyphQuad(x: 0, y: 0, w: 10, h: 10, color: (255, 0, 0, 255))])],
+            cameraZoom: 0.4)
+        else { XCTFail("tessellate"); return }
+        XCTAssertEqual(result.batches.count, 1)
+        XCTAssertEqual(result.vertices[0].r, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(result.vertices[0].a, 0.5, accuracy: 1e-6)
+    }
+
+    func testInterleavedBatchOrder() {
+        let fill = TessInput(
+            type: .fillRect, points: [], rects: [SDL_FRect(x: 0, y: 0, w: 10, h: 10)],
+            corners: [], color: (255, 255, 255, 255),
+            lineWeight: 0.25, geomWidth: 0.0, entityIndex: 2)
+        let thin = TessInput(
+            type: .line,
+            points: [SDL_FPoint(x: 0, y: 0), SDL_FPoint(x: 5, y: 5)],
+            rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0.25, geomWidth: 0.0, entityIndex: 3)
+        let result = CADVertexBufferBuilder.tessellate(
+            [fill, glyphInput([glyphQuad(x: 0, y: 0, w: 10, h: 10)], sortZ: 2), thin],
+            cameraZoom: 10,
+            pixelScale: 1.0,
+            antiAliasLines: false,
+            hairlineQuads: false,
+            region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            mutationGen: 0)
+        XCTAssertEqual(result?.batches.map(\.pipelineType), [.triangle, .glyphs, .line])
+    }
+
+    func testGlyphConverterTagsMode1() {
+        let q = glyphQuad(x: 0, y: 0, w: 10, h: 10)
+        let batches = [CADDrawBatch(pipelineType: .glyphs, firstVertex: 0, vertexCount: 6)]
+        let legacy = (0..<6).map { i in
+            CADVertex(x: Float(i), y: 0, r: 1, g: 1, b: 1, a: 1,
+                      u: [0.0, 0.25, 0.25, 0.0, 0.25, 0.0][i],
+                      v: [0.0, 0.0, 0.25, 0.0, 0.25, 0.25][i])
+        }
+        let uverts = UnifiedVertexConverter.convert(legacy, batches: batches)
+        XCTAssertEqual(uverts.count, 6)
+        XCTAssertTrue(uverts.allSatisfy { $0.mode == UnifiedBatchMode.sdfText.rawValue })
+        XCTAssertEqual(uverts[2].u, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(q.uv.w, 0.25, accuracy: 1e-6)
+    }
+}
+
+@MainActor
+final class GlyphMergeTests: XCTestCase {
+    func testGlyphMergeCullsAndAdjusts() {
+        let bridge = CADRendererBridge()
+        let far = GlyphQuad(
+            corners: [
+                SDL_FPoint(x: 1000, y: 1010), SDL_FPoint(x: 1010, y: 1010),
+                SDL_FPoint(x: 1010, y: 1000), SDL_FPoint(x: 1000, y: 1000),
+            ],
+            uv: SDL_FRect(x: 0, y: 0, w: 0.1, h: 0.1),
+            color: (255, 255, 255, 255), entityIndex: 4)
+        let near = GlyphQuad(
+            corners: [
+                SDL_FPoint(x: 0, y: 10), SDL_FPoint(x: 10, y: 10),
+                SDL_FPoint(x: 10, y: 0), SDL_FPoint(x: 0, y: 0),
+            ],
+            uv: SDL_FRect(x: 0.1, y: 0.1, w: 0.1, h: 0.1),
+            color: (255, 255, 255, 255), entityIndex: 4)
+        bridge.glyphTessInputs = [TessInput(
+            type: .fillRect, points: [], rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0, geomWidth: 0,
+            entityIndex: 4, sortZ: 5, glyphs: [far, near])]
+        // Light background: pure white text maps to dark charcoal, exactly
+        // like the sprite path's displayAdjusted rule.
+        let out = EngineRenderer.mergeImageInputs(
+            [], region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            bridge: bridge, origin: .zero, useLightDisplayPalette: true)
+        XCTAssertEqual(out.count, 1)
+        XCTAssertEqual(out.first?.glyphs.count, 1)
+        XCTAssertEqual(out.first?.glyphs.first?.color.0, 24)
+        XCTAssertEqual(out.first?.glyphs.first?.color.3, 255)
+        XCTAssertEqual(out.first?.sortZ, 5)
+        // Dark background: white stays white.
+        let outDark = EngineRenderer.mergeImageInputs(
+            [], region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            bridge: bridge, origin: .zero, useLightDisplayPalette: false)
+        XCTAssertEqual(outDark.first?.glyphs.first?.color.0, 255)
+    }
+}
+
+@MainActor
+final class GlyphLayoutTests: XCTestCase {
+    private func arialURL() throws -> URL {
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let root = thisFile
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let url = root.appendingPathComponent("Fonts/arial.ttf")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        return url
+    }
+
+    private func spec(text: String, fontPath: String) -> TextSpriteSpec {
+        TextSpriteSpec(
+            text: text, fontPath: fontPath, fontSize: 48,
+            x: 10, y: 20, z: 0, rotation: 0, height: 2.5,
+            maxWidth: nil, alignH: 0, alignV: 0,
+            color: (255, 0, 0, 255))
+    }
+
+    func testSimpleLatinLayout() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        let outcome = tm.layoutGlyphQuads(
+            spec: spec(text: "Hi", fontPath: url.path),
+            entityIndex: 7,
+            atlas: atlas,
+            renderOrigin: .zero,
+            viewportBackground: (255, 255, 255, 255))
+        guard case .quads(let result) = outcome else {
+            XCTFail("expected quads, got \(outcome)"); return
+        }
+        XCTAssertEqual(result.entityIndex, 7)
+        XCTAssertEqual(result.quads.count, 2)
+        XCTAssertEqual(result.sortZ, 0, accuracy: 1e-9)
+        // Raw entity color rides the quads (merge adjusts); entity index set.
+        XCTAssertTrue(result.quads.allSatisfy { $0.color.0 == 255 && $0.entityIndex == 7 })
+        // UVs are normalized atlas rects inside the page.
+        for q in result.quads {
+            XCTAssertGreaterThanOrEqual(q.uv.x, 0)
+            XCTAssertGreaterThanOrEqual(q.uv.y, 0)
+            XCTAssertGreaterThan(q.uv.w, 0)
+            XCTAssertGreaterThan(q.uv.h, 0)
+            XCTAssertLessThanOrEqual(q.uv.x + q.uv.w, 1)
+            XCTAssertLessThanOrEqual(q.uv.y + q.uv.h, 1)
+        }
+        // Pen advances left to right for the unrotated layout.
+        let x0 = result.quads[0].corners.map(\.x).min()!
+        let x1 = result.quads[1].corners.map(\.x).min()!
+        XCTAssertGreaterThan(x1, x0)
+        XCTAssertEqual(atlas.packedGlyphCount, 2)
+    }
+
+    func testRotatedLayoutKeepsQuads() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        var s = spec(text: "Hi", fontPath: url.path)
+        s = TextSpriteSpec(
+            text: "Hi", fontPath: url.path, fontSize: 48,
+            x: 10, y: 20, z: 0, rotation: 0.5, height: 2.5,
+            maxWidth: nil, alignH: 1, alignV: 1,
+            color: (255, 0, 0, 255))
+        let outcome = tm.layoutGlyphQuads(
+            spec: s, entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .quads(let result) = outcome else {
+            XCTFail("expected quads"); return
+        }
+        XCTAssertEqual(result.quads.count, 2)
+    }
+
+    func testComplexScriptFallsBack() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        let outcome = tm.layoutGlyphQuads(
+            spec: spec(text: "مرحبا", fontPath: url.path),
+            entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .fallback = outcome else {
+            XCTFail("expected fallback, got \(outcome)"); return
+        }
+        XCTAssertEqual(atlas.packedGlyphCount, 0)
+    }
+
+    func testMissingFontFallsBack() throws {
+        XCTAssertTrue(TTF_Init())
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        let outcome = tm.layoutGlyphQuads(
+            spec: spec(text: "Hi", fontPath: "C:\\nonexistent\\x.ttf"),
+            entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .fallback = outcome else {
+            XCTFail("expected fallback"); return
+        }
+    }
+}

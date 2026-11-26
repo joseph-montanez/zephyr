@@ -117,7 +117,7 @@ public final class EngineTextManager {
         return newFont
     }
 
-    private func styledFontPath(
+    internal func styledFontPath(
         basePath: String,
         bold: Bool,
         italic: Bool

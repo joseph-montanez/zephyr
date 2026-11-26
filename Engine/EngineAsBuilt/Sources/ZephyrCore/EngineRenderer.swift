@@ -216,15 +216,15 @@ public final class EngineRenderer {
 
 
 
-    // MARK: GPU Shaders & Pipelines
+    // MARK: GPU Shaders & Pipelines (all on the 32-byte unified vertex)
 
-    internal var cadVertShader: OpaquePointer?
+    internal var cadUnifiedVertShader: OpaquePointer?
 
-    internal var cadFragShader: OpaquePointer?
+    internal var cadUnifiedFragShader: OpaquePointer?
 
-    internal var cadAAFragShader: OpaquePointer?
+    internal var cadUnifiedTexturedFragShader: OpaquePointer?
 
-    internal var cadTexturedFragShader: OpaquePointer?
+    internal var cadUnifiedIDVertShader: OpaquePointer?
 
     internal var imguiVertShader: OpaquePointer?
 
@@ -238,11 +238,24 @@ public final class EngineRenderer {
 
     internal var cadTrianglePipeline: OpaquePointer?
 
-    internal var cadLineAAPipeline: OpaquePointer?
-
-    internal var cadTriangleAAPipeline: OpaquePointer?
-
     internal var cadTexturedPipeline: OpaquePointer?
+
+    /// Swapchain pixel format the pipelines were built for. Step 1 asserts
+    /// aux windows share the primary format instead of assuming one global
+    /// handle covers every window.
+    internal var cadPipelineSwapchainFormat: SDL_GPUTextureFormat?
+
+    /// Step 3 unified glyph atlas (R8, 2048²). Created when the flag is on;
+    /// the white block is uploaded at init and glyph rects drain from the
+    /// atlas staging in `applyVertexBuild`.
+    internal var unifiedAtlasTexture: OpaquePointer?
+
+    /// Step 1 unified glyph atlas (R8, white block at origin). Main-actor
+    /// owned; dirty rects live here so a superseded build can never orphan
+    /// a packed-but-never-uploaded glyph. Generation bumps on overflow
+    /// reset (Step 3); builds stamped with an older generation are dropped
+    /// in applyVertexBuild.
+    internal let unifiedAtlas = UnifiedAtlas()
 
     internal var imguiPipeline: OpaquePointer?
 
@@ -252,11 +265,9 @@ public final class EngineRenderer {
 
 
 
-    // MARK: ID-Buffer (GPU Entity Picking)
+    // MARK: ID-Buffer (GPU Entity Picking, unified 32-byte vertex)
 
-    internal var cadIDVertShader: OpaquePointer?
-
-    internal var cadIDFragShader: OpaquePointer?
+    internal var cadUnifiedIDFragShader: OpaquePointer?
 
     internal var cadIDPipeline: OpaquePointer?
 
@@ -469,9 +480,39 @@ public final class EngineRenderer {
 
 
 
+    /// Drop built vertex state in every render context (primary, per-tab
+    /// secondaries, and split-pane scratch contexts). Used by the Step 3
+    /// atlas single-reset rule: chunks baked against the evicted
+    /// generation must all rebuild.
+    internal func invalidateAllBuiltState() {
+        primaryCtx.invalidateBuiltState(device: engine.gpuDevice)
+
+        for ctx in secondaryCtxs.values {
+
+            ctx.invalidateBuiltState(device: engine.gpuDevice)
+
+        }
+
+        for ctx in paneCtxs.values {
+
+            ctx.invalidateBuiltState(device: engine.gpuDevice)
+
+        }
+
+    }
+
+
+
     /// Last color set via SDL_SetRenderDrawColor. Tracked to skip redundant calls.
 
     internal var _lastDrawColor: UInt32 = 0xFFFF_FFFF  // sentinel: never matches
+
+    /// CAD batch draw calls per 60-frame window: `_statUnifiedDraws` for
+    /// uber-shader draws, `_statLegacyDraws` for textured-image draws.
+    /// Incremented in `drawCADChunks` (color passes only); consumed and
+    /// reset by `drawCallsLine()` on the `[FrameTiming]` cadence.
+    internal var _statUnifiedDraws: Int = 0
+    internal var _statLegacyDraws: Int = 0
 
 
 
@@ -640,7 +681,9 @@ public final class EngineRenderer {
 
             region: region,
 
-            mutationGen: geometry.mutationGeneration
+            mutationGen: geometry.mutationGeneration,
+
+            atlasGeneration: unifiedAtlas.generation
 
         ) else {
 
@@ -2495,53 +2538,7 @@ public final class EngineRenderer {
 
 
 
-                    var lastBoundType: CADPipelineType? = nil
-
-                    for chunk in actx.vertexChunks {
-
-                        guard let chunkBuf = chunk.buffer else { continue }
-
-                        var vertexBinding = SDL_GPUBufferBinding(buffer: chunkBuf, offset: 0)
-
-                        SDL_BindGPUVertexBuffers(pickPass, 0, &vertexBinding, 1)
-
-                        for batch in chunk.batches {
-
-                            if batch.isPanProxy { continue }
-
-                            let pipe: OpaquePointer?
-
-                            switch batch.pipelineType {
-
-                            case .line:       pipe = cadIDLinePipeline
-
-                            case .point:      pipe = cadIDPointPipeline
-
-                            case .triangle,
-
-                                 .aaLine,
-
-                                 .textured:   pipe = cadIDPipeline
-
-                            }
-
-                            if lastBoundType != batch.pipelineType {
-
-                                SDL_BindGPUGraphicsPipeline(pickPass, pipe)
-
-                                lastBoundType = batch.pipelineType
-
-                            }
-
-                            if pipe != nil {
-
-                                SDL_DrawGPUPrimitives(pickPass, batch.vertexCount, 1, batch.firstVertex, 0)
-
-                            }
-
-                        }
-
-                    }
+                    drawCADPickChunks(actx.vertexChunks, into: pickPass)
 
 
 
@@ -2782,6 +2779,8 @@ public final class EngineRenderer {
             engine._cachedPerfText = perfStatsShortLine()
 
             print(perfLine)
+
+            print(drawCallsLine())
 
         }
 
@@ -3171,9 +3170,11 @@ public final class EngineRenderer {
 
     /// Six world-space background vertices covering a leaf's visible rect
 
-    /// (1% overscan against edge cracks), colored opaque `bg`.
+    /// (1% overscan against edge cracks), colored opaque `bg`, on the
 
-    private func paneBgQuad(plan: LeafPassPlan, leafRect: PaneRect) -> [CADVertex] {
+    /// unified 32-byte vertex layout.
+
+    private func paneBgQuad(plan: LeafPassPlan, leafRect: PaneRect) -> [UnifiedCADVertex] {
 
         let w = max(1, Int32(leafRect.w))
 
@@ -3197,9 +3198,11 @@ public final class EngineRenderer {
 
         let y1 = Float(vp.maxY + ey - oy)
 
-        func v(_ x: Float, _ y: Float) -> CADVertex {
+        func v(_ x: Float, _ y: Float) -> UnifiedCADVertex {
 
-            CADVertex(x: x, y: y, r: plan.bg.r, g: plan.bg.g, b: plan.bg.b, a: 1.0)
+            let wuv = unifiedAtlas.whiteUV
+            return UnifiedCADVertex(x: x, y: y, u: wuv.u, v: wuv.v,
+                                    r: plan.bg.r, g: plan.bg.g, b: plan.bg.b, a: 1.0)
 
         }
 
@@ -3221,7 +3224,7 @@ public final class EngineRenderer {
 
     ) {
 
-        var vertices: [CADVertex] = []
+        var vertices: [UnifiedCADVertex] = []
 
         vertices.reserveCapacity(leaves.count * 6)
 
@@ -3243,7 +3246,7 @@ public final class EngineRenderer {
 
             }
 
-            let sizeInBytes = UInt32(vertices.count * MemoryLayout<CADVertex>.stride)
+            let sizeInBytes = UInt32(vertices.count * MemoryLayout<UnifiedCADVertex>.stride)
 
             var bufferCreateInfo = SDL_GPUBufferCreateInfo(
 
@@ -3265,7 +3268,7 @@ public final class EngineRenderer {
 
         guard let bgBuffer = paneBgVertexBuffer else { return }
 
-        let sizeInBytes = UInt32(vertices.count * MemoryLayout<CADVertex>.stride)
+        let sizeInBytes = UInt32(vertices.count * MemoryLayout<UnifiedCADVertex>.stride)
 
         var transferInfo = SDL_GPUTransferBufferCreateInfo()
 
@@ -3445,8 +3448,6 @@ public final class EngineRenderer {
 
 
 
-        var lastBoundPipeline: CADPipelineType? = nil
-
         if let bgBuf = paneBgVertexBuffer, cadTrianglePipeline != nil {
 
             var bgBinding = SDL_GPUBufferBinding(buffer: bgBuf, offset: 0)
@@ -3455,8 +3456,6 @@ public final class EngineRenderer {
 
             SDL_BindGPUGraphicsPipeline(renderPass, cadTrianglePipeline)
 
-            lastBoundPipeline = .triangle
-
             SDL_DrawGPUPrimitives(renderPass, 6, 1, UInt32(leafIndex * 6), 0)
 
         }
@@ -3464,79 +3463,8 @@ public final class EngineRenderer {
 
 
         if let ctx = plan.ctx, !ctx.vertexChunks.isEmpty {
-
             let hiddenTextured = hiddenTexturedEntityIndices(in: ctx.geometry)
-
-            for chunk in ctx.vertexChunks {
-
-                guard let vertexBuf = chunk.buffer else { continue }
-
-                var vertexBinding = SDL_GPUBufferBinding(buffer: vertexBuf, offset: 0)
-
-                SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1)
-
-                for (bi, batch) in chunk.batches.enumerated() {
-
-                    if batch.isPanProxy { continue }
-
-                    var batchTexture: OpaquePointer? = nil
-                    if batch.pipelineType == .textured {
-                        guard batch.entityIndex != 0,
-                              !hiddenTextured.contains(batch.entityIndex),
-                              bi < chunk.batchTextures.count,
-                              let tex = chunk.batchTextures[bi] else { continue }
-                        batchTexture = tex
-                    }
-
-                    let pipeline: OpaquePointer?
-
-                    switch batch.pipelineType {
-
-                    case .point:
-
-                        pipeline = cadPointPipeline
-
-                    case .triangle:
-
-                        pipeline = cadTrianglePipeline
-
-                    case .line:
-
-                        pipeline = cadLinePipeline
-
-                    case .aaLine:
-
-                        pipeline = cadLineAAPipeline
-
-                    case .textured:
-
-                        pipeline = cadTexturedPipeline
-
-                    }
-
-
-
-                    if lastBoundPipeline != batch.pipelineType {
-
-                        SDL_BindGPUGraphicsPipeline(renderPass, pipeline)
-
-                        lastBoundPipeline = batch.pipelineType
-
-                    }
-
-                    if let tex = batchTexture, let sampler = fontSampler {
-                        var textureBinding = SDL_GPUTextureSamplerBinding(texture: tex, sampler: sampler)
-                        SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1)
-                    }
-
-
-
-                    SDL_DrawGPUPrimitives(renderPass, batch.vertexCount, 1, batch.firstVertex, 0)
-
-                }
-
-            }
-
+            drawCADChunks(ctx.vertexChunks, into: renderPass, cmd: cmd, hiddenTextured: hiddenTextured)
         }
 
 
@@ -4363,54 +4291,7 @@ public final class EngineRenderer {
 
 
                     // Draw all batches with appropriate ID pipeline per primitive type
-
-                    var lastBoundType: CADPipelineType? = nil
-
-                    for chunk in actx.vertexChunks {
-
-                        guard let chunkBuf = chunk.buffer else { continue }
-
-                        var vertexBinding = SDL_GPUBufferBinding(buffer: chunkBuf, offset: 0)
-
-                        SDL_BindGPUVertexBuffers(pickPass, 0, &vertexBinding, 1)
-
-                        for batch in chunk.batches {
-
-                            if batch.isPanProxy { continue }
-
-                            let pipe: OpaquePointer?
-
-                            switch batch.pipelineType {
-
-                            case .line:       pipe = cadIDLinePipeline
-
-                            case .point:      pipe = cadIDPointPipeline
-
-                            case .triangle,
-
-                                 .aaLine,
-
-                                 .textured:   pipe = cadIDPipeline
-
-                            }
-
-                            if lastBoundType != batch.pipelineType {
-
-                                SDL_BindGPUGraphicsPipeline(pickPass, pipe)
-
-                                lastBoundType = batch.pipelineType
-
-                            }
-
-                            if pipe != nil {
-
-                                SDL_DrawGPUPrimitives(pickPass, batch.vertexCount, 1, batch.firstVertex, 0)
-
-                            }
-
-                        }
-
-                    }
+                    drawCADPickChunks(actx.vertexChunks, into: pickPass)
 
 
 
@@ -4540,10 +4421,6 @@ public final class EngineRenderer {
 
                 if !actx.vertexChunks.isEmpty {
 
-                    var lastBoundPipeline: CADPipelineType? = nil
-
-
-
                     let cameraMatrix = engine.camera.computeMatrix(
 
                         windowW: Double(engine.windowWidth),
@@ -4559,76 +4436,7 @@ public final class EngineRenderer {
 
 
                     let hiddenTexturedActx = hiddenTexturedEntityIndices(in: actx.geometry)
-
-                    for chunk in actx.vertexChunks {
-
-                        guard let vertexBuf = chunk.buffer else { continue }
-
-                        var vertexBinding = SDL_GPUBufferBinding(buffer: vertexBuf, offset: 0)
-
-                        SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1)
-
-                        for (bi, batch) in chunk.batches.enumerated() {
-
-                            if batch.isPanProxy { continue }
-
-                            var batchTexture: OpaquePointer? = nil
-                            if batch.pipelineType == .textured {
-                                guard batch.entityIndex != 0,
-                                      !hiddenTexturedActx.contains(batch.entityIndex),
-                                      bi < chunk.batchTextures.count,
-                                      let tex = chunk.batchTextures[bi] else { continue }
-                                batchTexture = tex
-                            }
-
-                            let pipeline: OpaquePointer?
-
-                            switch batch.pipelineType {
-
-                            case .point:
-
-                                pipeline = cadPointPipeline
-
-                            case .triangle:
-
-                                pipeline = cadTrianglePipeline
-
-                            case .line:
-
-                                pipeline = cadLinePipeline
-
-                            case .aaLine:
-
-                                pipeline = cadLineAAPipeline
-
-                            case .textured:
-
-                                pipeline = cadTexturedPipeline
-
-                            }
-
-
-
-                            if lastBoundPipeline != batch.pipelineType {
-
-                                SDL_BindGPUGraphicsPipeline(renderPass, pipeline)
-
-                                lastBoundPipeline = batch.pipelineType
-
-                            }
-
-                            if let tex = batchTexture, let sampler = fontSampler {
-                                var textureBinding = SDL_GPUTextureSamplerBinding(texture: tex, sampler: sampler)
-                                SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1)
-                            }
-
-
-
-                            SDL_DrawGPUPrimitives(renderPass, batch.vertexCount, 1, batch.firstVertex, 0)
-
-                        }
-
-                    }
+                    drawCADChunks(actx.vertexChunks, into: renderPass!, cmd: cmd, hiddenTextured: hiddenTexturedActx)
 
                 }
 
@@ -4705,6 +4513,8 @@ public final class EngineRenderer {
             engine._cachedPerfText = perfStatsShortLine()
 
             print(perfLine)
+
+            print(drawCallsLine())
 
         }
 
@@ -4950,6 +4760,7 @@ public final class EngineRenderer {
             return
 
         }
+        assertSwapchainFormatMatchesCADPipelines(window: target.handle, label: "secondary")
 
 
 
@@ -4976,10 +4787,6 @@ public final class EngineRenderer {
             if let renderPass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nil) {
 
                 if let ctx, !ctx.vertexChunks.isEmpty {
-
-                    var lastBoundPipeline: CADPipelineType? = nil
-
-
 
                     let cameraMatrix = ctx.camera.computeMatrix(
 
@@ -5008,76 +4815,7 @@ public final class EngineRenderer {
 
 
                     let hiddenTexturedFloat = hiddenTexturedEntityIndices(in: ctx.geometry)
-
-                    for chunk in ctx.vertexChunks {
-
-                        guard let vertexBuf = chunk.buffer else { continue }
-
-                        var vertexBinding = SDL_GPUBufferBinding(buffer: vertexBuf, offset: 0)
-
-                        SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1)
-
-                        for (bi, batch) in chunk.batches.enumerated() {
-
-                            if batch.isPanProxy { continue }
-
-                            var batchTexture: OpaquePointer? = nil
-                            if batch.pipelineType == .textured {
-                                guard batch.entityIndex != 0,
-                                      !hiddenTexturedFloat.contains(batch.entityIndex),
-                                      bi < chunk.batchTextures.count,
-                                      let tex = chunk.batchTextures[bi] else { continue }
-                                batchTexture = tex
-                            }
-
-                            let pipeline: OpaquePointer?
-
-                            switch batch.pipelineType {
-
-                            case .point:
-
-                                pipeline = cadPointPipeline
-
-                            case .triangle:
-
-                                pipeline = cadTrianglePipeline
-
-                            case .line:
-
-                                pipeline = cadLinePipeline
-
-                            case .aaLine:
-
-                                pipeline = cadLineAAPipeline
-
-                            case .textured:
-
-                                pipeline = cadTexturedPipeline
-
-                            }
-
-
-
-                            if lastBoundPipeline != batch.pipelineType {
-
-                                SDL_BindGPUGraphicsPipeline(renderPass, pipeline)
-
-                                lastBoundPipeline = batch.pipelineType
-
-                            }
-
-                            if let tex = batchTexture, let sampler = fontSampler {
-                                var textureBinding = SDL_GPUTextureSamplerBinding(texture: tex, sampler: sampler)
-                                SDL_BindGPUFragmentSamplers(renderPass, 0, &textureBinding, 1)
-                            }
-
-
-
-                            SDL_DrawGPUPrimitives(renderPass, batch.vertexCount, 1, batch.firstVertex, 0)
-
-                        }
-
-                    }
+                    drawCADChunks(ctx.vertexChunks, into: renderPass, cmd: cmd, hiddenTextured: hiddenTexturedFloat)
 
                 }
 
@@ -5558,6 +5296,7 @@ public final class EngineRenderer {
             return
 
         }
+        assertSwapchainFormatMatchesCADPipelines(window: aux.handle, label: "aux")
 
 
 

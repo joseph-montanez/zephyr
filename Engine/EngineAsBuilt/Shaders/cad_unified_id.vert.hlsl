@@ -1,8 +1,10 @@
 struct VSInput {
     float2 pos : TEXCOORD0;
-    float4 color : TEXCOORD1;
-    uint entityIndex : TEXCOORD2;
-    float2 uv : TEXCOORD3;
+    float2 uv : TEXCOORD1;
+    float4 color : TEXCOORD2;
+    uint entityIndex : TEXCOORD3;
+    nointerpolation uint mode : TEXCOORD4;
+    nointerpolation uint aux : TEXCOORD5;
 };
 
 struct VSOutput {

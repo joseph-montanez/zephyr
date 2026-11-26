@@ -8,7 +8,7 @@ import XCTest
 final class VertexUploadSizeTests: XCTestCase {
 
     func testSmallBuildSizesCorrectly() {
-        let expected = UInt64(100 * MemoryLayout<CADVertex>.stride)
+        let expected = UInt64(100 * MemoryLayout<UnifiedCADVertex>.stride)
         XCTAssertEqual(
             CADVertexBufferBuilder.vertexUploadByteSize(vertexCount: 100),
             expected)
@@ -20,7 +20,7 @@ final class VertexUploadSizeTests: XCTestCase {
 
     func testAtBudgetBoundaryUploads() {
         let capVerts = Int(CADVertexBufferBuilder.maxSingleVertexUploadBytes)
-            / MemoryLayout<CADVertex>.stride
+            / MemoryLayout<UnifiedCADVertex>.stride
         XCTAssertNotNil(
             CADVertexBufferBuilder.vertexUploadByteSize(vertexCount: capVerts))
         XCTAssertNil(
@@ -28,7 +28,7 @@ final class VertexUploadSizeTests: XCTestCase {
     }
 
     func testOverflowing32BitSizeRefused() {
-        let tooMany = Int(UInt32.max) / MemoryLayout<CADVertex>.stride + 1
+        let tooMany = Int(UInt32.max) / MemoryLayout<UnifiedCADVertex>.stride + 1
         XCTAssertNil(
             CADVertexBufferBuilder.vertexUploadByteSize(vertexCount: tooMany))
     }

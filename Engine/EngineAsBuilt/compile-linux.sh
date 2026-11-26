@@ -85,33 +85,30 @@ compile_shaders_dxc() {
     echo "Compiling shaders with $DXC..."
     SPV_FLAGS="-spirv -fspv-flatten-resource-arrays -fspv-preserve-bindings -fspv-preserve-interface"
     # shellcheck disable=SC2086
-    "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/cad.vert.spv"   "$SWIFT_DIR/Shaders/cad.vert.hlsl"
+    "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/cad_unified.vert.spv" "$SWIFT_DIR/Shaders/cad_unified.vert.hlsl"
     # shellcheck disable=SC2086
-    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad.frag.spv"   "$SWIFT_DIR/Shaders/cad.frag.hlsl"
+    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_unified.frag.spv" "$SWIFT_DIR/Shaders/cad_unified.frag.hlsl"
     # shellcheck disable=SC2086
-    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_aa.frag.spv" "$SWIFT_DIR/Shaders/cad_aa.frag.hlsl"
+    "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/cad_unified_id.vert.spv" "$SWIFT_DIR/Shaders/cad_unified_id.vert.hlsl"
     # shellcheck disable=SC2086
-    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_textured.frag.spv" "$SWIFT_DIR/Shaders/cad_textured.frag.hlsl"
+    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_unified_id.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_id.frag.hlsl"
+    # shellcheck disable=SC2086
+    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_unified_textured.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_textured.frag.hlsl"
     # shellcheck disable=SC2086
     "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/imgui.vert.spv" "$SWIFT_DIR/Shaders/imgui.vert.hlsl"
     # shellcheck disable=SC2086
     "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/imgui.frag.spv" "$SWIFT_DIR/Shaders/imgui.frag.hlsl"
-    # shellcheck disable=SC2086
-    "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/cad_id.vert.spv" "$SWIFT_DIR/Shaders/cad_id.vert.hlsl"
-    # shellcheck disable=SC2086
-    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_id.frag.spv" "$SWIFT_DIR/Shaders/cad_id.frag.hlsl"
     echo "Shaders compiled."
 }
 compile_shaders_glslang() {
     echo "Compiling shaders with $GLSLANG..."
-    "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad.vert.spv"   "$SWIFT_DIR/Shaders/cad.vert.hlsl"
-    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad.frag.spv"   "$SWIFT_DIR/Shaders/cad.frag.hlsl"
-    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_aa.frag.spv" "$SWIFT_DIR/Shaders/cad_aa.frag.hlsl"
-    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_textured.frag.spv" "$SWIFT_DIR/Shaders/cad_textured.frag.hlsl"
+    "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad_unified.vert.spv" "$SWIFT_DIR/Shaders/cad_unified.vert.hlsl"
+    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_unified.frag.spv" "$SWIFT_DIR/Shaders/cad_unified.frag.hlsl"
+    "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad_unified_id.vert.spv" "$SWIFT_DIR/Shaders/cad_unified_id.vert.hlsl"
+    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_unified_id.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_id.frag.hlsl"
+    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_unified_textured.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_textured.frag.hlsl"
     "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/imgui.vert.spv" "$SWIFT_DIR/Shaders/imgui.vert.hlsl"
     "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/imgui.frag.spv" "$SWIFT_DIR/Shaders/imgui.frag.hlsl"
-    "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad_id.vert.spv" "$SWIFT_DIR/Shaders/cad_id.vert.hlsl"
-    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_id.frag.spv" "$SWIFT_DIR/Shaders/cad_id.frag.hlsl"
     echo "Shaders compiled."
 }
 if [ -n "$DXC" ] && [ -x "$DXC" ]; then

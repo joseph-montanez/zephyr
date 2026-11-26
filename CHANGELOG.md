@@ -148,6 +148,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **PerfStats breakdown in the header** - the FPS display now includes verts, batches, sprites, line/tri/hatch verts, and the content census.
 - **Hatch selection on huge boundaries** - the hatch ribbon payload is cached per document revision, solid fills highlight by boundary outline, and midpoint grips stop past 1,024 points, so selecting a large water hatch no longer pins the CPU.
 - **Pan/zoom without re-gathering tessellation inputs** - vertex-build input gathering is memoized per document revision and palette, so panning and zooming over unchanged geometry reuses the last gather instead of re-copying every primitive; the gather core also snapshots each primitive once through a single call with hoisted palette state, and `ZephyrBench gather` plus `GatherSnapshotTests` pin the behavior.
+- **Unified GPU batcher** - all CAD drawing (fills, AA/hairline line quads, points) and TrueType text now share one 32-byte vertex format and a single uber-shader on SDL_GPU: TTF text renders as SDF glyph quads packed into a shared 2048×2048 atlas, interleaved with vector geometry in draw order instead of a separate whole-string sprite pass, so annotation and title-block text stack correctly over and under fills and lines and stay sharp at any zoom; raster images ride the same vertex layout, the pick pass shares it too, and the legacy per-primitive pipelines and shaders are retired. The sprite path remains only for clipped text, complex scripts, and atlas overflow.
 
 ## October 2026
 

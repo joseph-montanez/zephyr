@@ -35,9 +35,9 @@ extension EngineRenderer {
         // Pan/zoom relaunches builds against new regions while the document is
         // unchanged; inputs are zoom-independent, so a cached gather whose
         // region covers the request is reused verbatim (no per-primitive work).
-        // The cache holds vectors only; raster images merge in below (their
-        // changes always bump mutationGeneration via regen, so the vector
-        // cache can never outlive them).
+        // The cache holds vectors only; raster images and glyph quads merge
+        // in below (their changes always bump mutationGeneration via regen,
+        // so the vector cache can never outlive them).
         let vectors: [TessInput]
         if let hit = ctx.gatherCache.lookup(
             region: region,
@@ -74,7 +74,8 @@ extension EngineRenderer {
             vectors,
             region: region,
             bridge: ctx.bridge,
-            origin: geometryManager.renderOrigin)
+            origin: geometryManager.renderOrigin,
+            useLightDisplayPalette: useLightDisplayPalette)
     }
 
     /// Merge raster-image tessellation inputs into the vector stream in draw
@@ -87,10 +88,12 @@ extension EngineRenderer {
         _ vectors: [TessInput],
         region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
         bridge: CADRendererBridge,
-        origin: CADRenderOrigin
+        origin: CADRenderOrigin,
+        useLightDisplayPalette: Bool = false
     ) -> [TessInput] {
         let images = bridge.imageTessInputs
-        guard !images.isEmpty else { return vectors }
+        let glyphInputs = bridge.glyphTessInputs
+        guard !images.isEmpty || !glyphInputs.isEmpty else { return vectors }
         let lMinX = origin.localX(region.minX)
         let lMinY = origin.localY(region.minY)
         let lMaxX = origin.localX(region.maxX)
@@ -114,9 +117,58 @@ extension EngineRenderer {
             else { continue }
             culled.append(img)
         }
-        guard !culled.isEmpty else { return vectors }
+        // Step 3 glyphs: per-quad region cull (quads are already
+        // renderOrigin-local) plus display-color adjustment. The color rule
+        // mirrors the sprite path exactly: raw entity color mapped through
+        // displayAdjusted for the current background, so a theme toggle
+        // (which rebuilds but does not regen) re-tints without repacking.
+        var culledGlyphs: [TessInput] = []
+        culledGlyphs.reserveCapacity(glyphInputs.count)
+        for g in glyphInputs {
+            guard !g.glyphs.isEmpty else { continue }
+            var kept: [GlyphQuad] = []
+            kept.reserveCapacity(g.glyphs.count)
+            for q in g.glyphs {
+                guard q.corners.count >= 4 else { continue }
+                var qMinX = Float.greatestFiniteMagnitude
+                var qMinY = Float.greatestFiniteMagnitude
+                var qMaxX = -Float.greatestFiniteMagnitude
+                var qMaxY = -Float.greatestFiniteMagnitude
+                var finite = true
+                for c in q.corners {
+                    guard c.x.isFinite, c.y.isFinite else { finite = false; break }
+                    if c.x < qMinX { qMinX = c.x }
+                    if c.y < qMinY { qMinY = c.y }
+                    if c.x > qMaxX { qMaxX = c.x }
+                    if c.y > qMaxY { qMaxY = c.y }
+                }
+                guard finite,
+                      qMaxX >= lMinX, qMinX <= lMaxX,
+                      qMaxY >= lMinY, qMinY <= lMaxY
+                else { continue }
+                let adjusted = ColorRGBA(r: q.color.0, g: q.color.1, b: q.color.2, a: q.color.3)
+                    .displayAdjusted(forLightBackground: useLightDisplayPalette)
+                kept.append(GlyphQuad(
+                    corners: q.corners,
+                    uv: q.uv,
+                    color: (adjusted.r, adjusted.g, adjusted.b, adjusted.a),
+                    entityIndex: q.entityIndex))
+            }
+            guard !kept.isEmpty else { continue }
+            culledGlyphs.append(TessInput(
+                type: .fillRect,
+                points: [], rects: [], corners: [],
+                color: g.color,
+                lineWeight: 0,
+                geomWidth: 0,
+                entityIndex: g.entityIndex,
+                sortZ: g.sortZ,
+                glyphs: kept))
+        }
+        guard !culled.isEmpty || !culledGlyphs.isEmpty else { return vectors }
         var combined = vectors
         combined.append(contentsOf: culled)
+        combined.append(contentsOf: culledGlyphs)
         combined.sort { $0.sortZ < $1.sortZ }
         return combined
     }
@@ -160,7 +212,22 @@ extension EngineRenderer {
     /// or a chunk failed); the previous buffer stays live then.
     @discardableResult
     internal func applyVertexBuild(_ result: VertexBuildResult, paletteGen: Int, ctx: WindowRenderContext, deferSwap: Bool = false) -> Bool {
-        let vertices = result.vertices
+        // Trap 1 (async generation check): a build that started before an
+        // atlas overflow reset can never land — its UVs belong to the
+        // previous generation. Step 1 never bumps the generation, so this
+        // only fires once Step 3 packs glyphs.
+        if result.atlasGeneration != unifiedAtlas.generation {
+            return false
+        }
+        // Drain atlas glyph uploads first. Dirty rects live on the
+        // atlas (never on one build), so a superseded build can never
+        // strand a packed-but-never-uploaded glyph.
+        _ = unifiedAtlas.drainUploads(device: engine.gpuDevice, texture: unifiedAtlasTexture)
+        // Convert once, up front: the tessellator still emits 36-byte
+        // CADVertex values; the single GPU buffer holds 32-byte unified
+        // vertices in the same order, so chunk-local batch offsets index
+        // it directly.
+        let uverts = UnifiedVertexConverter.convert(result.vertices, batches: result.batches)
 
         // --- Build NEW GPU buffers into locals, one chunk at a time ---
         // Copies are submitted WITH fences and transfer buffers stay alive
@@ -193,7 +260,7 @@ extension EngineRenderer {
             }
             pendingTransfers.removeAll()
         }
-        if !vertices.isEmpty {
+        if !uverts.isEmpty {
             let groups = CADVertexBufferBuilder.chunkBatches(result.batches, maxVertsPerChunk: chunkCap)
             var globalOffset = 0
             // failed is hoisted to function scope for deferred-swap drain
@@ -202,7 +269,7 @@ extension EngineRenderer {
                 guard count > 0,
                       let uploadBytes = CADVertexBufferBuilder.vertexUploadByteSize(vertexCount: count)
                 else {
-                    let approxMB = Double(count * MemoryLayout<CADVertex>.stride) / 1_048_576.0
+                    let approxMB = Double(count * MemoryLayout<UnifiedCADVertex>.stride) / 1_048_576.0
                     print("[CADVertex] Upload refused: chunk of \(count) verts (~\(String(format: "%.0f", approxMB)) MB) exceeds the single-buffer budget; keeping the previous buffer.")
                     failed = true
                     break
@@ -233,8 +300,8 @@ extension EngineRenderer {
                     failed = true
                     break
                 }
-                vertices.withUnsafeBytes { ptr in
-                    let src = ptr.baseAddress!.advanced(by: globalOffset * MemoryLayout<CADVertex>.stride)
+                uverts.withUnsafeBytes { ptr in
+                    let src = ptr.baseAddress!.advanced(by: globalOffset * MemoryLayout<UnifiedCADVertex>.stride)
                     memcpy(mapped, src, Int(sizeInBytes))
                 }
                 SDL_UnmapGPUTransferBuffer(engine.gpuDevice, transferBuf)
@@ -293,7 +360,7 @@ extension EngineRenderer {
             }
             resolveChunkTextures(&newChunks, imageStore: ctx.bridge.imageAssetsForGPU)
             drainPendingCopies()
-            if deferSwap && !vertices.isEmpty {
+            if deferSwap && !uverts.isEmpty {
                 if !ctx.pendingSwapFences.isEmpty { var of = ctx.pendingSwapFences; _ = SDL_WaitForGPUFences(engine.gpuDevice, true, &of, UInt32(of.count)) }
                 for chunk in ctx.pendingSwapChunks { if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) } }
                 ctx.releaseChunkTextures(ctx.pendingSwapChunks)
@@ -308,7 +375,7 @@ extension EngineRenderer {
                 return true
             }
             if ProcessInfo.processInfo.environment["ZEPHYR_VERIFY_UPLOAD"] == "1" {
-                verifyUploadedChunks(newChunks, source: vertices)
+                verifyUploadedChunks(newChunks, source: uverts)
             }
         }
 
@@ -333,6 +400,7 @@ extension EngineRenderer {
         ctx.cachedPaletteGen = paletteGen
         ctx.lastHatchVerts = result.hatchVerts
         ctx.lastVertexCapped = result.capped
+        ctx.builtAtlasGeneration = result.atlasGeneration
         engine._gpuUploadFailStreak = 0
         return true
     }
@@ -378,9 +446,9 @@ extension EngineRenderer {
     /// Splits upload corruption from draw-side corruption conclusively.
     private func verifyUploadedChunks(
         _ chunks: [WindowRenderContext.VertexGPUChunk],
-        source: [CADVertex]
+        source: [UnifiedCADVertex]
     ) {
-        let stride = MemoryLayout<CADVertex>.stride
+        let stride = MemoryLayout<UnifiedCADVertex>.stride
         var globalStart = 0
         for (ci, chunk) in chunks.enumerated() {
             defer { globalStart += chunk.vertexCount }
@@ -430,7 +498,7 @@ extension EngineRenderer {
                 print("[VerifyUpload] chunk \(ci): OK (\(chunk.vertexCount) verts, globalStart \(globalStart))")
             } else {
                 let gi = globalStart + firstBadVertex
-                var gotV = CADVertex(x: 0, y: 0, r: 0, g: 0, b: 0, a: 0)
+                var gotV = UnifiedCADVertex(x: 0, y: 0, r: 0, g: 0, b: 0, a: 0)
                 _ = withUnsafeMutableBytes(of: &gotV) { dst in
                     memcpy(dst.baseAddress!, mapped.advanced(by: firstBadVertex * stride), stride)
                 }
@@ -521,6 +589,7 @@ extension EngineRenderer {
         let capturedAA = antiAliasLines
         let capturedHairlineQuads = usesTriangleHairlines
         let capturedMutationGen = mutationGen
+        let capturedAtlasGeneration = unifiedAtlas.generation
 
         ctx.vbTask = Task.detached { [builder = ctx.vbBuilder] in
             await builder.build(
@@ -531,7 +600,8 @@ extension EngineRenderer {
                 antiAliasLines: capturedAA,
                 hairlineQuads: capturedHairlineQuads,
                 region: region,
-                mutationGen: capturedMutationGen
+                mutationGen: capturedMutationGen,
+                atlasGeneration: capturedAtlasGeneration
             )
         }
     }
@@ -560,6 +630,7 @@ extension EngineRenderer {
         ctx.cachedPaletteGen = ctx.pendingSwapPaletteGen
         ctx.lastHatchVerts = result.hatchVerts
         ctx.lastVertexCapped = result.capped
+        ctx.builtAtlasGeneration = result.atlasGeneration
         ctx.pendingSwapFences.removeAll()
         ctx.pendingSwapTransfers.removeAll()
         ctx.pendingSwapChunks.removeAll()
@@ -623,6 +694,18 @@ extension EngineRenderer {
         engine._statAsyncLaunches = 0
         engine._statAsyncApplied = 0
         engine._statRegensLaunched = 0
+        return line
+    }
+
+    /// CAD batch draw calls in the last 60-frame window: `unified` draws
+    /// go through the uber-shader pipelines (fills, AA lines, SDF glyphs,
+    /// points, plain lines); `textured` draws use the dedicated textured
+    /// frag on the same vertex layout. Leaf background quads and
+    /// offscreen pick passes are not counted. Consumes the counters.
+    internal func drawCallsLine() -> String {
+        let line = "[DrawCalls] unified:\(_statUnifiedDraws) textured:\(_statLegacyDraws)"
+        _statUnifiedDraws = 0
+        _statLegacyDraws = 0
         return line
     }
 

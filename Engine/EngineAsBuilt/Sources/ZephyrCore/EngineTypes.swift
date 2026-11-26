@@ -172,6 +172,11 @@ public enum CADPipelineType: Sendable {
     /// fragment shader samples the batch texture (looked up by
     /// `CADDrawBatch.imageName`) instead of emitting a flat color.
     case textured
+
+    /// Renders SDF text glyphs from the unified atlas in draw order among
+    /// the vector batches. Same triangle-list topology; the uber-shader
+    /// samples the atlas (mode 1) instead of emitting a flat color.
+    case glyphs
 }
 
 /// Defines a distinct, contiguous draw call within the GPU pipeline.

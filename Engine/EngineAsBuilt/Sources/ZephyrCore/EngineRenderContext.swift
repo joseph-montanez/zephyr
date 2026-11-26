@@ -65,6 +65,9 @@ public final class WindowRenderContext {
 
     public var vertexChunks: [VertexGPUChunk] = []
 
+    /// Atlas generation the live chunks were built against.
+    public var builtAtlasGeneration: Int = 0
+
     // MARK: Async vertex-build state (primary: migrated from the renderer)
 
     public let vbBuilder = CADVertexBufferBuilder()

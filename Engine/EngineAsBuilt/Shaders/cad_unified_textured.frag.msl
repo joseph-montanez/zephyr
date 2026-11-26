@@ -1,0 +1,25 @@
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct main0_out
+{
+    float4 out_var_SV_Target0 [[color(0)]];
+};
+
+struct main0_in
+{
+    float4 in_var_COLOR [[user(locn0)]];
+    float2 in_var_TEXCOORD1 [[user(locn1)]];
+    uint in_var_MODE [[user(locn2), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]],
+                         texture2d<float> Image [[texture(0)]],
+                         sampler ImageSampler [[sampler(0)]])
+{
+    main0_out out = {};
+    out.out_var_SV_Target0 = in.in_var_COLOR * Image.sample(ImageSampler, in.in_var_TEXCOORD1);
+    return out;
+}
