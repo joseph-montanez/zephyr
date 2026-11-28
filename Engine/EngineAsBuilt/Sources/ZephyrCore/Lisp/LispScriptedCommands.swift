@@ -71,7 +71,9 @@ enum LispScriptedCommands {
         switch value {
         case .string(let s):
             let c = canonicalName(s)
-            return c == "" || c == "C" || c == "CLOSE"
+            // CL closes a PLINE arc-mode polyline; an unknown trailing
+            // keyword for LINE errors fast at execution instead of hanging.
+            return c == "" || c == "C" || c == "CLOSE" || c == "CL"
         case .symbol(let s):
             let u = s.uppercased()
             return u == "C" || u == "CLOSE"
@@ -1057,24 +1059,235 @@ enum LispScriptedCommands {
         var currentStartWidth = 0.0
         var currentEndWidth = 0.0
         var isArcMode = false
+        // Start tangent per committed segment (parallel to vertices).
+        var segTangents: [Double] = []
+        var tangentOverride: Double? = nil
+        var pendingAngle: Double? = nil
+        var pendingCenter: Vector3? = nil
+        var pendingRadius: Double? = nil
+        var pendingSecond: Vector3? = nil
+
+        func endTangent() -> Double? {
+            guard vertices.count >= 2, segTangents.count >= vertices.count - 1 else { return nil }
+            let i = vertices.count - 2
+            return segTangents[i] + 4.0 * atan(vertices[i].bulge)
+        }
+
+        /// Commit one segment ending at `pt`. Segment properties (bulge,
+        /// widths, start tangent) are recorded on the start vertex, which
+        /// owns its outgoing segment; the new vertex carries placeholders
+        /// until the next segment commits. Afterwards the pending width
+        /// pair collapses to the ending value (later segments keep it).
+        func commitSegment(end pt: Vector3, bulge: Double, tangent: Double) {
+            if !vertices.isEmpty {
+                vertices[vertices.count - 1].bulge = bulge
+                vertices[vertices.count - 1].startWidth = currentStartWidth
+                vertices[vertices.count - 1].endWidth = currentEndWidth
+                segTangents.append(tangent)
+                currentStartWidth = currentEndWidth
+            }
+            vertices.append(CADPolylineVertex(
+                position: pt, bulge: 0, startWidth: currentStartWidth, endWidth: currentEndWidth))
+            tangentOverride = nil
+        }
+
+        func appendArc(_ sol: PolylineArcSolution) {
+            commitSegment(end: sol.endPoint, bulge: sol.bulge, tangent: sol.startTangent)
+        }
+
+        func clearPendings(exceptAngle: Bool = false) {
+            if !exceptAngle { pendingAngle = nil }
+            pendingCenter = nil
+            pendingRadius = nil
+            pendingSecond = nil
+        }
 
         while !operands.isEmpty, !done {
             if let keyword = takeKeyword(&operands) {
+                // Pending arc sub-states consume their keywords first.
+                if pendingSecond != nil {
+                    // A second point waits for its endpoint; any keyword
+                    // abandons it and dispatches at top level.
+                    pendingSecond = nil
+                } else if case .word("CE") = keyword, let angle = pendingAngle {
+                    let center = try takePoint(&operands, command: "PLINE", what: "a center point")
+                    guard let last = vertices.last else {
+                        throw LispError.hostError("command: PLINE needs a start point")
+                    }
+                    let r = hypot(last.position.x - center.x, last.position.y - center.y)
+                    guard let sol = PolylineArcMath.centerSweepArc(
+                        center: center, radius: r, start: last.position, sweep: angle) else {
+                        throw LispError.hostError("command: PLINE invalid angle/center")
+                    }
+                    pendingAngle = nil
+                    appendArc(sol)
+                    if operands.isEmpty { break }
+                    continue
+                } else if case .word("R") = keyword, let angle = pendingAngle {
+                    let radius = try takeNumberOrNumericString(&operands, command: "PLINE", what: "a radius")
+                    guard radius > 0, let last = vertices.last else {
+                        throw LispError.hostError("command: PLINE Radius needs a positive radius")
+                    }
+                    guard let t = tangentOverride ?? endTangent() else {
+                        throw LispError.hostError("command: PLINE Radius needs a previous segment")
+                    }
+                    let side: Double = angle >= 0 ? 1.0 : -1.0
+                    let nx = -sin(t), ny = cos(t)
+                    let center = Vector3(
+                        x: last.position.x + nx * radius * side,
+                        y: last.position.y + ny * radius * side, z: last.position.z)
+                    tangentOverride = nil
+                    guard let sol = PolylineArcMath.centerSweepArc(
+                        center: center, radius: radius, start: last.position, sweep: angle) else {
+                        throw LispError.hostError("command: PLINE invalid angle/radius")
+                    }
+                    pendingAngle = nil
+                    appendArc(sol)
+                    if operands.isEmpty { break }
+                    continue
+                } else if case .word("A") = keyword, let radius = pendingRadius {
+                    let degrees = try takeNumberOrNumericString(&operands, command: "PLINE", what: "an included angle")
+                    guard degrees != 0, let last = vertices.last else {
+                        throw LispError.hostError("command: PLINE Angle needs a nonzero angle")
+                    }
+                    guard let t = tangentOverride ?? endTangent() else {
+                        throw LispError.hostError("command: PLINE Angle needs a previous segment")
+                    }
+                    let side: Double = degrees >= 0 ? 1.0 : -1.0
+                    let nx = -sin(t), ny = cos(t)
+                    let center = Vector3(
+                        x: last.position.x + nx * radius * side,
+                        y: last.position.y + ny * radius * side, z: last.position.z)
+                    tangentOverride = nil
+                    guard let sol = PolylineArcMath.centerSweepArc(
+                        center: center, radius: radius, start: last.position,
+                        sweep: degrees * Double.pi / 180.0) else {
+                        throw LispError.hostError("command: PLINE invalid angle/radius")
+                    }
+                    pendingRadius = nil
+                    appendArc(sol)
+                    if operands.isEmpty { break }
+                    continue
+                } else if case .word("L") = keyword, let center = pendingCenter {
+                    let chord = try takeNumberOrNumericString(&operands, command: "PLINE", what: "a chord length")
+                    guard let last = vertices.last else {
+                        throw LispError.hostError("command: PLINE needs a start point")
+                    }
+                    let r = hypot(last.position.x - center.x, last.position.y - center.y)
+                    guard let sol = PolylineArcMath.centerChordArc(
+                        center: center, radius: r, start: last.position, chordLength: chord) else {
+                        throw LispError.hostError("command: PLINE chord must fit the circle")
+                    }
+                    pendingCenter = nil
+                    appendArc(sol)
+                    if operands.isEmpty { break }
+                    continue
+                } else if case .word("A") = keyword, pendingCenter != nil {
+                    let degrees = try takeNumberOrNumericString(&operands, command: "PLINE", what: "an included angle")
+                    guard degrees != 0, let last = vertices.last, let center = pendingCenter else {
+                        throw LispError.hostError("command: PLINE Angle needs a nonzero angle")
+                    }
+                    let r = hypot(last.position.x - center.x, last.position.y - center.y)
+                    guard let sol = PolylineArcMath.centerSweepArc(
+                        center: center, radius: r, start: last.position,
+                        sweep: degrees * Double.pi / 180.0) else {
+                        throw LispError.hostError("command: PLINE invalid angle/center")
+                    }
+                    pendingCenter = nil
+                    appendArc(sol)
+                    if operands.isEmpty { break }
+                    continue
+                }
                 switch keyword {
                 case .enter: done = true
-                case .word("C"):
+                case .word("C"), .word("CL"), .word("CLOSE"):
+                    if isArcMode, vertices.count >= 2,
+                       let first = vertices.first, let last = vertices.last,
+                       let t = tangentOverride ?? endTangent(),
+                       let sol = PolylineArcMath.tangentArc(
+                        from: last.position, tangent: t, to: first.position) {
+                        vertices[vertices.count - 1].bulge = sol.bulge
+                        tangentOverride = nil
+                    }
                     closed = true
                     done = true
+                case .word("U"):
+                    if !vertices.isEmpty {
+                        vertices.removeLast()
+                        while segTangents.count > max(0, vertices.count - 1) { segTangents.removeLast() }
+                    }
+                    clearPendings()
+                    tangentOverride = nil
                 case .word("W"):
+                    // Command-local widths (the host never hops to the MainActor
+                    // processor from evaluation); interactive PLINE syncs PLINEWID.
                     currentStartWidth = try takeNumberOrNumericString(&operands, command: "PLINE", what: "start width")
                     currentEndWidth = try takeNumberOrNumericString(&operands, command: "PLINE", what: "end width")
                 case .word("H"):
                     currentStartWidth = (try takeNumberOrNumericString(&operands, command: "PLINE", what: "start half-width")) * 2
                     currentEndWidth = (try takeNumberOrNumericString(&operands, command: "PLINE", what: "end half-width")) * 2
                 case .word("A"):
+                    if let degrees = peekNumber(&operands) {
+                        _ = try takeNumberOrNumericString(&operands, command: "PLINE", what: "an included angle")
+                        guard degrees != 0 else {
+                            throw LispError.hostError("command: PLINE included angle must not be zero")
+                        }
+                        isArcMode = true
+                        pendingAngle = degrees * Double.pi / 180.0
+                        clearPendings(exceptAngle: true)
+                    } else {
+                        isArcMode = true
+                    }
+                case .word("CE"):
                     isArcMode = true
+                    pendingCenter = try takePoint(&operands, command: "PLINE", what: "a center point")
+                    pendingAngle = nil
+                    pendingRadius = nil
+                    pendingSecond = nil
+                case .word("D"):
+                    isArcMode = true
+                    let dirPt = try takePoint(&operands, command: "PLINE", what: "a direction point")
+                    guard let last = vertices.last else {
+                        throw LispError.hostError("command: PLINE Direction needs a start point")
+                    }
+                    tangentOverride = atan2(dirPt.y - last.position.y, dirPt.x - last.position.x)
+                    pendingAngle = nil
+                    pendingCenter = nil
+                    pendingRadius = nil
+                    pendingSecond = nil
+                case .word("R"):
+                    isArcMode = true
+                    pendingRadius = try takeNumberOrNumericString(&operands, command: "PLINE", what: "a radius")
+                    guard pendingRadius! > 0 else {
+                        throw LispError.hostError("command: PLINE Radius must be positive")
+                    }
+                    pendingAngle = nil
+                    pendingCenter = nil
+                    pendingSecond = nil
+                case .word("S"):
+                    isArcMode = true
+                    pendingSecond = try takePoint(&operands, command: "PLINE", what: "a second point")
+                    pendingAngle = nil
+                    pendingCenter = nil
+                    pendingRadius = nil
                 case .word("L"):
-                    isArcMode = false
+                    if isArcMode {
+                        isArcMode = false
+                        clearPendings()
+                        tangentOverride = nil
+                    } else {
+                        let length = try takeNumberOrNumericString(&operands, command: "PLINE", what: "a length")
+                        guard length > 0 else {
+                            throw LispError.hostError("command: PLINE Length must be positive")
+                        }
+                        guard let dir = endTangent(), let last = vertices.last else {
+                            throw LispError.hostError("command: PLINE Length needs a previous segment")
+                        }
+                        commitSegment(end: Vector3(
+                            x: last.position.x + cos(dir) * length,
+                            y: last.position.y + sin(dir) * length, z: last.position.z),
+                            bulge: 0, tangent: dir)
+                    }
                 case .word(let word):
                     throw LispError.hostError(
                         "command: PLINE does not support keyword \"\(word)\"")
@@ -1083,24 +1296,92 @@ enum LispScriptedCommands {
                 continue
             }
             let point = try takePoint(&operands, command: "PLINE", what: "a vertex")
-            if isArcMode, !vertices.isEmpty {
-                let prev = vertices[vertices.count - 1].position
-                let dx = point.x - prev.x, dy = point.y - prev.y
-                let chordAngle = atan2(dy, dx)
-                let prevDirAngle: Double
-                if vertices.count >= 2 {
-                    let p0 = vertices[vertices.count - 2].position
-                    prevDirAngle = atan2(prev.y - p0.y, prev.x - p0.x)
-                } else {
-                    prevDirAngle = chordAngle
+            if let second = pendingSecond {
+                guard let last = vertices.last else {
+                    throw LispError.hostError("command: PLINE needs a start point")
                 }
-                var alpha = chordAngle - prevDirAngle
-                while alpha > Double.pi { alpha -= 2 * Double.pi }
-                while alpha < -Double.pi { alpha += 2 * Double.pi }
-                vertices[vertices.count - 1].bulge = tan(alpha / 2)
+                guard let sol = PolylineArcMath.threePointArc(p0: last.position, p1: second, p2: point) else {
+                    throw LispError.hostError("command: PLINE points are collinear")
+                }
+                pendingSecond = nil
+                appendArc(sol)
+                continue
             }
-            vertices.append(CADPolylineVertex(
-                position: point, bulge: 0, startWidth: currentStartWidth, endWidth: currentEndWidth))
+            if let center = pendingCenter {
+                guard let last = vertices.last else {
+                    throw LispError.hostError("command: PLINE needs a start point")
+                }
+                let r = hypot(last.position.x - center.x, last.position.y - center.y)
+                guard let sol = PolylineArcMath.centerEndpointArc(
+                    center: center, radius: r, start: last.position, toward: point,
+                    counterclockwise: true) else {
+                    throw LispError.hostError("command: PLINE invalid arc endpoint")
+                }
+                pendingCenter = nil
+                appendArc(sol)
+                continue
+            }
+            if let radius = pendingRadius {
+                guard let last = vertices.last else {
+                    throw LispError.hostError("command: PLINE needs a start point")
+                }
+                guard let t = tangentOverride ?? endTangent() else {
+                    throw LispError.hostError("command: PLINE Radius needs a previous segment")
+                }
+                let nx = -sin(t), ny = cos(t)
+                let side: Double = (nx * (point.x - last.position.x) + ny * (point.y - last.position.y)) >= 0 ? 1.0 : -1.0
+                let center = Vector3(
+                    x: last.position.x + nx * radius * side,
+                    y: last.position.y + ny * radius * side, z: last.position.z)
+                tangentOverride = nil
+                guard let sol = PolylineArcMath.centerEndpointArc(
+                    center: center, radius: radius, start: last.position, toward: point,
+                    counterclockwise: side > 0) else {
+                    throw LispError.hostError("command: PLINE invalid arc endpoint")
+                }
+                pendingRadius = nil
+                appendArc(sol)
+                continue
+            }
+            if let angle = pendingAngle {
+                guard let last = vertices.last else {
+                    throw LispError.hostError("command: PLINE needs a start point")
+                }
+                guard let t = tangentOverride ?? endTangent() else {
+                    throw LispError.hostError("command: PLINE Angle needs a previous segment")
+                }
+                guard let circle = PolylineArcMath.tangentCircle(from: last.position, tangent: t, through: point) else {
+                    throw LispError.hostError("command: PLINE endpoint must not lie on the tangent line")
+                }
+                let natural = PolylineArcMath.signedTurn(
+                    from: t, to: atan2(point.y - last.position.y, point.x - last.position.x))
+                let sweep = abs(angle) * (natural >= 0 ? 1.0 : -1.0)
+                tangentOverride = nil
+                guard let sol = PolylineArcMath.centerSweepArc(
+                    center: circle.center, radius: circle.radius, start: last.position, sweep: sweep) else {
+                    throw LispError.hostError("command: PLINE invalid angle for this endpoint")
+                }
+                pendingAngle = nil
+                appendArc(sol)
+                continue
+            }
+            if isArcMode, !vertices.isEmpty, let t = tangentOverride ?? endTangent() {
+                guard let last = vertices.last else {
+                    throw LispError.hostError("command: PLINE needs a start point")
+                }
+                if let sol = PolylineArcMath.tangentArc(from: last.position, tangent: t, to: point) {
+                    appendArc(sol)
+                    continue
+                }
+            }
+            if vertices.isEmpty {
+                if isArcMode { tangentOverride = nil }
+                vertices.append(CADPolylineVertex(
+                    position: point, bulge: 0, startWidth: currentStartWidth, endWidth: currentEndWidth))
+            } else {
+                let from = vertices[vertices.count - 1].position
+                commitSegment(end: point, bulge: 0, tangent: atan2(point.y - from.y, point.x - from.x))
+            }
         }
         guard vertices.count >= 2 else {
             throw LispError.hostError("command: PLINE needs at least two vertices")
@@ -1110,6 +1391,18 @@ enum LispScriptedCommands {
                 path: CADPolyline(vertices: vertices, isClosed: closed),
                 color: await currentColor(host))],
             host: host)
+    }
+
+    /// Non-consuming numeric peek for scripted PLINE sub-options (Angle with
+    /// a value, Length with a value). Nil for points, keywords, or missing.
+    private static func peekNumber(_ operands: inout [LispValue]) -> Double? {
+        guard let first = operands.first else { return nil }
+        if case let .real(r) = first, r.isFinite { return r }
+        if case let .int(i) = first { return Double(i) }
+        if case let .string(s) = first, let v = Double(s.trimmingCharacters(in: .whitespaces)), v.isFinite {
+            return v
+        }
+        return nil
     }
 
     private static func runArc(_ operands: inout [LispValue], host: LispCADHost) async throws {

@@ -264,7 +264,7 @@ public final class EllipseCommand: FeatureCommand {
 
         // Dynamic input pill
         if case .waitingForCenter = state {} else {
-            input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY)
+            if engine.commandProcessor.isDynamicNumericPillEnabled() { input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY) }
         }
     }
 }

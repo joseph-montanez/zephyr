@@ -428,7 +428,7 @@ public final class XlineCommand: FeatureCommand {
             let dy = currentMouseWorldY - py
             guard hypot(dx, dy) > 1e-9 else { return }
             drawPreviewLine(cam: cam, anchorX: px, anchorY: py, dirX: dx, dirY: dy)
-            input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY)
+            if engine.commandProcessor.isDynamicNumericPillEnabled() { input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY) }
             return
         }
         drawPreviewLine(cam: cam, anchorX: anchor.0, anchorY: anchor.1,

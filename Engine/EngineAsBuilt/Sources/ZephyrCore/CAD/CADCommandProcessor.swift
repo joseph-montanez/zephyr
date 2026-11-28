@@ -492,6 +492,9 @@ public struct CommandDescriptor: Sendable {
         CommandDescriptor(canonicalName: "CLEANSCREENOFF",  aliases: [],                category: .view,     syntax: "", description: "Restore ribbon and panels hidden by CLEANSCREENON"),
         CommandDescriptor(canonicalName: "EXTENSION",       aliases: ["EXT"],           category: .settings, syntax: "", description: "Toggle extension snapping on/off"),
         CommandDescriptor(canonicalName: "ORTHO",          aliases: [],                category: .settings, syntax: "", description: "Toggle ortho mode (F8) — constrain cursor to cardinal axes"),
+        CommandDescriptor(canonicalName: "DYNMODE",        aliases: [],                category: .settings, syntax: "[-3..3]", description: "Dynamic Input mode: 0 off, 1 pointer, 2 dimensional, 3 both; negative stores off (F12 toggles sign)"),
+        CommandDescriptor(canonicalName: "DYNPROMPT",      aliases: [],                category: .settings, syntax: "[0|1]", description: "Dynamic prompts at cursor: 1 shows Down-arrow option list, 0 hides it"),
+        CommandDescriptor(canonicalName: "PLINEWID",       aliases: [],                category: .settings, syntax: "<width>", description: "Default polyline width for new PLINE segments (Width/Halfwidth update it)"),
         CommandDescriptor(canonicalName: "LASSO",          aliases: ["PICKDRAG"],      category: .settings, syntax: "[ON|OFF]", description: "Toggle press-and-drag lasso selection on/off (AutoCAD Options > Selection)"),
         CommandDescriptor(canonicalName: "UNITS",          aliases: ["UN", "UNIT", "DDUNITS"], category: .settings, syntax: "[mm|cm|m|in|ft|yd]", description: "Set or display the drawing base unit"),
         CommandDescriptor(canonicalName: "DIMSTYLE",       aliases: ["D", "DST"], category: .settings, syntax: "", description: "Manage dimension styles"),
@@ -564,6 +567,20 @@ public final class CADCommandProcessor {
     public var pendingPromptCollected: [String] = []
     /// Index of the pending phase currently shown.
     public var pendingPromptPhaseIndex: Int = 0
+
+    // MARK: - Dynamic Input (DYNMODE / DYNPROMPT + Down-arrow menu)
+
+    /// App-level DYNMODE memory (-3…3, default 3). Sysvar-synced when engine is attached.
+    public var _dynModeMemory: Int = 3
+    /// App-level DYNPROMPT memory (0/1, default 1). Sysvar-synced when engine is attached.
+    public var _dynPromptMemory: Int = 1
+    /// Open Down-arrow option menu at the cursor, if any.
+    public var dynamicPromptMenu: DynamicPromptMenuState? = nil
+    /// App-level PLINEWID memory (default 0.0). Sysvar-synced when engine is attached.
+    public var _plineWidthMemory: Double = 0
+    /// Option text typed while the Down-arrow menu is open. Typing filters
+    /// the highlight; Enter/Space/click confirms (never executes on keypress).
+    public var dynamicPromptFilter: String = ""
 
     /// Re-entrancy guard for `executeCommand` token replay.
     var _isReplaying: Bool = false
@@ -713,7 +730,7 @@ public final class CADCommandProcessor {
 
     /// Weak reference to the owning engine, used to access document, selection, and drag state.
     /// Set via `configure(engine:)` during `PhrostEngine.init?` after all stored properties are initialized.
-    private weak var engine: PhrostEngine?
+    weak var engine: PhrostEngine?
 
     // MARK: Initialization
 
@@ -744,7 +761,7 @@ public final class CADCommandProcessor {
 
     /// Keeps a toggle sysvar in step with the state a command just changed,
     /// so `(zr-check (zr-var "GRIDMODE" 1))` follows the actual grid state.
-    private func syncToggleSysvar(
+    func syncToggleSysvar(
         _ name: String, on: Bool, engine: PhrostEngine
     ) {
         _ = lispVars.set(
@@ -762,6 +779,11 @@ public final class CADCommandProcessor {
         syncToggleSysvar(
             "POLARMODE", on: engine.snap.polarTrackingEnabled, engine: engine)
         syncGridSysvars(engine: engine)
+        // Seed DYN memories from the store (persisted app-level), then echo back.
+        refreshDynamicInputFromSysvars()
+        _ = lispVars.set("DYNMODE", .int(_dynModeMemory), document: engine.document)
+        _ = lispVars.set("DYNPROMPT", .int(_dynPromptMemory), document: engine.document)
+        _ = lispVars.set("PLINEWID", .real(max(0, _plineWidthMemory)), document: engine.document)
     }
 
     /// Every command a ribbon entry may reference: descriptor names and
@@ -1036,6 +1058,7 @@ public final class CADCommandProcessor {
         cmd.cancel(engine: engine, processor: self)
         activeFeatureCommand = nil
         commandPrompt = nil
+        dynamicPromptMenu = nil
     }
 
     /// Run a loaded AutoLISP `c:` function by bare command name (already
@@ -2639,6 +2662,58 @@ public final class CADCommandProcessor {
                 "ORTHOMODE", on: engine.snap.orthoEnabled, engine: engine)
             print("[CAD] Ortho: \(engine.snap.orthoEnabled ? "ON" : "OFF")")
             clearCommand()
+        case "DYNMODE":
+            guard engine != nil else { clearCommand(); return }
+            refreshDynamicInputFromSysvars()
+            print("[CAD] DYNMODE = \(dynMode) (0 off, 1 pointer, 2 dimensional, 3 both; negative stores off)")
+            print("[CAD] Usage: DYNMODE <-3..3> — e.g. DYNMODE 0, DYNMODE 3; F12 toggles sign")
+            clearCommand()
+        case _ where upper.hasPrefix("DYNMODE "):
+            guard engine != nil else { clearCommand(); return }
+            let arg = String(upper.dropFirst(8)).trimmingCharacters(in: .whitespaces)
+            guard let val = Int(arg), (-3...3).contains(val) else {
+                print("[CAD] DYNMODE requires an integer -3..3")
+                clearCommand()
+                return
+            }
+            dynMode = val
+            refreshDynamicInputFromSysvars()
+            print("[CAD] DYNMODE = \(dynMode)\(isDynamicPromptsEffective() ? "" : " (dynamic prompts off)")")
+            clearCommand()
+        case "DYNPROMPT":
+            guard engine != nil else { clearCommand(); return }
+            refreshDynamicInputFromSysvars()
+            print("[CAD] DYNPROMPT = \(dynPrompt) (1 shows Down-arrow list at cursor, 0 hides it)")
+            print("[CAD] Usage: DYNPROMPT <0|1>")
+            clearCommand()
+        case _ where upper.hasPrefix("DYNPROMPT "):
+            guard engine != nil else { clearCommand(); return }
+            let arg = String(upper.dropFirst(10)).trimmingCharacters(in: .whitespaces)
+            guard arg == "0" || arg == "1" else {
+                print("[CAD] DYNPROMPT requires 0 or 1")
+                clearCommand()
+                return
+            }
+            dynPrompt = (arg == "1") ? 1 : 0
+            refreshDynamicInputFromSysvars()
+            print("[CAD] DYNPROMPT = \(dynPrompt)")
+            clearCommand()
+        case "PLINEWID":
+            guard engine != nil else { clearCommand(); return }
+            print("[CAD] PLINEWID = \(String(format: "%.4f", plineWidth)) (default polyline width)")
+            print("[CAD] Usage: PLINEWID <width> — e.g. PLINEWID 0.5")
+            clearCommand()
+        case _ where upper.hasPrefix("PLINEWID "):
+            guard engine != nil else { clearCommand(); return }
+            let arg = String(upper.dropFirst(9)).trimmingCharacters(in: .whitespaces)
+            guard let val = Double(arg), val >= 0, val.isFinite else {
+                print("[CAD] PLINEWID requires a non-negative width")
+                clearCommand()
+                return
+            }
+            plineWidth = val
+            print("[CAD] PLINEWID = \(String(format: "%.4f", plineWidth))")
+            clearCommand()
         case "LASSO", "PICKDRAG":
             if !_inPendingCompletion {
                 startPendingPrompt(command: "LASSO", engine: engine)
@@ -3210,6 +3285,7 @@ public final class CADCommandProcessor {
     /// Cancel any active command.
     internal func clearCommand() {
         engine?.interaction.clearSelectionCyclingTransient()
+        dynamicPromptMenu = nil
         activeCommand = nil
         plotCliSession = nil
         publishCliSession = nil
@@ -4185,6 +4261,7 @@ public final class CADCommandProcessor {
     }
 
     internal func startCommand(_ name: String, prompt: String, selectingObjects: Bool = false) {
+        dynamicPromptMenu = nil
         activeCommand = name
         commandPrompt = prompt
         commandRefPoint = nil

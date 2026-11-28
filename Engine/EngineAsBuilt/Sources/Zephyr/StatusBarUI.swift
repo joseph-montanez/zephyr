@@ -83,6 +83,9 @@ struct StatusBarUI {
             if engine.snap.orthoEnabled {
                 trackingParts.append("ORTHO")
             }
+            if engine.commandProcessor.isDynamicPromptsEffective() {
+                trackingParts.append("DYN")
+            }
             let trackingStr = trackingParts.isEmpty ? "" : "  ·  " + trackingParts.joined(separator: "  ·  ")
             var layerSuffix = ""
             if let tab = shownTab, !tab.drawingViews.isEmpty {

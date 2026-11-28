@@ -218,6 +218,6 @@ public final class RectangleCommand: FeatureCommand {
                               makeCol32(255, 255, 255, 200), label, nil)
         }
 
-        input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY)
+        if engine.commandProcessor.isDynamicNumericPillEnabled() { input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY) }
     }
 }

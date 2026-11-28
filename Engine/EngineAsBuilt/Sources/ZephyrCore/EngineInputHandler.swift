@@ -405,6 +405,27 @@ internal final class EngineInputHandler {
                 }
                 #endif
                 guard showsActive else { break }
+                // Open Down-arrow menu: canvas clicks dismiss/submit, pan proceeds.
+                if engine.commandProcessor.isDynamicPromptMenuOpen, !handledByImGui {
+                    if Int(e.button.button) == SDL_BUTTON_LEFT {
+                        // Click-away closes without delivering a pick.
+                        engine.commandProcessor.closeDynamicPromptMenu()
+                        break
+                    }
+                    if Int(e.button.button) == 3 {
+                        if engine.commandProcessor.isSelectingObjects {
+                            engine.commandProcessor.closeDynamicPromptMenu()
+                            engine.commandProcessor.confirmObjectSelection()
+                        } else {
+                            _ = engine.commandProcessor.submitDynamicPromptEntry(engine: engine)
+                        }
+                        break
+                    }
+                    if Int(e.button.button) == SDL_BUTTON_MIDDLE {
+                        engine.commandProcessor.closeDynamicPromptMenu()
+                        // Fall through to pan handling below.
+                    }
+                }
                 if Int(e.button.button) == SDL_BUTTON_LEFT && !handledByImGui {
                     if isMain && engine.mainPanes.isSplit
                         && engine.focusSplitPane(at: (e.button.x, e.button.y)) {
@@ -454,6 +475,9 @@ internal final class EngineInputHandler {
 
             case UInt32(SDL_EVENT_MOUSE_WHEEL.rawValue):
                 guard showsActive else { break }
+                if engine.commandProcessor.isDynamicPromptMenuOpen {
+                    engine.commandProcessor.closeDynamicPromptMenu()
+                }
                 if !handledByImGui {
                     let wy = e.wheel.y
                     let dir = e.wheel.direction.rawValue == SDL_MouseWheelDirection.flipped.rawValue
@@ -657,8 +681,30 @@ internal final class EngineInputHandler {
         // it clears the remaining transient state (snaps, buffers, previews)
         // and finally the selection.
         if scancode == SDL_SCANCODE_ESCAPE {
+            // Down-arrow menu is the innermost transient layer: one Esc
+            // closes it without cancelling the command.
+            if engine.commandProcessor.isDynamicPromptMenuOpen {
+                engine.commandProcessor.closeDynamicPromptMenu()
+                return
+            }
             handleEscapeCascade()
             return
+        }
+
+        // ── Open Down-arrow menu captures Enter/Space (confirm) ──
+        // Must precede the Enter/Space hoists below so the menu entry wins
+        // over the feature command's own Enter handling. Typing alone never
+        // executes: it filters, and Enter/Space confirms (AutoCAD parity).
+        if engine.commandProcessor.isDynamicPromptMenuOpen,
+           !engine.commandProcessor.commandLineActive,
+           !engine.textManager.isEditorActive,
+           !engine.interaction.tableCellEditorActive,
+           !engine.ui.layerMoveActive {
+            if scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_KP_ENTER
+                || scancode == SDL_SCANCODE_SPACE {
+                _ = engine.commandProcessor.submitDynamicPromptEntry(engine: engine)
+                return
+            }
         }
 
         if (scancode == SDL_SCANCODE_RETURN || scancode == SDL_SCANCODE_KP_ENTER),
@@ -885,6 +931,38 @@ internal final class EngineInputHandler {
                 }
             } else {
                 // ── Bare key handling (no Ctrl/Cmd held) ──
+                // Open Down-arrow menu owns Up/Down; printable keys filter
+                // the highlight and stay open — Enter/Space/click confirms,
+                // so typing alone never executes (AutoCAD parity). Backspace
+                // edits the filter and never reaches the drawing.
+                if engine.commandProcessor.isDynamicPromptMenuOpen,
+                   !engine.commandProcessor.commandLineActive,
+                   !engine.textManager.isEditorActive,
+                   !engine.interaction.tableCellEditorActive,
+                   !engine.ui.layerMoveActive {
+                    if scancode == SDL_SCANCODE_UP {
+                        engine.commandProcessor.moveDynamicPromptSelection(delta: -1)
+                        return
+                    }
+                    if scancode == SDL_SCANCODE_DOWN {
+                        engine.commandProcessor.moveDynamicPromptSelection(delta: 1)
+                        return
+                    }
+                    if scancode == SDL_SCANCODE_BACKSPACE {
+                        engine.commandProcessor.backspaceDynamicPromptFilter()
+                        return
+                    }
+                    if let text = dynamicMenuFilterText(keycode: e.key.key, scancode: scancode) {
+                        engine.commandProcessor.appendDynamicPromptFilter(text)
+                        return
+                    } else if scancode != SDL_SCANCODE_RETURN && scancode != SDL_SCANCODE_KP_ENTER
+                        && scancode != SDL_SCANCODE_SPACE && scancode != SDL_SCANCODE_ESCAPE {
+                        // Any other canvas key (F-keys, Delete, pan/zoom keys…)
+                        // dismisses the orphaned menu, then proceeds normally.
+                        // F12 toggles DYN itself (handled below) — close first.
+                        engine.commandProcessor.closeDynamicPromptMenu()
+                    }
+                }
                 // When a feature command is active, route ALL keys to it first.
                 // If it returns .handled or .finished, stop — don't run global behavior.
                 if !routedEnterToFeatureCommand,
@@ -927,6 +1005,8 @@ internal final class EngineInputHandler {
                     engine.commandProcessor.executeCommand("POLAR")
                 case SDL_SCANCODE_F11:
                     engine.commandProcessor.executeCommand("OTRACK")
+                case SDL_SCANCODE_F12:
+                    engine.commandProcessor.toggleDynamicInputViaF12()
                 case SDL_SCANCODE_UP:
                     handleArrowUp()
                 case SDL_SCANCODE_DOWN:
@@ -1071,6 +1151,12 @@ internal final class EngineInputHandler {
         let interaction = engine.interaction
         let processor = engine.commandProcessor
 
+        // 0. Open Down-arrow menu (innermost transient; never cancels the command).
+        if processor.isDynamicPromptMenuOpen {
+            processor.closeDynamicPromptMenu()
+            return
+        }
+
         // 1. Layer-move picker.
         if engine.ui.layerMoveActive {
             engine.ui.layerMoveActive = false
@@ -1207,13 +1293,21 @@ internal final class EngineInputHandler {
             } else if !engine.ui.layerMoveMatches.isEmpty {
                 engine.ui.layerMoveSelectionIndex = engine.ui.layerMoveMatches.count - 1
             }
-        } else if engine.commandProcessor.commandLineActive {
+            return
+        }
+        if engine.commandProcessor.commandLineActive {
             let matches = engine.commandProcessor._cachedMatches
             if engine.commandProcessor.commandSelectionIndex > 0 {
                 engine.commandProcessor.commandSelectionIndex -= 1
             } else if !matches.isEmpty {
                 engine.commandProcessor.commandSelectionIndex = matches.count - 1
             }
+            return
+        }
+        // Canvas Up navigates the open menu (wrap); closed menu: no-op
+        // (Up-recent-input is a deferred Step 6 item).
+        if engine.commandProcessor.isDynamicPromptMenuOpen {
+            engine.commandProcessor.moveDynamicPromptSelection(delta: -1)
         }
     }
 
@@ -1224,14 +1318,65 @@ internal final class EngineInputHandler {
             } else {
                 engine.ui.layerMoveSelectionIndex = 0
             }
-        } else if engine.commandProcessor.commandLineActive {
+            return
+        }
+        if engine.commandProcessor.commandLineActive {
             let matches = engine.commandProcessor._cachedMatches
             if engine.commandProcessor.commandSelectionIndex + 1 < matches.count {
                 engine.commandProcessor.commandSelectionIndex += 1
             } else {
                 engine.commandProcessor.commandSelectionIndex = 0
             }
+            return
         }
+        // Canvas Down: navigate the open menu, or open it at the cursor.
+        if engine.commandProcessor.isDynamicPromptMenuOpen {
+            engine.commandProcessor.moveDynamicPromptSelection(delta: 1)
+            return
+        }
+        guard !engine.textManager.isEditorActive,
+              !engine.interaction.tableCellEditorActive,
+              !engine.interaction.gripActive,
+              !engine.interaction.dragActive,
+              !engine.interaction.rectSelectActive else { return }
+        guard engine.commandProcessor.isDynamicPromptsEffective() else { return }
+        let opts = engine.commandProcessor.currentPromptOptions()
+        guard !opts.isEmpty else { return }
+        let mouse = ImGuiGetMousePos()
+        engine.commandProcessor.openDynamicPromptMenu(
+            anchorX: mouse.x + 12, anchorY: mouse.y + 18,
+            mouseX: mouse.x, mouseY: mouse.y)
+    }
+
+    /// Maps a key event to filter text for the open Down-arrow menu.
+    /// Returns nil for non-text keys (arrows, F-keys, modifiers). Letters
+    /// arrive uppercased; digits, numpad keys, and punctuation (distances,
+    /// `<angle`) pass through so numeric entry keeps working via Enter.
+    private func dynamicMenuFilterText(keycode: UInt32, scancode: SDL_Scancode) -> String? {
+        switch scancode {
+        case SDL_SCANCODE_KP_0: return "0"
+        case SDL_SCANCODE_KP_1: return "1"
+        case SDL_SCANCODE_KP_2: return "2"
+        case SDL_SCANCODE_KP_3: return "3"
+        case SDL_SCANCODE_KP_4: return "4"
+        case SDL_SCANCODE_KP_5: return "5"
+        case SDL_SCANCODE_KP_6: return "6"
+        case SDL_SCANCODE_KP_7: return "7"
+        case SDL_SCANCODE_KP_8: return "8"
+        case SDL_SCANCODE_KP_9: return "9"
+        case SDL_SCANCODE_KP_DECIMAL: return "."
+        case SDL_SCANCODE_KP_PLUS: return "+"
+        case SDL_SCANCODE_KP_MINUS: return "-"
+        case SDL_SCANCODE_KP_MULTIPLY: return "*"
+        case SDL_SCANCODE_KP_DIVIDE: return "/"
+        default: break
+        }
+        // SDL keycodes for printable ASCII match their ASCII values.
+        guard keycode >= 0x21 && keycode <= 0x7E else { return nil }
+        if keycode >= 0x61 && keycode <= 0x7A {
+            return String(Character(UnicodeScalar(UInt8(keycode - 0x20))))
+        }
+        return String(Character(UnicodeScalar(UInt8(keycode))))
     }
 
     /// Map an SDL keycode to the uppercase character it represents.

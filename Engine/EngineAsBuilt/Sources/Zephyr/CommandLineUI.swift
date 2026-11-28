@@ -47,8 +47,8 @@ struct CommandLineUI {
             _lastOptionListKey = nil
             if let prompt = engine.commandProcessor.commandPrompt,
                !prompt.isEmpty {
-                let chips = engine.commandProcessor.activeFeatureCommand?.commandTextOptions(
-                    for: engine.commandProcessor.commandBuffer) ?? []
+                let allOpts = engine.commandProcessor.currentPromptOptions()
+                    let chips: [FeatureCommandTextOption] = engine.commandProcessor.isDynamicPromptsEffective() ? allOpts : []
                 renderPassiveFeaturePrompt(engine: engine, prompt: prompt, dw: dw, chips: chips)
             }
             return
@@ -415,8 +415,13 @@ struct CommandLineUI {
             ImGuiPopStyleColor(1)
             if !chips.isEmpty {
                 ImGuiDummy(ImVec2(x: 0, y: 6))
-                if let picked = renderOptionChips(engine: engine, options: chips, idPrefix: "PromptChip") {
-                    _ = engine.commandProcessor.submitTextToActiveFeatureCommand(picked, engine: engine)
+                ImGuiPushStyleColor(Int32(ImGuiCol_Text.rawValue), engine.ui.theme.textDim)
+                ImGuiTextV("Down for options")
+                ImGuiPopStyleColor(1)
+                ImGuiSameLine(0, 8)
+                if PanelWidgets.labelButton(id: "PromptDynMenu", icon: nil, label: "Options", tooltip: "Show options at cursor", theme: engine.ui.theme, size: 26, checked: false) {
+                    let m = ImGuiGetMousePos()
+                    engine.commandProcessor.openDynamicPromptMenu(anchorX: m.x + 12, anchorY: m.y + 18, mouseX: m.x, mouseY: m.y)
                 }
             }
         }

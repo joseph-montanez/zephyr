@@ -139,6 +139,15 @@ final class LispVarStore: @unchecked Sendable {
         "UPDATETHUMBNAIL": .int(1),
         "ATTREQ": .int(0),
         "BLOCKSLIBRARYPATH": .string(""),
+        "DYNMODE": .int(3),
+        "DYNPROMPT": .int(1),
+        "PLINEWID": .real(0),
+        "DYNDIGRIP": .int(31),
+        "DYNDIVIS": .int(2),
+        "DYNPIVIS": .int(2),
+        "DYNPIFORMAT": .int(0),
+        "DYNPICOORDS": .int(0),
+        "DYNTOOLTIPS": .int(1),
     ]
 
     private static let readOnly: Set<String> = [
@@ -659,6 +668,54 @@ final class LispVarStore: @unchecked Sendable {
                 return "\(name) requires a list of two positive numbers"
             }
             store(name, LispEntityAdapter.lispList([.real(x), .real(y)]))
+            return nil
+        case "DYNMODE":
+            let intVal: Int?
+            switch value {
+            case .int(let i): intVal = i
+            case .real(let r): intVal = Int(r)
+            default: intVal = nil
+            }
+            guard let intVal, (-3...3).contains(intVal) else {
+                return "DYNMODE requires an integer -3..3"
+            }
+            store(name, .int(intVal))
+            return nil
+        case "DYNPROMPT":
+            guard case let .int(i) = value, (0...1).contains(i) else {
+                return "DYNPROMPT requires 0 or 1"
+            }
+            store(name, .int(i))
+            return nil
+        case "DYNDIGRIP":
+            guard case let .int(i) = value, (0...31).contains(i) else {
+                return "DYNDIGRIP requires an integer 0..31"
+            }
+            store(name, .int(i))
+            return nil
+        case "DYNDIVIS", "DYNPIVIS":
+            guard case let .int(i) = value, (0...2).contains(i) else {
+                return "\(name) requires 0, 1, or 2"
+            }
+            store(name, .int(i))
+            return nil
+        case "DYNPIFORMAT", "DYNPICOORDS", "DYNTOOLTIPS":
+            guard case let .int(i) = value, (0...1).contains(i) else {
+                return "\(name) requires 0 or 1"
+            }
+            store(name, .int(i))
+            return nil
+        case "PLINEWID":
+            let numeric: Double?
+            switch value {
+            case .real(let r): numeric = r
+            case .int(let i): numeric = Double(i)
+            default: numeric = nil
+            }
+            guard let numeric, numeric >= 0, numeric.isFinite else {
+                return "PLINEWID requires a non-negative real number"
+            }
+            store(name, .real(numeric))
             return nil
         default:
             let known = lock.withLock { memory[name] != nil } || name == "LASTPOINT"

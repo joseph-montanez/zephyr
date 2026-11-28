@@ -738,7 +738,7 @@ public final class CircleCommand: FeatureCommand {
             let midScreen = EngineCameraManager.worldToScreen(worldX: midX, worldY: midY, cam: cam)
             let label = isDiameter ? String(format: "D %.2f", radius*2) : String(format: "R %.2f", radius)
             ImDrawListAddText(drawList, ImVec2(x: midScreen.x, y: midScreen.y), makeCol32(255,255,255,200), label, nil)
-            input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY)
+            if engine.commandProcessor.isDynamicNumericPillEnabled() { input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY) }
         case .awaiting2PSecond(let first):
             let second = Vector3(x: currentMouseWorldX, y: currentMouseWorldY, z: 0)
             let solved = CircleMath.circleFromTwoPoints(first, second)

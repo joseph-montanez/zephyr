@@ -54,9 +54,9 @@ public final class LineCommand: FeatureCommand {
         points.append(Vector3(x: worldX, y: worldY, z: 0))
         input.reset()
         if points.count == 1 {
-            processor.commandPrompt = "Specify next point or enter distance (Esc/Enter to finish)."
+            processor.commandPrompt = "Specify next point or [Undo] (Esc/Enter to finish)."
         } else {
-            processor.commandPrompt = "\(points.count) points. Specify next or Esc/Enter to finish."
+            processor.commandPrompt = "\(points.count) points. Specify next or [Close/Undo] (Esc/Enter to finish)."
         }
         return .continue
     }
@@ -96,6 +96,10 @@ public final class LineCommand: FeatureCommand {
 
         // Legacy key paths (feature command returned .ignored or key not consumed above).
         switch scancode {
+        case SDL_SCANCODE_U:
+            return undoLastPoint(processor: processor)
+        case SDL_SCANCODE_C:
+            return closeAndFinish(engine: engine, processor: processor)
         case SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER:
             // Enter with empty buffer → finalize if we have enough points.
             return finishOrCancel(engine: engine, processor: processor)
@@ -111,6 +115,14 @@ public final class LineCommand: FeatureCommand {
     public func handleCommandText(
         _ text: String, engine: PhrostEngine, processor: CADCommandProcessor
     ) -> CommandResult {
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "U", "UNDO":
+            return undoLastPoint(processor: processor)
+        case "C", "CLOSE":
+            return closeAndFinish(engine: engine, processor: processor)
+        default:
+            break
+        }
         let dynResult = input.handleText(text)
         switch dynResult {
         case .ignored:
@@ -169,7 +181,7 @@ public final class LineCommand: FeatureCommand {
         points.append(newPoint)
         input.reset()
 
-        processor.commandPrompt = "\(points.count) points. Specify next or Esc/Enter to finish."
+        processor.commandPrompt = "\(points.count) points. Specify next or [Close/Undo] (Esc/Enter to finish)."
         return .handled
     }
 
@@ -205,6 +217,47 @@ public final class LineCommand: FeatureCommand {
         let segmentCount = points.count - 1
         processor.commandPrompt = "Line created with \(segmentCount) segment\(segmentCount == 1 ? "" : "s")."
         return .finished
+    }
+
+    public func commandTextOptions(for input: String) -> [FeatureCommandTextOption] {
+        let opts: [FeatureCommandTextOption]
+        if points.isEmpty {
+            opts = []
+        } else if points.count == 1 {
+            opts = [.init(value: "Undo", title: "Undo", aliases: ["U"], description: "Remove the last point")]
+        } else {
+            opts = [
+                .init(value: "Close", title: "Close", aliases: ["C"], description: "Close to the first point and finish"),
+                .init(value: "Undo", title: "Undo", aliases: ["U"], description: "Remove the last point"),
+            ]
+        }
+        return opts.filter { $0.matches(input) }
+    }
+
+    private func undoLastPoint(processor: CADCommandProcessor) -> CommandResult {
+        guard !points.isEmpty else {
+            processor.commandPrompt = "Nothing to undo. Specify first point."
+            return .handled
+        }
+        points.removeLast()
+        input.reset()
+        if points.isEmpty {
+            processor.commandPrompt = "Specify first point (Esc/Enter to complete when done)."
+        } else if points.count == 1 {
+            processor.commandPrompt = "Specify next point or [Undo] (Esc/Enter to finish)."
+        } else {
+            processor.commandPrompt = "\(points.count) points. Specify next or [Close/Undo] (Esc/Enter to finish)."
+        }
+        return .handled
+    }
+
+    private func closeAndFinish(engine: PhrostEngine, processor: CADCommandProcessor) -> CommandResult {
+        guard points.count >= 2 else {
+            processor.commandPrompt = "Need at least two points to close. Specify next or [Undo]."
+            return .handled
+        }
+        points.append(points[0])
+        return finishOrCancel(engine: engine, processor: processor)
     }
 
     // MARK: - Overlay
@@ -260,7 +313,7 @@ public final class LineCommand: FeatureCommand {
 
         // Draw dynamic input pill near cursor when there are points
         if !points.isEmpty {
-            input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY)
+            if engine.commandProcessor.isDynamicNumericPillEnabled() { input.renderOverlay(cam: cam, worldX: currentMouseWorldX, worldY: currentMouseWorldY) }
         }
     }
 }

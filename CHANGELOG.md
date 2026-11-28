@@ -41,6 +41,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **OVERKILL / -OVERKILL** - delete duplicate objects: removes exact duplicates, merges overlapping and end-to-end collinear lines and arcs, cleans zero-length and arc-over-circle geometry, and deletes standalone lines covered by polylines; tolerance plus ignore-property and polyline options, locked/frozen/hidden layers and associative objects protected, one undo entry; `-OVERKILL` applies without confirming for scripts.
 - **REGION (`REG`) / UNION (`UNI`) / SUBTRACT (`SU`) / INTERSECT (`IN`) / MASSPROP** - 2D region modeling: convert closed loops to regions, boolean union/subtract/intersect with holes, disjoint islands, and coplanar/region-only enforcement in one undo entry each; mass properties (area, perimeter, centroid, UCS-gated inertia suite) with optional `.mpr` file output.
 - **SETUP** - re-open the Welcome to Zephyr setup (theme, workspace layout, DWG) to switch starter presets after onboarding.
+- **PLINEWID** - default polyline width for new PLINE segments; `Width`/`Halfwidth` update it, and bare `PLINEWID` reports the current value.
 
 ### Improvements
 - **Fit/Aligned text** - spans its two points.
@@ -49,6 +50,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Clickable prompt chips** - command keywords are clickable.
 - **THEME prompt** - bare `THEME` lists and switches themes.
 - **Feature options palette** - Enter picks the highlighted option.
+- **Down-arrow dynamic prompts** - pressing Down during any prompt with `[bracket]` options opens the list at the cursor, gated by `DYNMODE`/`DYNPROMPT` (`F12` toggles the sign); typing filters the highlight and Enter/Space confirms, while clicks and right-click submit immediately.
 - **PDF font handling** - choose searchable text, outlines, or SHX geometry.
 - **PDF table text sizing** - scaled tables print at the right size.
 - **PDF Extents framing** - Extents plots stay on the page.
@@ -69,6 +71,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Cross-tab clipboard** - copy and paste across open drawings.
 - **Restore saved Model view on open** - open at the saved view when it overlaps the drawing, else zoom to extents.
 - **AutoCAD-style CIRCLE modes** - center with radius/diameter toggle (`D`/`R`), two/three-point circles, tan-tan-radius and tan-tan-tan, `CIRCLERAD` default reuse, inline `CAL` expressions, and matching ribbon and scripted command support; `OFFSET` for concentric rings is covered by existing behavior.
+- **AutoCAD-style PLINE options** - arc mode with `Angle`/`CEnter`/`CLose`/`Direction`/`Line`/`Radius`/`Second pt` tangent arcs, `Width`/`Halfwidth` (including click-as-distance and tapered segments), `Length`, `Undo`, and straight/arc `Close`; per-vertex widths and bulges round-trip DXF and edit in `PEDIT`, and scripted `(command "PLINE" ...)` matches including `U`, `Length`, and the arc sub-options.
 - **BOUNDARY region output** - type `R`/`P` at the `BOUNDARY` prompt to create region entities instead of closed polylines; unconvertible loops fall back to polylines.
 
 ### DXF & File Formats

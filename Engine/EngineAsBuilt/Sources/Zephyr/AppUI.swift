@@ -258,6 +258,9 @@ struct AppUI {
         // keyboard focus across per-window ImGui contexts.
         if CommandLineUIPolicy.shouldRender(showsActiveTab: showsActiveTab) {
             engine.profileSample(\.commandLineMs) { CommandLineUI.render(engine: engine, dw: dw, dh: dh) }
+            DynamicPromptMenuUI.render(engine: engine, dw: dw, dh: dh)
+        } else if showsActiveTab {
+            DynamicPromptMenuUI.render(engine: engine, dw: dw, dh: dh)
         }
 
         // 9. Layer-move modal dialog (when moving entities between layers).

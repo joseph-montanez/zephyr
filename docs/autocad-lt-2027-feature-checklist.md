@@ -162,7 +162,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 
 ## 2. User interface and workspace
 
-> **Zephyr evaluation (60 items):** 16 present · 19 partial · 24 missing · 1 N/A.
+> **Zephyr evaluation (60 items):** 16 present · 20 partial · 23 missing · 1 N/A. (2026-11-28: Dynamic Input → partial)
 > Ribbon (AutoLISP-defined), classic menu bar, command palette, Properties/Layers/Blocks/Xrefs/Sheet Set panels. No Start tab, QAT, toolbars, workspaces, Quick Properties, Tool Palettes, DesignCenter or QuickCalc.
 
 ### 2.1 Start tab and application menu
@@ -230,7 +230,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 - [~] **Command preview** — preview of modify commands before committing.
 - [x] **Multiple/repeat** — `MULTIPLE`, repeat last command, space/Enter behavior.
 - [~] **Undo inside commands** — `U`/`UNDO` options and command-level undo.
-- [ ] **Dynamic input** — pointer input, dimension input, dynamic prompts, tooltips; `DSETTINGS`, `F12`.
+- [~] **Dynamic input** — dynamic prompts only: Down-arrow option list at cursor (`DYNMODE`, `DYNPROMPT`, `F12` sign toggle); pointer/dimension tooltips remain partial, no `DSETTINGS` dialog. (2026-11-28)
 - [x] **Coordinate/status readout** — cursor coordinates and unit display on the status bar.
 - [~] **Function keys** — `F1`–`F12`; `F4` (3D object snap) and `F6` (dynamic UCS) are **not available in LT**; `F8`/`F10` are mutually exclusive. See Appendix E.
 - [~] **Keyboard shortcuts** — Ctrl/Alt/Shift combinations; customizable in CUI.
@@ -365,7 +365,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 ## 5. Drafting aids and precision
 
 > **Zephyr evaluation (43 items):** 18 present · 9 partial · 16 missing · 0 N/A.
-> Nine osnap types (center, vertex/endpoint, midpoint, insertion, quadrant, nearest, perpendicular, tangent, intersection), ortho/polar/OTRACK, UCS/PLAN. No isometric drafting, dynamic input, coordinate filters or annotation scale.
+> Nine osnap types (center, vertex/endpoint, midpoint, insertion, quadrant, nearest, perpendicular, tangent, intersection), ortho/polar/OTRACK, UCS/PLAN, dynamic-prompt Down-arrow list (`DYNMODE`/`DYNPROMPT`/`F12`). No isometric drafting, coordinate filters, annotation scale, or full pointer/dimension tooltips.
 
 ### 5.1 Coordinate systems and entry
 
@@ -388,7 +388,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 - [x] **Polar tracking** — `POLAR`, `F10`, incremental angles, additional angles, polar snap, measurement.
 - [ ] **Isometric drafting** — `ISODRAFT`, `ISOPLANE`, `F5`, isometric grid/snap, 2D isometric drawing.
 - [ ] **Limits** — `LIMITS`, on/off, drawing boundary.
-- [ ] **Dynamic input** — `DYNMODE`, pointer input, dimension input, dynamic prompts.
+- [~] **Dynamic input** — `DYNMODE`/`DYNPROMPT` + Down-arrow prompts at cursor (`F12` negates `DYNMODE` sign); numeric pill renders only at `DYNMODE` 2/3. Pointer/dimension tooltips remain partial. (2026-11-28)
 - [x] **Object snap tracking** — `OTRACK`, `F11`, alignment paths from osnap points.
 - [ ] **Temporary tracking points** — `TT`/`TK` style point tracking (as supported).
 - [x] **2D object snap** — status-bar toggle, running osnaps.
@@ -432,7 +432,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 ### 6.1 Linear and construction geometry
 
 - [x] **LINE** — contiguous segments, close, undo; each segment is a separate object.
-- [x] **PLINE** — line/arc segments, width/halfwidth, length, angle, close, undo, taper.
+- [x] **PLINE** — line/arc segments, width/halfwidth, length, angle, close, undo, taper (verified 2026-11-28: full Arc sub-modes, per-segment width/taper, Length, Undo, CLose, PLINEWID; scripted `(command "PLINE" ...)` matches).
 - [~] **RECTANG** — chamfer, fillet, width, elevation, thickness, dimensions, area, rotation.
 - [x] **POLYGON** — inscribed/circumscribed, edge, number of sides (`POLYSIDES`).
 - [x] **XLINE** — through point, horizontal, vertical, angle, bisect, offset.
@@ -1210,7 +1210,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 
 ## Appendix A. Command checklist (LT 2027)
 
-> **Zephyr:** 142 implemented · 69 partial · 297 missing (README/changelog/registry review).
+> **Zephyr:** 143 implemented · 68 partial · 297 missing (README/changelog/registry review).
 
 
 All commands documented in the AutoCAD LT 2027 Help command-category pages, plus core commands found outside those pages. The main list is alphabetical and each command appears once, with the LT Help areas that document it; supplemental commands follow at the end. Use the italic area tags to find commands by workflow.
@@ -1553,7 +1553,7 @@ All commands documented in the AutoCAD LT 2027 Help command-category pages, plus
 - [x] `PEDIT` — Edits polylines, objects to be joined to polylines, and related objects.  *Areas: Editing Specific Objects.*
 - [ ] `PKFSTGROUP` — Opens the legacy Group Manager.  *Areas: Working With Groups.*
 - [x] `PLAN` — Displays an orthographic view of the XY plane of a specified user coordinate system.  *Areas: 3D Views; Controlling 3D Projection.*
-- [~] `PLINE` — Creates a 2D polyline, a single object that is composed of line and arc segments.  *Areas: Curved Geometric Objects; Linear Geometric Objects.*
+- [x] `PLINE` — Creates a 2D polyline, a single object that is composed of line and arc segments (verified 2026-11-28: Arc/Close/Halfwidth/Length/Undo/Width + Angle/CEnter/Direction/Radius/Second pt/CLose).  *Areas: Curved Geometric Objects; Linear Geometric Objects.*
 - [~] `PLOT` — Plots a drawing to a plotter, printer, or file.  *Areas: Exporting PDF, DWF, and DWFx Files; Print or Plot Settings; Publishing Settings; Working With Layouts.*
 - [ ] `PLOTSTAMP` — Places a plot stamp with information such as date, time, and scale on a specified corner of each drawing and logs it to a file.  *Areas: Print or Plot Settings.*
 - [ ] `PLOTSTYLE` — Controls the named plot styles that are attached to the current layout and can be assigned to objects.  *Areas: Print or Plot Settings.*
@@ -1872,7 +1872,7 @@ Every system variable documented in the LT 2027 command-category pages, deduplic
 
 ### Dynamic Input Tooltips (9)
 
-- [ ] `DYNDIGRIP` · [ ] `DYNDIVIS` · [ ] `DYNMODE` · [ ] `DYNPICOORDS` · [ ] `DYNPIFORMAT` · [ ] `DYNPIVIS` · [ ] `DYNPROMPT` · [ ] `DYNTOOLTIPS`
+- [~] `DYNDIGRIP` · [~] `DYNDIVIS` · [x] `DYNMODE` · [~] `DYNPICOORDS` · [~] `DYNPIFORMAT` · [~] `DYNPIVIS` · [x] `DYNPROMPT` · [~] `DYNTOOLTIPS` (2026-11-28: `DYNMODE` -3..3 + `DYNPROMPT` 0/1 fully validated with `DYNMODE`/`DYNPROMPT` commands and `F12` sign toggle; the other six are stored/validated but inert)
 - [ ] `TEMPOVERRIDES`
 
 ### Editing External References (9)
@@ -1882,7 +1882,7 @@ Every system variable documented in the LT 2027 command-category pages, deduplic
 
 ### Editing Specific Objects (8)
 
-- [x] `PEDITACCEPT` · [ ] `PLINEGCENMAX` · [ ] `PLINEGEN` · [ ] `PLINEREVERSEWIDTHS` · [ ] `PLINETYPE` · [ ] `PLINEWID` · [x] `SPLINESEGS` · [x] `SPLINETYPE`
+- [x] `PEDITACCEPT` · [ ] `PLINEGCENMAX` · [ ] `PLINEGEN` · [ ] `PLINEREVERSEWIDTHS` · [ ] `PLINETYPE` · [x] `PLINEWID` · [x] `SPLINESEGS` · [x] `SPLINETYPE`
 
 ### Editing with Grips (3)
 
@@ -2267,7 +2267,7 @@ Use this list to avoid scoring features that were never part of LT. Items are gr
 | F9 | Grid snap | |
 | F10 | Polar tracking | Mutually exclusive with F8 |
 | F11 | Object snap tracking | |
-| F12 | Dynamic input | |
+| F12 | Dynamic input (`DYNMODE` sign toggle) | Zephyr toggles `DYNMODE` sign (`3↔-3`); AutoCAD hold-to-suppress not implemented |
 
 ### E.2 Command-line startup switches
 
