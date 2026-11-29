@@ -90,6 +90,9 @@ public enum PolylineArcMath {
         let dx = p1.x - p0.x, dy = p1.y - p0.y
         let alpha = signedTurn(from: t, to: atan2(dy, dx))
         guard abs(alpha) > 1e-9 else { return nil }
+        // Near-half-turn endpoints ask for an (almost) full circle, which a
+        // single bulge cannot store (tan blows up): degenerate to straight.
+        guard abs(abs(alpha) - Double.pi) > 1e-9 else { return nil }
         let sweep = 2.0 * alpha
         return solution(
             from: p0, tangent: t, sweep: sweep,
@@ -193,5 +196,104 @@ public enum PolylineArcMath {
             bulge: tan(sweep / 4.0), center: center, radius: radius, sweep: sweep,
             endPoint: endPoint,
             startTangent: t, endTangent: t + sweep)
+    }
+}
+
+// =========================================================================
+// MARK: - PolylineMath (vector-based compatibility surface)
+// =========================================================================
+
+/// Vector-argument solver API used by `ArcCommand` and its tests. Thin,
+/// exact-semantics layer over the angle-based core above: same geometry,
+/// no duplicated sweep/center math.
+public enum PolylineMath {
+    /// Bulge of the arc from `start` to `end` whose start tangent is
+    /// `tangent`. Degenerate tangents (parallel, zero-length, or endpoints
+    /// on the tangent line) yield a straight segment (0).
+    public static func bulge(tangent: Vector3, start: Vector3, end: Vector3) -> Double {
+        guard hypot(tangent.x, tangent.y) > 1e-9 else { return 0 }
+        return PolylineArcMath.tangentArc(
+            from: start, tangent: atan2(tangent.y, tangent.x), to: end)?.bulge ?? 0
+    }
+
+    /// End tangent direction of a segment. `bulge == 0` is a straight
+    /// segment; otherwise the tangent at `endAngle` of the arc.
+    public static func endTangent(start: Vector3, end: Vector3, bulge: Double) -> Vector3 {
+        let dx = end.x - start.x, dy = end.y - start.y
+        let chordLen = hypot(dx, dy)
+        guard chordLen > 1e-9 else { return Vector3(x: 1, y: 0, z: 0) }
+        if abs(bulge) < 1e-12 {
+            return Vector3(x: dx / chordLen, y: dy / chordLen, z: 0)
+        }
+        let sweep = 4.0 * atan(bulge)
+        let t = atan2(dy, dx) + sweep / 2.0
+        return Vector3(x: cos(t), y: sin(t), z: 0)
+    }
+
+    /// Bulge + center for the arc through `start`, `second`, `end`.
+    /// Nil when the points are collinear (or coincide).
+    public static func bulgeThroughPoint(
+        start: Vector3, second: Vector3, end: Vector3
+    ) -> (center: Vector3, radius: Double, bulge: Double)? {
+        guard let sol = PolylineArcMath.threePointArc(p0: start, p1: second, p2: end) else {
+            return nil
+        }
+        return (sol.center, sol.radius, sol.bulge)
+    }
+
+    /// Center of the arc from `start` to `end` with included angle
+    /// `sweepRad` (signed: positive = counterclockwise sweep). A half-turn
+    /// is undefined (returns nil).
+    public static func centerFromStartEndAngle(
+        start: Vector3, end: Vector3, sweepRad: Double
+    ) -> (center: Vector3, radius: Double, bulge: Double)? {
+        let dx = end.x - start.x, dy = end.y - start.y
+        let chord = hypot(dx, dy)
+        guard chord > 1e-9 else { return nil }
+        let half = sweepRad / 2.0
+        guard abs(sin(half)) > 1e-9 else { return nil }
+        let radius = chord / (2.0 * abs(sin(half)))
+        let h = (chord / 2.0) / tan(half)
+        let mx = (start.x + end.x) * 0.5, my = (start.y + end.y) * 0.5
+        let center = Vector3(x: mx + (-dy / chord) * h, y: my + (dx / chord) * h, z: start.z)
+        return (center, radius, tan(sweepRad / 4.0))
+    }
+
+    /// Center of the arc from `start` to `end` with the given `radius`
+    /// (signed: positive = minor counterclockwise, negative = major
+    /// counterclockwise). Nil when the chord exceeds the diameter.
+    public static func centerFromStartEndRadius(
+        start: Vector3, end: Vector3, radius: Double
+    ) -> (center: Vector3, radius: Double, bulge: Double)? {
+        let dx = end.x - start.x, dy = end.y - start.y
+        let chord = hypot(dx, dy)
+        let r = abs(radius)
+        guard chord > 1e-9, r > 1e-9, chord <= 2.0 * r + 1e-9 else { return nil }
+        let clamped = min(1.0, chord / (2.0 * r))
+        let minorSweep = 2.0 * asin(clamped)
+        let sweep = radius >= 0 ? minorSweep : 2.0 * Double.pi - minorSweep
+        let h = sqrt(max(0, r * r - (chord / 2.0) * (chord / 2.0)))
+        let mx = (start.x + end.x) * 0.5, my = (start.y + end.y) * 0.5
+        let side = radius >= 0 ? 1.0 : -1.0
+        let center = Vector3(
+            x: mx + (-dy / chord) * h * side, y: my + (dx / chord) * h * side, z: start.z)
+        return (center, r, tan(sweep / 4.0))
+    }
+
+    /// Signed sweep (-pi, pi] from the start radius to the through radius.
+    public static func signedSweep(center: Vector3, start: Vector3, through: Vector3) -> Double {
+        let r1x = start.x - center.x, r1y = start.y - center.y
+        let r2x = through.x - center.x, r2y = through.y - center.y
+        let l1 = hypot(r1x, r1y), l2 = hypot(r2x, r2y)
+        guard l1 > 1e-9, l2 > 1e-9 else { return 0 }
+        return PolylineArcMath.signedTurn(
+            from: atan2(r1y, r1x), to: atan2(r2y, r2x))
+    }
+
+    /// Sweep from `start` to the ray center->`through` (CCW, 0..<2pi).
+    public static func ccwSweep(center: Vector3, start: Vector3, through: Vector3) -> Double {
+        let startAngle = atan2(start.y - center.y, start.x - center.x)
+        let throughAngle = atan2(through.y - center.y, through.x - center.x)
+        return PolylineArcMath.norm2Pi(throughAngle - startAngle)
     }
 }

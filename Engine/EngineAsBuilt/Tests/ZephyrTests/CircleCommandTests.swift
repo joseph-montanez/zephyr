@@ -19,6 +19,21 @@ final class CircleCommandTests: XCTestCase {
         XCTAssertEqual(CircleMath.radiusFromDiameter(10), 5, accuracy: 1e-9)
     }
 
+    // MARK: - Command-line seeding (typed keywords need Enter/Space)
+
+    func testSeedsLetterAtInitial() {
+        let cmd = CircleCommand()
+        XCTAssertEqual(cmd.commandLineSeed(forLetter: "D"), "D")
+        XCTAssertEqual(cmd.commandLineSeed(forLetter: "T"), "T")
+    }
+
+    func testSeedsPAtInitial() {
+        // `3` lands in the dynamic pill; `P` must seed `3P` in the
+        // interactive app. At rest (empty pill) bare `P` is the seed.
+        let cmd = CircleCommand()
+        XCTAssertEqual(cmd.commandLineSeed(forLetter: "P"), "P")
+    }
+
     func testCircleMathRadiusFromPickIsCircumference() {
         let r = CircleMath.radiusFromPick(center: v(0,0), pick: v(3,4))
         XCTAssertEqual(r, 5, accuracy: 1e-9)

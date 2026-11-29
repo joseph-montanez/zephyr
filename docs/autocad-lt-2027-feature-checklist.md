@@ -432,7 +432,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 ### 6.1 Linear and construction geometry
 
 - [x] **LINE** — contiguous segments, close, undo; each segment is a separate object.
-- [x] **PLINE** — line/arc segments, width/halfwidth, length, angle, close, undo, taper (verified 2026-11-28: full Arc sub-modes, per-segment width/taper, Length, Undo, CLose, PLINEWID; scripted `(command "PLINE" ...)` matches).
+- [x] **PLINE** — line/arc segments, width/halfwidth, length, angle, close, undo, taper (verified 2026-11-28: full Arc sub-modes, per-segment width/taper, Length, Undo, CLose, PLINEWID; options reachable by raw key, Down-arrow menu with type-to-filter + Enter, or click; scripted `(command "PLINE" ...)` matches).
 - [~] **RECTANG** — chamfer, fillet, width, elevation, thickness, dimensions, area, rotation.
 - [x] **POLYGON** — inscribed/circumscribed, edge, number of sides (`POLYSIDES`).
 - [x] **XLINE** — through point, horizontal, vertical, angle, bisect, offset.
@@ -448,8 +448,8 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 
 ### 6.2 Curved and closed geometry
 
-- [x] **CIRCLE** — center/radius, diameter, 2P, 3P, tan-tan-radius, tan-tan-tan.
-- [~] **ARC** — 3-point, start-center-end, start-center-angle, start-center-length, start-end-angle, start-end-direction, start-end-radius, continue.
+- [x] **CIRCLE** — center/radius, diameter, 2P, 3P, tan-tan-radius, tan-tan-tan. Radius/diameter keywords (`3P`/`2P`/`Ttr`, `Diameter`/`Radius`) need Enter/Space or a chip click; typed radius/diameter clamps the preview circle.
+- [x] **ARC** — 3-point, start-center-end, start-center-angle, start-center-length, start-end-angle, start-end-direction, start-end-radius, continue. Full LT mode tree with bracketed prompts and keyword chips (`Center`, `Center`/`End`, `Angle`/`chord Length`, `Angle`/`Direction`/`Radius`); press Enter at the first prompt to continue tangent from the last drawn line/polyline/arc.
 - [x] **ELLIPSE** — axis endpoints, center, elliptical arc, rotation.
 - [x] **SPLINE** — fit points, control vertices, close, tangency, degree; `SPLINEDIT`.
 - [ ] **HELIX** — **not available in LT**.

@@ -159,25 +159,13 @@ public final class LineCommand: FeatureCommand {
             return .handled
         }
 
-        let direction: Vector3
-        if let lockedAngle = input.lockedAngleRadians {
-            direction = Vector3(x: cos(lockedAngle), y: sin(lockedAngle), z: 0)
-        } else {
-            let dx = currentMouseWorldX - last.x
-            let dy = currentMouseWorldY - last.y
-            let len = hypot(dx, dy)
-            if len < 1e-9 {
-                direction = Vector3(x: 1, y: 0, z: 0)
-            } else {
-                direction = Vector3(x: dx / len, y: dy / len, z: 0)
-            }
-        }
-
-        let newPoint = Vector3(
-            x: last.x + direction.x * distance,
-            y: last.y + direction.y * distance,
-            z: 0
-        )
+        // Commit through the same resolver the preview clamps to, so the
+        // typed distance/angle is exactly what gets placed.
+        let saved = input.distanceBuffer
+        input.distanceBuffer = String(distance)
+        let newPoint = input.effectivePoint(
+            last: last, mouseWorldX: currentMouseWorldX, mouseWorldY: currentMouseWorldY)
+        input.distanceBuffer = saved
         points.append(newPoint)
         input.reset()
 
@@ -213,6 +201,15 @@ public final class LineCommand: FeatureCommand {
         } else {
             engine.document.addEntities(entities)
             engine.tabManager.markActiveDirty()
+        }
+        // ARC's Enter-at-first-prompt continues tangent from here.
+        let prev = points[points.count - 2]
+        let lastPt = points[points.count - 1]
+        let segLen = hypot(lastPt.x - prev.x, lastPt.y - prev.y)
+        if segLen > 1e-9 {
+            engine.document.lastDrawnEndpointTangent = (
+                point: lastPt,
+                tangent: Vector3(x: (lastPt.x - prev.x) / segLen, y: (lastPt.y - prev.y) / segLen, z: 0))
         }
         let segmentCount = points.count - 1
         processor.commandPrompt = "Line created with \(segmentCount) segment\(segmentCount == 1 ? "" : "s")."
@@ -275,20 +272,25 @@ public final class LineCommand: FeatureCommand {
             }
         }
 
-        // Rubber-band from last point to current mouse
+        // Rubber-band from last point to the clamped preview point, so a
+        // typed distance/angle visibly clamps the band before commit.
         if let last = points.last {
+            let preview = input.effectivePoint(
+                last: last, mouseWorldX: currentMouseWorldX, mouseWorldY: currentMouseWorldY)
             let p1 = EngineCameraManager.worldToScreen(worldX: last.x, worldY: last.y, cam: cam)
-            let p2 = EngineCameraManager.worldToScreen(worldX: currentMouseWorldX, worldY: currentMouseWorldY, cam: cam)
+            let p2 = EngineCameraManager.worldToScreen(worldX: preview.x, worldY: preview.y, cam: cam)
             ImDrawListAddLine(drawList, ImVec2(x: p1.x, y: p1.y), ImVec2(x: p2.x, y: p2.y),
                               makeCol32(0, 255, 128, 100), 1.0)
+            ImDrawListAddCircleFilled(drawList, ImVec2(x: p2.x, y: p2.y), 3.0,
+                                      makeCol32(0, 255, 128, 180), 0)
 
             // Show rubber-band distance label
-            let dx = currentMouseWorldX - last.x
-            let dy = currentMouseWorldY - last.y
+            let dx = preview.x - last.x
+            let dy = preview.y - last.y
             let dist = hypot(dx, dy)
             let angleDeg = atan2(dy, dx) * 180.0 / .pi
-            let midX = (last.x + currentMouseWorldX) / 2.0
-            let midY = (last.y + currentMouseWorldY) / 2.0
+            let midX = (last.x + preview.x) / 2.0
+            let midY = (last.y + preview.y) / 2.0
             let midScreen = EngineCameraManager.worldToScreen(worldX: midX, worldY: midY, cam: cam)
             let labelText = String(format: "%.2f  <%.1f°", dist, angleDeg)
             let textSize = ImGuiCalcTextSize(labelText, nil, false, -1.0)

@@ -272,38 +272,10 @@ public final class CircleCommand: FeatureCommand {
                 return .finished
             }
         } else {
-            // Canvas keys while prompt is shown (e.g. after clicking center, before typing).
-            // Handle D/R/T/2/3 shortcuts where appropriate.
-            switch state {
-            case .initial:
-                if scancode == SDL_SCANCODE_D {
-                    // D at initial: center then diameter
-                    // We stay in initial awaiting center but flag diameter for next radius.
-                    // Simplest: show prompt to click center; next radius will be diameter.
-                    // ForNow directly interpret: prompt remains, but we remember pending d.
-                    pendingKeyword = "D"
-                    processor.commandPrompt = "Specify center point (Diameter mode):"
-                    processor.commandLineActive = false
-                    processor.commandBuffer = ""
-                    return .handled
-                }
-            case .awaitingRadius(_, let isDiameter):
-                if scancode == SDL_SCANCODE_D && !isDiameter {
-                    switchToDiameterMode(engine: engine, processor: processor)
-                    return .handled
-                }
-                if scancode == SDL_SCANCODE_R && isDiameter {
-                    switchToRadiusMode(engine: engine, processor: processor)
-                    return .handled
-                }
-                if scancode == SDL_SCANCODE_T && !processor.commandLineActive {
-                    // switch to TTR? Not in AutoCAD; ignore
-                    break
-                }
-            default:
-                break
-            }
-            // numeric input when not command-line active still works (dynamic pill)
+            // Canvas letters are never acted on directly (AutoCAD requires
+            // Enter/Space or a chip click): neutral keys fall through as
+            // .continue and the engine seeds the command line with them.
+            // Only the dynamic numeric pill is serviced here.
             let dynResult = input.handleKey(scancode)
             switch dynResult {
             case .ignored: break
@@ -535,6 +507,17 @@ public final class CircleCommand: FeatureCommand {
         }
     }
 
+    /// Digits land in the numeric pill, so the engine must rejoin them: at
+    /// `.initial`, typing `3` then `P` seeds `3P`, not bare `P`.
+    public func commandLineSeed(forLetter letter: String) -> String? {
+        if case .initial = state, letter == "P" {
+            let prefix = input.buffers[.radius, default: ""]
+            input.reset()  // the digits move into the command-line seed
+            return prefix.isEmpty ? letter : prefix + letter
+        }
+        return commandTextOptions(for: "").isEmpty ? nil : letter
+    }
+
     public func commandTextOptions(for input: String) -> [FeatureCommandTextOption] {
         let opts: [FeatureCommandTextOption]
         switch state {
@@ -725,7 +708,10 @@ public final class CircleCommand: FeatureCommand {
 
         switch state {
         case .awaitingRadius(let c, let isDiameter):
-            let radius = hypot(currentMouseWorldX - c.x, currentMouseWorldY - c.y)
+            // Typed radius/diameter clamps the preview to what Enter commits.
+            let typed = input.activeTypedValue
+            let radius = typed.map { isDiameter ? $0 / 2.0 : $0 }
+                ?? hypot(currentMouseWorldX - c.x, currentMouseWorldY - c.y)
             drawCircle(center: c, radius: radius, color: col)
             let cp = EngineCameraManager.worldToScreen(worldX: c.x, worldY: c.y, cam: cam)
             let crossCol = makeCol32(255, 255, 255, 150)

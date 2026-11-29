@@ -179,6 +179,46 @@ public struct DynamicNumericInput {
         Double(buffers[.angle, default: ""])
     }
 
+    /// Typed value of one field (Double or CAL expression), nil when the
+    /// buffer is empty or invalid — a partial "-" never clamps anything.
+    public func typedValue(for field: DynamicNumericField) -> Double? {
+        let raw = buffers[field, default: ""]
+        if let v = Double(raw) { return v }
+        return NumericExpressionEvaluator.evaluate(raw)
+    }
+
+    /// Typed value of the active field.
+    public var activeTypedValue: Double? { typedValue(for: activeField) }
+
+    /// Locked angle in radians: the typed angle field wins, then a
+    /// previously committed `lockedAngleRadians`.
+    public var effectiveAngleRadians: Double? {
+        if let deg = parsedAngleDegrees { return deg * .pi / 180.0 }
+        return lockedAngleRadians
+    }
+
+    /// Next point of a distance/angle consumer: a typed distance clamps the
+    /// length, a typed/locked angle clamps the direction; each falls back to
+    /// the mouse independently. `previewPoint` and `commitPoint` share this
+    /// so the preview is exactly what gets placed.
+    public func effectivePoint(last: Vector3, mouseWorldX: Double, mouseWorldY: Double) -> Vector3 {
+        let dx = mouseWorldX - last.x
+        let dy = mouseWorldY - last.y
+        let mouseLen = hypot(dx, dy)
+        let distance = typedValue(for: .distance) ?? mouseLen
+        let angle = effectiveAngleRadians
+            ?? (mouseLen > 1e-9 ? atan2(dy, dx) : 0.0)
+        return Vector3(
+            x: last.x + cos(angle) * distance,
+            y: last.y + sin(angle) * distance,
+            z: 0)
+    }
+
+    /// True when tabCycle is the standard distance/angle pair (Line/Polyline).
+    public var isDistanceAnglePair: Bool {
+        tabCycle == [.distance, .angle]
+    }
+
     // MARK: - Key handling
 
     /// Process a raw SDL scancode. Returns a `DynamicInputResult` that the owning
@@ -315,6 +355,10 @@ public struct DynamicNumericInput {
     // MARK: - Render
 
     /// Draw the dynamic input pill near the given world cursor position.
+    /// Distance/angle commands get a dual-field pill once there is anything
+    /// to show (typed input, a locked angle, or Tab onto the angle field);
+    /// an empty pill is just noise next to the cursor. ASCII markers only —
+    /// the UI font has no ▸ glyph (it rendered as "? <").
     public func renderOverlay(cam: CameraTransform, worldX: Double, worldY: Double) {
         let drawList = igGetForegroundDrawList_ViewportPtr(nil)
         guard let drawList = drawList else { return }
@@ -322,6 +366,39 @@ public struct DynamicNumericInput {
         let screen = EngineCameraManager.worldToScreen(worldX: worldX, worldY: worldY, cam: cam)
         let pillX = screen.x + 16
         let pillY = screen.y - 32
+
+        if isDistanceAnglePair
+            && !tabCycle.isEmpty
+            && (hasInput || lockedAngleRadians != nil || activeField == .angle) {
+            let distText = buffers[.distance, default: ""]
+            let angleText: String
+            if let deg = parsedAngleDegrees {
+                angleText = String(format: "%.1f", deg)
+            } else if let locked = lockedAngleRadians {
+                angleText = String(format: "%.1f", locked * 180.0 / .pi)
+            } else {
+                angleText = buffers[.angle, default: ""]
+            }
+            let distField = activeField == .distance ? ">\(distText)|" : distText
+            let angleField = activeField == .angle ? ">\(angleText)|" : angleText
+            let label = "\(distField)  <\(angleField) deg"
+            let fontSize = ImGuiGetFontSize()
+            let textSize = ImGuiCalcTextSize(label, nil, false, -1.0)
+            let pad: Float = 6.0
+            let bgMin = ImVec2(x: pillX - pad, y: pillY - pad)
+            let bgMax = ImVec2(x: pillX + textSize.x + pad, y: pillY + fontSize + pad)
+            ImDrawListAddRectFilled(
+                drawList, bgMin, bgMax,
+                makeCol32(30, 30, 30, 200), 4.0, 0)
+            ImDrawListAddRect(
+                drawList, bgMin, bgMax,
+                makeCol32(100, 100, 100, 200), 4.0, 1.5, 0)
+            ImDrawListAddText(
+                drawList, ImVec2(x: pillX, y: pillY),
+                makeCol32(255, 255, 255, 255),
+                label, nil)
+            return
+        }
 
         if hasInput {
             let label: String

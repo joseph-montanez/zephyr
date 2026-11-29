@@ -135,6 +135,13 @@ public protocol FeatureCommand: AnyObject {
     /// Context-sensitive command-line options shown while this feature command
     /// owns the input field.
     func commandTextOptions(for input: String) -> [FeatureCommandTextOption]
+
+    /// Text to seed into the command line when a bare letter key falls
+    /// through to the engine with `.continue`. Nil keeps the line closed.
+    /// Default: the letter itself when this phase offers chips, so typed
+    /// keywords need Enter/Space (or a chip click) to act — never the
+    /// keystroke alone.
+    func commandLineSeed(forLetter letter: String) -> String?
 }
 
 public extension FeatureCommand {
@@ -154,6 +161,12 @@ public extension FeatureCommand {
     func handleCommandText(_ text: String, engine: PhrostEngine, processor: CADCommandProcessor) -> CommandResult { .continue }
 
     func commandTextOptions(for input: String) -> [FeatureCommandTextOption] { [] }
+    func commandLineSeed(forLetter letter: String) -> String? {
+        // Gated on chips: a letter only opens the line when this phase has
+        // keywords to answer it. Commands with digit-prefixed keywords
+        // (CIRCLE 3P/2P) override to include the already-typed prefix.
+        commandTextOptions(for: "").isEmpty ? nil : letter
+    }
     func activeOptionValues(engine: PhrostEngine) -> Set<String> { [] }
 }
 

@@ -697,6 +697,12 @@ public final class CADDocument {
     public var lastPerimeter: Double = 0
     public var lastPoint: Vector3?
 
+    /// Endpoint + end tangent of the last drawn line/polyline/arc segment,
+    /// written by LINE/PLINE/ARC on finalize and consumed by ARC's
+    /// press-Enter-at-first-prompt tangent continuation. Session state like
+    /// the inquiry results above.
+    public var lastDrawnEndpointTangent: (point: Vector3, tangent: Vector3)?
+
     /// Open-time file identity for FIELD evaluation ($FILENAME/$TABNAME).
     /// Recorded by `finalizeOpen`; session state, never undoable or persisted.
     public var sourceFileName: String?
