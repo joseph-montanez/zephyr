@@ -634,7 +634,7 @@ public final class ZoomCommand: FeatureCommand {
             let gridOriginX = engine.snap.gridOriginX
             let gridOriginY = engine.snap.gridOriginY
             // Grid covers viewport width/height worth of lines from origin
-            let vp = engine.camera.worldViewportRect(windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
+            let vp = effectiveWorldViewport(engine: engine)
             let vpW = vp.maxX - vp.minX
             let vpW2 = max(vpW, 100.0)
             let gridExtentX = gridSpacingXY.x * ceil(vpW2 / gridSpacingXY.x) * 2
@@ -713,8 +713,8 @@ public final class ZoomCommand: FeatureCommand {
             dMaxX = 100; dMaxY = 100
         }
 
-        // Initial viewfinder = current viewport
-        let vp = engine.camera.worldViewportRect(windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
+        // Initial viewfinder = current visible drawing area
+        let vp = effectiveWorldViewport(engine: engine)
         subMode = .dynamic(
             viewfinderMinX: vp.minX, viewfinderMinY: vp.minY,
             viewfinderMaxX: vp.maxX, viewfinderMaxY: vp.maxY,
@@ -726,25 +726,172 @@ public final class ZoomCommand: FeatureCommand {
         processor.commandPrompt = "Pan viewfinder (left-drag) or resize (scroll) — Enter to zoom, Esc to cancel"
     }
 
+    // MARK: - Viewport-aware fitting
+
+    /// Effective drawing viewport for zoom fitting: the panel-free rect
+    /// published by the UI (`ui.mainViewportRect()`), mirroring
+    /// `PhrostEngine.zoomExtents`. Falls back to the full window before the
+    /// first UI frame publishes a rect.
+    private func effectiveViewport(engine: PhrostEngine) -> (x: Double, y: Double, w: Double, h: Double) {
+        if let vp = engine.ui.mainViewportRect() {
+            return (Double(vp.x), Double(vp.y), max(Double(vp.w), 1.0), max(Double(vp.h), 1.0))
+        }
+        return (0, 0, max(Double(engine.windowWidth), 1.0), max(Double(engine.windowHeight), 1.0))
+    }
+
+    /// World-space rect currently visible in the effective viewport. Used
+    /// for Dynamic's initial viewfinder and All's grid extent, which must
+    /// describe the visible drawing area, not the full window under the
+    /// panels.
+    private func effectiveWorldViewport(engine: PhrostEngine) -> (minX: Double, minY: Double, maxX: Double, maxY: Double) {
+        let vp = effectiveViewport(engine: engine)
+        let cam = engine.camera.currentTransform(windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
+        let corners: [(Float, Float)] = [
+            (Float(vp.x), Float(vp.y)),
+            (Float(vp.x + vp.w), Float(vp.y)),
+            (Float(vp.x), Float(vp.y + vp.h)),
+            (Float(vp.x + vp.w), Float(vp.y + vp.h)),
+        ]
+        var minX = Double.infinity, minY = Double.infinity
+        var maxX = -Double.infinity, maxY = -Double.infinity
+        for (sx, sy) in corners {
+            let (wx, wy) = EngineCameraManager.screenToWorld(screenX: sx, screenY: sy, cam: cam)
+            minX = min(minX, wx)
+            minY = min(minY, wy)
+            maxX = max(maxX, wx)
+            maxY = max(maxY, wy)
+        }
+        return (minX, minY, maxX, maxY)
+    }
+
+    /// Camera that fits a world rect into the panel-free viewport, centered
+    /// on the viewport center (not the window center). Pure math so the
+    /// panel accounting can be unit-tested without an engine. Nil for a
+    /// degenerate rect.
+    static func fittedCamera(
+        rectMinX: Double, rectMinY: Double, rectMaxX: Double, rectMaxY: Double,
+        viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+        windowWidth: Double, windowHeight: Double, rotation: Double
+    ) -> (zoom: Double, offsetX: Double, offsetY: Double)? {
+        let objW = rectMaxX - rectMinX
+        let objH = rectMaxY - rectMinY
+        guard objW > 1e-9, objH > 1e-9 else { return nil }
+        let vpW = max(viewportWidth, 1.0)
+        let vpH = max(viewportHeight, 1.0)
+        let rawZoom = min(vpW / objW, vpH / objH)
+        guard rawZoom.isFinite, rawZoom > 0 else { return nil }
+        let zoom = max(0.000001, min(rawZoom, 1e15))
+        let framed = SavedInitialView.camera(
+            saved: SavedModelView(
+                centerX: (rectMinX + rectMaxX) / 2.0,
+                centerY: (rectMinY + rectMaxY) / 2.0,
+                height: vpH / zoom),
+            viewportX: viewportX, viewportY: viewportY,
+            viewportWidth: vpW, viewportHeight: vpH,
+            windowWidth: windowWidth, windowHeight: windowHeight,
+            rotation: rotation)
+        return (zoom: framed.zoom, offsetX: framed.offsetX, offsetY: framed.offsetY)
+    }
+
+    /// Camera centered on a world point with the given view height, placed
+    /// at the viewport center. Nil for a non-positive height.
+    static func centeredCamera(
+        centerX: Double, centerY: Double, height: Double,
+        viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+        windowWidth: Double, windowHeight: Double, rotation: Double
+    ) -> (zoom: Double, offsetX: Double, offsetY: Double)? {
+        guard height > 0, height.isFinite else { return nil }
+        let vpW = max(viewportWidth, 1.0)
+        let vpH = max(viewportHeight, 1.0)
+        let rawZoom = vpH / height
+        guard rawZoom.isFinite, rawZoom > 0 else { return nil }
+        let zoom = max(0.000001, min(rawZoom, 1e15))
+        let framed = SavedInitialView.camera(
+            saved: SavedModelView(centerX: centerX, centerY: centerY, height: vpH / zoom),
+            viewportX: viewportX, viewportY: viewportY,
+            viewportWidth: vpW, viewportHeight: vpH,
+            windowWidth: windowWidth, windowHeight: windowHeight,
+            rotation: rotation)
+        return (zoom: framed.zoom, offsetX: framed.offsetX, offsetY: framed.offsetY)
+    }
+
+    /// Camera placing a world corner at an absolute screen point, with the
+    /// given view height. Used by Left/Right, whose picked corner anchors
+    /// to the viewport edge, not the window edge.
+    static func cornerCamera(
+        cornerX: Double, cornerY: Double, cornerScreenX: Double, cornerScreenY: Double,
+        height: Double,
+        viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+        windowWidth: Double, windowHeight: Double, rotation: Double
+    ) -> (zoom: Double, offsetX: Double, offsetY: Double)? {
+        let vpW = max(viewportWidth, 1.0)
+        let vpH = max(viewportHeight, 1.0)
+        guard height > 0, height.isFinite else { return nil }
+        let rawZoom = vpH / height
+        guard rawZoom.isFinite, rawZoom > 0 else { return nil }
+        let zoom = max(0.000001, min(rawZoom, 1e15))
+        // World point visible at the viewport center, derived from the corner.
+        let vpCX = viewportX + vpW / 2.0
+        let vpCY = viewportY + vpH / 2.0
+        let dx = vpCX - cornerScreenX
+        let dy = vpCY - cornerScreenY
+        let cosR = cos(rotation)
+        let sinR = sin(rotation)
+        let viewCenterX = cornerX + (dx * cosR - dy * sinR) / zoom
+        let viewCenterY = cornerY + (dx * sinR + dy * cosR) / zoom
+        return centeredCamera(
+            centerX: viewCenterX, centerY: viewCenterY, height: height,
+            viewportX: viewportX, viewportY: viewportY,
+            viewportWidth: vpW, viewportHeight: vpH,
+            windowWidth: windowWidth, windowHeight: windowHeight,
+            rotation: rotation)
+    }
+
+    /// Offset that keeps the world point at the viewport center fixed across
+    /// a zoom change from `oldZoom` to `newZoom`. When the viewport covers
+    /// the whole window this is the identity; with docked panels it
+    /// prevents the visible center from drifting. Used by Scale.
+    static func recenteredOffset(
+        offsetX: Double, offsetY: Double, oldZoom: Double, newZoom: Double,
+        viewportX: Double, viewportY: Double, viewportWidth: Double, viewportHeight: Double,
+        windowWidth: Double, windowHeight: Double, rotation: Double
+    ) -> (offsetX: Double, offsetY: Double) {
+        let vpW = max(viewportWidth, 1.0)
+        let vpH = max(viewportHeight, 1.0)
+        let live = SavedInitialView.liveView(
+            offsetX: offsetX, offsetY: offsetY, zoom: oldZoom, rotation: rotation,
+            viewportX: viewportX, viewportY: viewportY,
+            viewportWidth: vpW, viewportHeight: vpH,
+            windowWidth: windowWidth, windowHeight: windowHeight)
+        let framed = SavedInitialView.camera(
+            saved: SavedModelView(
+                centerX: live.centerX, centerY: live.centerY,
+                height: vpH / max(newZoom, 1e-9)),
+            viewportX: viewportX, viewportY: viewportY,
+            viewportWidth: vpW, viewportHeight: vpH,
+            windowWidth: windowWidth, windowHeight: windowHeight,
+            rotation: rotation)
+        return (offsetX: framed.offsetX, offsetY: framed.offsetY)
+    }
+
     // MARK: - Zoom Helpers
 
-    /// Zoom to fit a world-space rectangle.
+    /// Zoom to fit a world-space rectangle into the visible drawing area.
     private func zoomToWorldRect(
         minX: Double, minY: Double, maxX: Double, maxY: Double,
         engine: PhrostEngine, processor: CADCommandProcessor
     ) {
-        let objW = maxX - minX
-        let objH = maxY - minY
-        guard objW > 1e-9, objH > 1e-9 else { return }
-
-        let viewW = Double(engine.windowWidth)
-        let viewH = Double(engine.windowHeight)
-        let zoomX = viewW / objW
-        let zoomY = viewH / objH
+        let vp = effectiveViewport(engine: engine)
+        guard let fitted = Self.fittedCamera(
+            rectMinX: minX, rectMinY: minY, rectMaxX: maxX, rectMaxY: maxY,
+            viewportX: vp.x, viewportY: vp.y, viewportWidth: vp.w, viewportHeight: vp.h,
+            windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
+            rotation: engine.camera.rotation)
+        else { return }
 
         engine.camera.pushViewState()
-        engine.camera.zoom = min(zoomX, zoomY)
-        engine.camera.offset = ((minX + maxX) / 2.0, (minY + maxY) / 2.0)
+        engine.camera.zoom = fitted.zoom
+        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
         processor.commandPrompt = nil
     }
 
@@ -781,33 +928,44 @@ public final class ZoomCommand: FeatureCommand {
     // MARK: - Center / Left / Right Apply
 
     private func applyCenterHeight(cx: Double, cy: Double, height: Double, engine: PhrostEngine) {
-        let viewH = Double(engine.windowHeight)
-        let newZoom = viewH / max(height, 0.000001)
+        let vp = effectiveViewport(engine: engine)
+        guard let fitted = Self.centeredCamera(
+            centerX: cx, centerY: cy, height: max(height, 0.000001),
+            viewportX: vp.x, viewportY: vp.y, viewportWidth: vp.w, viewportHeight: vp.h,
+            windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
+            rotation: engine.camera.rotation)
+        else { return }
         engine.camera.pushViewState()
-        engine.camera.zoom = newZoom
-        engine.camera.offset = (cx, cy)
+        engine.camera.zoom = fitted.zoom
+        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
     }
 
     private func applyLeftHeight(lx: Double, ly: Double, height: Double, engine: PhrostEngine) {
-        let viewW = Double(engine.windowWidth)
-        let viewH = Double(engine.windowHeight)
-        let newZoom = viewH / max(height, 0.000001)
-        let centerX = lx + viewW / (2.0 * newZoom)
-        let centerY = ly + viewH / (2.0 * newZoom)
+        let vp = effectiveViewport(engine: engine)
+        guard let fitted = Self.cornerCamera(
+            cornerX: lx, cornerY: ly, cornerScreenX: vp.x, cornerScreenY: vp.y,
+            height: max(height, 0.000001),
+            viewportX: vp.x, viewportY: vp.y, viewportWidth: vp.w, viewportHeight: vp.h,
+            windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
+            rotation: engine.camera.rotation)
+        else { return }
         engine.camera.pushViewState()
-        engine.camera.zoom = newZoom
-        engine.camera.offset = (centerX, centerY)
+        engine.camera.zoom = fitted.zoom
+        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
     }
 
     private func applyRightHeight(rx: Double, ry: Double, height: Double, engine: PhrostEngine) {
-        let viewW = Double(engine.windowWidth)
-        let viewH = Double(engine.windowHeight)
-        let newZoom = viewH / max(height, 0.000001)
-        let centerX = rx - viewW / (2.0 * newZoom)
-        let centerY = ry + viewH / (2.0 * newZoom)
+        let vp = effectiveViewport(engine: engine)
+        guard let fitted = Self.cornerCamera(
+            cornerX: rx, cornerY: ry, cornerScreenX: vp.x + vp.w, cornerScreenY: vp.y,
+            height: max(height, 0.000001),
+            viewportX: vp.x, viewportY: vp.y, viewportWidth: vp.w, viewportHeight: vp.h,
+            windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
+            rotation: engine.camera.rotation)
+        else { return }
         engine.camera.pushViewState()
-        engine.camera.zoom = newZoom
-        engine.camera.offset = (centerX, centerY)
+        engine.camera.zoom = fitted.zoom
+        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
     }
 
     // MARK: - Scale
@@ -845,7 +1003,7 @@ public final class ZoomCommand: FeatureCommand {
         _ n: Double, relativeTo rel: ScaleRelative,
         engine: PhrostEngine, processor: CADCommandProcessor
     ) {
-        engine.camera.pushViewState()
+        let vp = effectiveViewport(engine: engine)
         if case .drawing = rel {
             // Scale relative to drawing extents
             var dMinX = Double.infinity, dMinY = Double.infinity
@@ -857,15 +1015,36 @@ public final class ZoomCommand: FeatureCommand {
                 dMaxX = max(dMaxX, bb.max.x)
                 dMaxY = max(dMaxY, bb.max.y)
             }
+            let newZoom: Double
             if dMinX.isFinite, dMaxX.isFinite {
                 let extH = max(dMaxY - dMinY, 1.0)
-                let viewH = Double(engine.windowHeight)
-                engine.camera.zoom = viewH * n / extH
+                newZoom = max(0.000001, min(vp.h * n / extH, 1e15))
             } else {
-                engine.camera.zoom = n
+                newZoom = max(0.000001, min(n, 1e15))
             }
+            let oldZoom = engine.camera.zoom
+            let recent = Self.recenteredOffset(
+                offsetX: engine.camera.offset.x, offsetY: engine.camera.offset.y,
+                oldZoom: oldZoom, newZoom: newZoom,
+                viewportX: vp.x, viewportY: vp.y, viewportWidth: vp.w, viewportHeight: vp.h,
+                windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
+                rotation: engine.camera.rotation)
+            engine.camera.pushViewState()
+            engine.camera.zoom = newZoom
+            engine.camera.offset = (recent.offsetX, recent.offsetY)
         } else {
-            engine.camera.zoom *= n
+            let oldZoom = engine.camera.zoom
+            guard oldZoom.isFinite, oldZoom > 0 else { return }
+            let newZoom = max(0.000001, min(oldZoom * n, 1e15))
+            let recent = Self.recenteredOffset(
+                offsetX: engine.camera.offset.x, offsetY: engine.camera.offset.y,
+                oldZoom: oldZoom, newZoom: newZoom,
+                viewportX: vp.x, viewportY: vp.y, viewportWidth: vp.w, viewportHeight: vp.h,
+                windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
+                rotation: engine.camera.rotation)
+            engine.camera.pushViewState()
+            engine.camera.zoom = newZoom
+            engine.camera.offset = (recent.offsetX, recent.offsetY)
         }
         processor.commandPrompt = nil
     }
