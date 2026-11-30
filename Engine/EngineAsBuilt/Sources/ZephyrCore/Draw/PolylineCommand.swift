@@ -297,11 +297,19 @@ public final class PolylineCommand: FeatureCommand {
             }
         }
 
-        // Single-letter option keys (shared with typed/filtered keywords).
-        if let letter = Self.singleLetter(scancode),
-           let result = handleOption(letter, engine: engine, processor: processor) {
-            input.reset()
-            return result
+        // Single letters open the Down-arrow menu filtered by that letter —
+        // typing alone never executes (Enter/Space confirms, Esc dismisses).
+        // With dynamic prompts off (or no options here) the key falls through
+        // to the command-line seed below.
+        if let letter = Self.singleLetter(scancode) {
+            let mouse = ImGuiGetMousePos()
+            if processor.openMenuForLetter(
+                letter, anchorX: mouse.x + 12, anchorY: mouse.y + 18,
+                mouseX: mouse.x, mouseY: mouse.y) {
+                input.reset()
+                return .handled
+            }
+            return .continue
         }
 
         switch scancode {

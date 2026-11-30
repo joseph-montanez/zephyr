@@ -298,4 +298,65 @@ final class DynamicPromptMenuTests: XCTestCase {
         openCloseUndoMenu(processor)
         XCTAssertNil(processor.resolveDynamicPromptFilter())
     }
+
+    // MARK: - Letter opens the menu (typing never executes)
+
+    func testLetterOpensMenuFiltered() {
+        // The AutoCAD contract: typing "C" must not Close at once. It opens
+        // the menu filtered to Close; Enter/Space confirms, Esc dismisses.
+        let processor = CADCommandProcessor()
+        processor._dynModeMemory = 3
+        processor._dynPromptMemory = 1
+        processor.commandPrompt = "Specify next or [Close/Undo]:"
+        XCTAssertTrue(processor.openMenuForLetter(
+            "C", anchorX: 10, anchorY: 10, mouseX: 0, mouseY: 0))
+        XCTAssertTrue(processor.isDynamicPromptMenuOpen)
+        XCTAssertEqual(processor.dynamicPromptFilter, "C")
+        XCTAssertEqual(processor.dynamicPromptMenu?.selectedIndex, 0)
+        XCTAssertEqual(processor.resolveDynamicPromptFilter(), "Close")
+    }
+
+    func testLetterMenuNeedsDynOn() {
+        let processor = CADCommandProcessor()
+        processor._dynModeMemory = 0
+        processor._dynPromptMemory = 1
+        processor.commandPrompt = "Specify next or [Close/Undo]:"
+        XCTAssertFalse(processor.openMenuForLetter(
+            "C", anchorX: 10, anchorY: 10, mouseX: 0, mouseY: 0))
+        XCTAssertFalse(processor.isDynamicPromptMenuOpen)
+    }
+
+    func testLetterMenuHiddenWhenCommandLineOpen() {
+        let processor = CADCommandProcessor()
+        processor._dynModeMemory = 3
+        processor._dynPromptMemory = 1
+        processor.commandPrompt = "Specify next or [Close/Undo]:"
+        processor.commandLineActive = true
+        XCTAssertFalse(processor.openMenuForLetter(
+            "C", anchorX: 10, anchorY: 10, mouseX: 0, mouseY: 0))
+        XCTAssertFalse(processor.isDynamicPromptMenuOpen)
+        processor.commandLineActive = false
+    }
+
+    func testLetterMenuNoOptionsStaysClosed() {
+        let processor = CADCommandProcessor()
+        processor._dynModeMemory = 3
+        processor._dynPromptMemory = 1
+        processor.commandPrompt = "Specify first point."
+        XCTAssertFalse(processor.openMenuForLetter(
+            "C", anchorX: 10, anchorY: 10, mouseX: 0, mouseY: 0))
+        XCTAssertFalse(processor.isDynamicPromptMenuOpen)
+    }
+
+    func testLetterFilterNoMatchKeepsMenuOpen() {
+        let processor = CADCommandProcessor()
+        processor._dynModeMemory = 3
+        processor._dynPromptMemory = 1
+        processor.commandPrompt = "Specify next or [Close/Undo]:"
+        XCTAssertTrue(processor.openMenuForLetter(
+            "X", anchorX: 10, anchorY: 10, mouseX: 0, mouseY: 0))
+        XCTAssertTrue(processor.isDynamicPromptMenuOpen)
+        XCTAssertEqual(processor.dynamicPromptMenu?.selectedIndex, 0)
+        XCTAssertNil(processor.resolveDynamicPromptFilter())
+    }
 }

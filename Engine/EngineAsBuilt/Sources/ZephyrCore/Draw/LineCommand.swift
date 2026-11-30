@@ -94,12 +94,23 @@ public final class LineCommand: FeatureCommand {
             return finishOrCancel(engine: engine, processor: processor)
         }
 
+        // Single letters open the Down-arrow menu filtered by that letter —
+        // typing alone never executes (Enter/Space confirms, Esc dismisses).
+        // With dynamic prompts off (or no Undo/Close here yet) the key falls
+        // through to the command-line seed below.
+        if let letter = Self.singleLetter(scancode) {
+            let mouse = ImGuiGetMousePos()
+            if processor.openMenuForLetter(
+                letter, anchorX: mouse.x + 12, anchorY: mouse.y + 18,
+                mouseX: mouse.x, mouseY: mouse.y) {
+                input.reset()
+                return .handled
+            }
+            return .continue
+        }
+
         // Legacy key paths (feature command returned .ignored or key not consumed above).
         switch scancode {
-        case SDL_SCANCODE_U:
-            return undoLastPoint(processor: processor)
-        case SDL_SCANCODE_C:
-            return closeAndFinish(engine: engine, processor: processor)
         case SDL_SCANCODE_RETURN, SDL_SCANCODE_KP_ENTER:
             // Enter with empty buffer → finalize if we have enough points.
             return finishOrCancel(engine: engine, processor: processor)
@@ -214,6 +225,13 @@ public final class LineCommand: FeatureCommand {
         let segmentCount = points.count - 1
         processor.commandPrompt = "Line created with \(segmentCount) segment\(segmentCount == 1 ? "" : "s")."
         return .finished
+    }
+
+    private static func singleLetter(_ scancode: SDL_Scancode) -> String? {
+        let raw = scancode.rawValue
+        guard raw >= SDL_SCANCODE_A.rawValue, raw <= SDL_SCANCODE_Z.rawValue else { return nil }
+        let scalar = UnicodeScalar(UInt8(65 + (raw - SDL_SCANCODE_A.rawValue)))
+        return String(Character(scalar))
     }
 
     public func commandTextOptions(for input: String) -> [FeatureCommandTextOption] {

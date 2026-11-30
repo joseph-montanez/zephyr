@@ -432,7 +432,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 ### 6.1 Linear and construction geometry
 
 - [x] **LINE** — contiguous segments, close, undo; each segment is a separate object.
-- [x] **PLINE** — line/arc segments, width/halfwidth, length, angle, close, undo, taper (verified 2026-11-28: full Arc sub-modes, per-segment width/taper, Length, Undo, CLose, PLINEWID; options reachable by raw key, Down-arrow menu with type-to-filter + Enter, or click; scripted `(command "PLINE" ...)` matches).
+- [x] **PLINE** — line/arc segments, width/halfwidth, length, angle, close, undo, taper (verified 2026-11-28: full Arc sub-modes, per-segment width/taper, Length, Undo, CLose, PLINEWID; options reachable via the Down-arrow option menu (press Down or type a letter to open, Enter/Space confirms, click submits) or by typed keyword + Enter; bare letters never act alone; scripted `(command "PLINE" ...)` matches).
 - [~] **RECTANG** — chamfer, fillet, width, elevation, thickness, dimensions, area, rotation.
 - [x] **POLYGON** — inscribed/circumscribed, edge, number of sides (`POLYSIDES`).
 - [x] **XLINE** — through point, horizontal, vertical, angle, bisect, offset.

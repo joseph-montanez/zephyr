@@ -179,9 +179,12 @@ public struct DynamicPromptMenuState: Sendable {
 
     public var isDynamicPromptMenuOpen: Bool { dynamicPromptMenu != nil }
 
-    public func openDynamicPromptMenu(anchorX: Float, anchorY: Float, mouseX: Float, mouseY: Float) {
+    /// Open the Down-arrow menu, if allowed. False when there is nothing to
+    /// show (or the command line owns the input): callers fall through.
+    @discardableResult
+    public func openDynamicPromptMenu(anchorX: Float, anchorY: Float, mouseX: Float, mouseY: Float) -> Bool {
         let opts = currentPromptOptions()
-        guard !opts.isEmpty, let ident = currentPromptIdentity() else { return }
+        guard !opts.isEmpty, let ident = currentPromptIdentity() else { return false }
         let sel = max(0, min(commandSelectionIndex, opts.count - 1))
         dynamicPromptMenu = DynamicPromptMenuState(
             options: opts, selectedIndex: sel,
@@ -190,6 +193,25 @@ public struct DynamicPromptMenuState: Sendable {
             lastMouseX: mouseX, lastMouseY: mouseY)
         commandSelectionIndex = sel
         dynamicPromptFilter = ""
+        return true
+    }
+
+    /// Open the menu pre-filtered by one typed letter. Typing alone never
+    /// executes: the menu opens, Enter/Space confirms, Esc dismisses. False
+    /// when dynamic prompts are off, the command line is open, or the step
+    /// offers no options — then the keystroke falls through to normal
+    /// routing (command-line seed or ignore).
+    @discardableResult
+    public func openMenuForLetter(
+        _ letter: String, anchorX: Float, anchorY: Float, mouseX: Float, mouseY: Float
+    ) -> Bool {
+        guard isDynamicPromptsEffective(), !commandLineActive else { return false }
+        guard openDynamicPromptMenu(
+            anchorX: anchorX, anchorY: anchorY, mouseX: mouseX, mouseY: mouseY) else {
+            return false
+        }
+        if !letter.isEmpty { appendDynamicPromptFilter(letter) }
+        return true
     }
 
     public func closeDynamicPromptMenu() {
