@@ -248,7 +248,7 @@ public final class CADRendererBridge {
         let handleToEntityIndex = applySpecs(
             results, into: geometryManager, spriteManager: spriteManager,
             imageStore: imageStore, viewportBackground: viewportBackground,
-            engine: engine)
+            engine: engine, curveLODContext: curveLOD)
         curveSlots = curvePlans.compactMap { plan in
             guard let ids = entityPrimitiveMap[plan.handle], !ids.isEmpty,
                   let entityIndex = handleToEntityIndex[plan.handle] else { return nil }
@@ -998,6 +998,16 @@ public final class CADRendererBridge {
             z: z,
             color: rgba,
             usesViewportBackground: usesViewportColor)
+    }
+
+    /// >=1px world floor for far-text solid blocks (mirrors the
+    /// collapsed-box clamp). Zero disables the clamp when no live zoom is
+    /// available.
+    private nonisolated static func textLODMinWorld(
+        _ lod: CurveScreenTessellationContext?
+    ) -> Double {
+        guard let ppu = lod?.pixelsPerUnit, ppu.isFinite, ppu > 0 else { return 0 }
+        return BlockLOD.minBoxPixels / ppu
     }
 
     /// Sprite alpha multiplier for raster/PDF underlays from per-instance
@@ -1790,12 +1800,64 @@ public final class CADRendererBridge {
                                         ? height
                                         : textStyle.fixedHeight
                                     let worldHeight = effectiveHeight * heightScale
-                                    // Text LOD: skip sprite emission and stroke
-                                    // vectorization for sub-legible glyphs at
-                                    // this zoom band (regen re-evaluates per
-                                    // band via the content-census gate).
-                                    if let lod = curveTessellation,
-                                       worldHeight * lod.designZoom < 4.0 {
+                                    // Sprite-route decision, computed before
+                                    // the LOD gate: TTF text solidifies at
+                                    // apply time with exact TTF metrics (see
+                                    // `solidTextCorners`), not here.
+                                    let formattedText: FormattedText?
+                                    if let value = primitiveXData["dxf.formattedText"],
+                                       case .string(let json) = value {
+                                        formattedText = try? JSONDecoder().decode(
+                                            FormattedText.self,
+                                            from: Data(json.utf8))
+                                    } else {
+                                        formattedText = nil
+                                    }
+                                    let formattedTTFPath = CADFontManager.resolveFormattedTTFPath(
+                                        formattedText,
+                                        styleName: style,
+                                        textStyleFonts: snapshot.textStyleFonts)
+                                    let styleTTFPath = CADFontManager.getOrLoadSHXFont(
+                                        filename: fontFile,
+                                        allowFallback: false) == nil
+                                        ? CADFontManager.getTTFEquivalent(filename: fontFile)
+                                        : nil
+                                    let willSprite = (formattedTTFPath ?? styleTTFPath) != nil
+                                        && !(primitiveMirrorX || primitiveMirrorY || primitiveVertical)
+                                    // Text LOD: sub-legible glyphs render as
+                                    // one AutoCAD-style solid block instead of
+                                    // nothing (regen re-evaluates per band via
+                                    // the content-census gate). Skips sprite
+                                    // emission and stroke vectorization; the
+                                    // text-background mask is subsumed. The
+                                    // block keeps the text-band Z so draw
+                                    // order vs siblings is unchanged.
+                                    if let lod = curveTessellation, !willSprite,
+                                       TextLOD.shouldSolidify(
+                                           worldHeight: worldHeight,
+                                           designZoom: lod.designZoom) {
+                                        if let block = TextLOD.solidSpec(
+                                            text: text,
+                                            height: worldHeight,
+                                            widthFactor: effectiveWidthFactor,
+                                            alignH: alignH,
+                                            alignV: alignV,
+                                            maxWidth: mtextWidth.map { $0 * widthScale },
+                                            fitWidth: primitiveTextFitWidth.map { $0 * widthScale },
+                                            fontFile: fontFile,
+                                            lineSpacingFactor: primitiveLineSpacing,
+                                            vertical: primitiveVertical,
+                                            obliqueAngle: primitiveTextObliqueAngle,
+                                            origin: origin,
+                                            rotation: finalRotation,
+                                            minWorld: Self.textLODMinWorld(curveTessellation),
+                                            renderOrigin: renderOrigin,
+                                            z: primZ,
+                                            color: (resolvedColor.r, resolvedColor.g,
+                                                    resolvedColor.b, resolvedColor.a),
+                                            isTrueColor: drawStyle.isTrueColor) {
+                                            specs.append(block)
+                                        }
                                         currentZ += 0.01
                                         continue
                                     }
@@ -1817,25 +1879,6 @@ public final class CADRendererBridge {
                                     let backgroundUsesViewportColor =
                                         primitiveStyle?.textBackgroundUsesViewportColor == true
                                         || v.textBackgroundUsesViewportColor
-                                    let formattedText: FormattedText?
-                                    if let value = primitiveXData["dxf.formattedText"],
-                                       case .string(let json) = value {
-                                        formattedText = try? JSONDecoder().decode(
-                                            FormattedText.self,
-                                            from: Data(json.utf8))
-                                    } else {
-                                        formattedText = nil
-                                    }
-
-                                    let formattedTTFPath = CADFontManager.resolveFormattedTTFPath(
-                                        formattedText,
-                                        styleName: style,
-                                        textStyleFonts: snapshot.textStyleFonts)
-                                    let styleTTFPath = CADFontManager.getOrLoadSHXFont(
-                                        filename: fontFile,
-                                        allowFallback: false) == nil
-                                        ? CADFontManager.getTTFEquivalent(filename: fontFile)
-                                        : nil
 
                                     if let ttfPath = formattedTTFPath ?? styleTTFPath, !(primitiveMirrorX || primitiveMirrorY || primitiveVertical) {
                                         let backgroundRGBA = backgroundColor.map {
@@ -2100,6 +2143,32 @@ public final class CADRendererBridge {
                             let color = (vt.color.r, vt.color.g, vt.color.b, vt.color.a)
                             let textStyle = CADTextStyle.resolve(vt.textStyle, in: snapshot.textStyles)
                             let fontFile = textStyle.fontFile
+                            var specs: [PrimitiveSpec] = []
+                            var textSprites: [TextSpriteSpec] = []
+                            let origin = vt.transform.position
+                            let localX = Vector3(x: 1, y: 0, z: 0)
+                            let localY = Vector3(x: 0, y: 1, z: 0)
+                            let worldX = vt.transform.transformPoint(localX) - origin
+                            let worldY = vt.transform.transformPoint(localY) - origin
+                            let heightScale = max(worldY.magnitude, 1e-12)
+                            let widthScale = max(worldX.magnitude, 1e-12)
+                            let baseWidthFactor = vt.widthFactorOverride
+                                ? vt.widthFactor
+                                : textStyle.widthFactor
+                            let effectiveWidthFactor =
+                                baseWidthFactor * widthScale / heightScale
+                            let effectiveHeight =
+                                vt.heightOverride || textStyle.fixedHeight <= 0
+                                ? vt.height
+                                : textStyle.fixedHeight
+                            let worldHeight = effectiveHeight * heightScale
+                            let worldWidth = vt.mtextWidth.map { $0 * widthScale }
+                            let worldFitWidth = vt.fitWidth.map { $0 * widthScale }
+                            let worldRotation = atan2(worldX.y, worldX.x)
+                            // Font-route decision, computed before the LOD
+                            // gate: TTF-routed text (no SHX face) solidifies
+                            // at apply time with exact TTF metrics (see
+                            // `solidTextCorners`), not here.
                             let formattedTTFPath = CADFontManager.resolveFormattedTTFPath(
                                 vt.formattedText,
                                 styleName: vt.textStyle,
@@ -2122,41 +2191,104 @@ public final class CADRendererBridge {
                                 ?? (ttfPath == nil
                                     ? CADFontManager.getOrLoadSHXFont(filename: "simplex.shx")
                                     : nil)
-                            
-                            var specs: [PrimitiveSpec] = []
-                            var textSprites: [TextSpriteSpec] = []
-                            let origin = vt.transform.position
-                            let localX = Vector3(x: 1, y: 0, z: 0)
-                            let localY = Vector3(x: 0, y: 1, z: 0)
-                            let worldX = vt.transform.transformPoint(localX) - origin
-                            let worldY = vt.transform.transformPoint(localY) - origin
-                            let heightScale = max(worldY.magnitude, 1e-12)
-                            let widthScale = max(worldX.magnitude, 1e-12)
-                            let baseWidthFactor = vt.widthFactorOverride
-                                ? vt.widthFactor
-                                : textStyle.widthFactor
-                            let effectiveWidthFactor =
-                                baseWidthFactor * widthScale / heightScale
-                            let effectiveHeight =
-                                vt.heightOverride || textStyle.fixedHeight <= 0
-                                ? vt.height
-                                : textStyle.fixedHeight
-                            let worldHeight = effectiveHeight * heightScale
-                            // Text LOD: skip sprite emission and stroke
-                            // vectorization for sub-legible loose text at
-                            // this zoom band (regen re-evaluates per band
-                            // via the content-census gate).
-                            if let lod = curveTessellation,
-                               worldHeight * lod.designZoom < 4.0 {
+                            let isTTFRoute = shapeFont == nil && ttfPath != nil
+                            // Text LOD: sub-legible glyphs render as one
+                            // AutoCAD-style solid block instead of nothing
+                            // (see the block-geometry path); the background
+                            // mask is subsumed. Bracket-formatted MTEXT lays
+                            // out with per-run heights and per-paragraph
+                            // alignment, so it measures the formatted union,
+                            // not the plain-text estimate. Path-B SHX specs
+                            // use the generator `isTrueColor` default
+                            // (false); match it.
+                            if let lod = curveTessellation, !isTTFRoute,
+                               TextLOD.shouldSolidify(
+                                   worldHeight: worldHeight,
+                                   designZoom: lod.designZoom) {
+                                let block: PrimitiveSpec?
+                                if let ft = vt.formattedText, !ft.paragraphs.isEmpty,
+                                   !(vt.mirrorX || vt.mirrorY || vt.textVertical),
+                                   let styleFont = CADFontManager.resolveFormattedSHXFont(
+                                       ft, styleName: vt.textStyle,
+                                       textStyleFonts: snapshot.textStyleFonts)
+                                       ?? CADFontManager.getOrLoadSHXFont(
+                                           filename: fontFile, allowFallback: false) {
+                                    // Mirrors the SHX-route face decision
+                                    // (minus the simplex.shx fallback, which
+                                    // keeps the plain estimate): first SHX
+                                    // face wins, runs fall back to it.
+                                    let localHeightScale = effectiveHeight / max(vt.height, 1e-12)
+                                    block = TextLOD.formattedSolidSpec(
+                                        formatted: ft,
+                                        worldScale: localHeightScale * heightScale,
+                                        defaultFontFile: fontFile,
+                                        styleFont: styleFont,
+                                        textStyleFonts: snapshot.textStyleFonts,
+                                        entityWidthFactor: effectiveWidthFactor,
+                                        entityAlignH: vt.alignH,
+                                        entityAlignV: vt.alignV,
+                                        maxWidth: worldWidth,
+                                        lineSpacingFactor: vt.mtextLineSpacing,
+                                        lineSpacingStyle: vt.mtextLineSpacingStyle,
+                                        origin: origin,
+                                        rotation: worldRotation,
+                                        minWorld: Self.textLODMinWorld(curveTessellation),
+                                        renderOrigin: renderOrigin,
+                                        z: baseZ,
+                                        color: color,
+                                        isTrueColor: false)
+                                        ?? TextLOD.solidSpec(
+                                            text: vt.text,
+                                            height: worldHeight,
+                                            widthFactor: effectiveWidthFactor,
+                                            alignH: vt.alignH,
+                                            alignV: vt.alignV,
+                                            maxWidth: worldWidth,
+                                            fitWidth: worldFitWidth,
+                                            fontFile: fontFile,
+                                            lineSpacingFactor: vt.mtextLineSpacing,
+                                            vertical: vt.textVertical,
+                                            obliqueAngle: vt.obliqueOverride
+                                                ? vt.oblique : textStyle.obliqueAngle,
+                                            origin: origin,
+                                            rotation: worldRotation,
+                                            minWorld: Self.textLODMinWorld(curveTessellation),
+                                            renderOrigin: renderOrigin,
+                                            z: baseZ,
+                                            color: color,
+                                            isTrueColor: false)
+                                } else {
+                                    block = TextLOD.solidSpec(
+                                        text: vt.text,
+                                        height: worldHeight,
+                                        widthFactor: effectiveWidthFactor,
+                                        alignH: vt.alignH,
+                                        alignV: vt.alignV,
+                                        maxWidth: worldWidth,
+                                        fitWidth: worldFitWidth,
+                                        fontFile: fontFile,
+                                        lineSpacingFactor: vt.mtextLineSpacing,
+                                        vertical: vt.textVertical,
+                                        obliqueAngle: vt.obliqueOverride
+                                            ? vt.oblique : textStyle.obliqueAngle,
+                                        origin: origin,
+                                        rotation: worldRotation,
+                                        minWorld: Self.textLODMinWorld(curveTessellation),
+                                        renderOrigin: renderOrigin,
+                                        z: baseZ,
+                                        color: color,
+                                        isTrueColor: false)
+                                }
+                                if let block {
+                                    specs.append(block)
+                                }
+                                chunkResults.append((vt.handle, specs, textSprites, [ImageSpec](), nil, false))
                                 continue
                             }
                             let effectiveOblique = vt.obliqueOverride
                                 ? vt.oblique
                                 : textStyle.obliqueAngle
-                            let worldWidth = vt.mtextWidth.map { $0 * widthScale }
-                            let worldFitWidth = vt.fitWidth.map { $0 * widthScale }
-                            let worldRotation = atan2(worldX.y, worldX.x)
-                            
+
                             if let font = shapeFont {
                                 if let backgroundScale = vt.textBackgroundScale,
                                    let mask = Self.makeTextBackgroundSpec(
@@ -2383,6 +2515,7 @@ public final class CADRendererBridge {
         viewportBackground: (UInt8, UInt8, UInt8, UInt8),
         splineTessellationDivisor: Double = 5000.0,
         engine: PhrostEngine,
+        curveLODContext: CurveScreenTessellationContext? = nil,
         glyphResetUsed: Bool = false
     ) -> [UUID: UInt32] {
         // Clear old primitives atomically
@@ -2478,6 +2611,30 @@ public final class CADRendererBridge {
                 }
             }
             for ts in res.textSprites {
+                // Far-zoom TTF solid block: measured with exact TTF
+                // metrics on the main actor (see solidTextCorners);
+                // computeSpecs deliberately lets TTF-routed text
+                // through as sprite specs so this decision matches
+                // the band that produced them. Clipped text keeps
+                // sprites (no clip for a bare fill here).
+                if let lod = curveLODContext, res.clipPolygon == nil,
+                   TextLOD.shouldSolidify(
+                       worldHeight: ts.height, designZoom: lod.designZoom),
+                   let corners = engine.textManager.solidTextCorners(
+                       spec: ts,
+                       renderOrigin: geometryManager.renderOrigin,
+                       minWorld: Self.textLODMinWorld(lod)) {
+                    let blockID = geometryManager.addFillCorners(
+                        corners, z: ts.z, color: ts.color)
+                    if let prim = geometryManager.getPrimitive(id: blockID) {
+                        prim.entityIndex = idx
+                    }
+                    // Unlike auxiliary mask prims, the block is this
+                    // entity's sole geometry at far zoom: register it so
+                    // per-entity update/removal paths can find it.
+                    entityPrimitiveMap[res.handle, default: []].append(blockID)
+                    continue
+                }
                 if glyphPathReady {
                     switch engine.textManager.layoutGlyphQuads(
                         spec: ts,
@@ -2536,6 +2693,7 @@ public final class CADRendererBridge {
                                 viewportBackground: viewportBackground,
                                 splineTessellationDivisor: splineTessellationDivisor,
                                 engine: engine,
+                                curveLODContext: curveLODContext,
                                 glyphResetUsed: true)
                         }
                         break

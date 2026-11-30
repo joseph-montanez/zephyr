@@ -351,4 +351,84 @@ final class GlyphLayoutTests: XCTestCase {
             XCTFail("expected fallback"); return
         }
     }
+
+    // MARK: Measure-only solid block (far-zoom TTF LOD)
+
+    private func aabb(_ pts: [SDL_FPoint]) -> (cx: Double, cy: Double, w: Double, h: Double) {
+        let xs = pts.map { Double($0.x) }, ys = pts.map { Double($0.y) }
+        return ((xs.min()! + xs.max()!) / 2, (ys.min()! + ys.max()!) / 2,
+                xs.max()! - xs.min()!, ys.max()! - ys.min()!)
+    }
+
+    func testSolidCornersTrackGlyphLayout() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        // No spaces: this repo Arial's space glyph fails the SDF
+        // white+alpha validation in the glyph path (falls back whole).
+        let s = spec(text: "ABBAABBA", fontPath: url.path) // h=2.5 at (10,20)
+        let outcome = tm.layoutGlyphQuads(
+            spec: s, entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .quads(let laid) = outcome else {
+            XCTFail("expected quads, got \(outcome)"); return
+        }
+        let corners = try XCTUnwrap(tm.solidTextCorners(
+            spec: s, renderOrigin: .zero, minWorld: 0))
+        XCTAssertEqual(corners.count, 4)
+        let quadBox = aabb(laid.quads.flatMap(\.corners))
+        let solidBox = aabb(corners)
+        // Same placement: centers agree well within a cap height (quad
+        // corners include SDF spread margins, the solid box does not).
+        XCTAssertEqual(solidBox.cx, quadBox.cx, accuracy: 0.3 * 2.5)
+        XCTAssertEqual(solidBox.cy, quadBox.cy, accuracy: 0.3 * 2.5)
+        XCTAssertLessThanOrEqual(solidBox.w, quadBox.w + 0.05)
+        XCTAssertGreaterThanOrEqual(solidBox.w, quadBox.w - 1.5)
+        XCTAssertLessThanOrEqual(solidBox.h, quadBox.h + 0.05)
+    }
+
+    func testSolidCornersTopAnchoredWrap() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        // Top-anchored MTEXT wrapping to two lines in a 9-wide rect: the
+        // exact case whose SHX-convention box sat ~half a line off.
+        let s = TextSpriteSpec(
+            text: "AAAA BBBB", fontPath: url.path, fontSize: 48,
+            x: 10, y: 20, z: 0, rotation: 0, height: 2.5,
+            maxWidth: 9.0, alignH: 0, alignV: 3,
+            color: (255, 0, 0, 255))
+        let outcome = tm.layoutGlyphQuads(
+            spec: s, entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .quads(let laid) = outcome else {
+            XCTFail("expected quads, got \(outcome)"); return
+        }
+        // Two wrapped lines: glyphs from both words present.
+        XCTAssertEqual(laid.quads.count, 8)
+        let corners = try XCTUnwrap(tm.solidTextCorners(
+            spec: s, renderOrigin: .zero, minWorld: 0))
+        let quadBox = aabb(laid.quads.flatMap(\.corners))
+        let solidBox = aabb(corners)
+        XCTAssertEqual(solidBox.cx, quadBox.cx, accuracy: 0.3 * 2.5)
+        XCTAssertEqual(solidBox.cy, quadBox.cy, accuracy: 0.3 * 2.5)
+        XCTAssertGreaterThan(solidBox.h, 2.5, "two lines must exceed one cap height")
+    }
+
+    func testSolidCornersFallbacks() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        XCTAssertNil(tm.solidTextCorners(
+            spec: spec(text: "مرحبا", fontPath: url.path),
+            renderOrigin: .zero, minWorld: 0), "complex script keeps sprites")
+        XCTAssertNil(tm.solidTextCorners(
+            spec: spec(text: "Hi", fontPath: "C:\\nonexistent\\x.ttf"),
+            renderOrigin: .zero, minWorld: 0), "missing font keeps sprites")
+        XCTAssertNil(tm.solidTextCorners(
+            spec: spec(text: "Hi", fontPath: "simplex.shx"),
+            renderOrigin: .zero, minWorld: 0), "SHX styles never take this path")
+    }
 }

@@ -244,6 +244,77 @@ extension EngineTextManager {
         return Double(kern)
     }
 
+    /// Per-codepoint ink metrics (full TTF box), cached per font path.
+    /// Separate from `canonicalMetricsCache` so the glyph path's tuple
+    /// stays untouched; used by the measure-only solid-block layout.
+    private static var canonicalInkMetricsCache: [String: [UInt32: (minX: Int, minY: Int, maxX: Int, maxY: Int, advance: Int)]] = [:]
+
+    private func canonicalInkMetrics(font: OpaquePointer, fontPath: String, codepoint: UInt32) -> (minX: Int, minY: Int, maxX: Int, maxY: Int, advance: Int)? {
+        if let hit = Self.canonicalInkMetricsCache[fontPath]?[codepoint] { return hit }
+        var minX: Int32 = 0, maxX: Int32 = 0, minY: Int32 = 0, maxY: Int32 = 0, advance: Int32 = 0
+        guard TTF_GetGlyphMetrics(font, codepoint, &minX, &maxX, &minY, &maxY, &advance),
+              advance >= 0
+        else { return nil }
+        let m = (minX: Int(minX), minY: Int(minY), maxX: Int(maxX), maxY: Int(maxY), advance: Int(advance))
+        Self.canonicalInkMetricsCache[fontPath, default: [:]][codepoint] = m
+        return m
+    }
+
+    /// Horizontal line offset for an alignment inside (or without) a
+    /// reference box. Shared by the glyph layout and the measure-only
+    /// solid-block layout so both place lines identically.
+    private func horizontalOffset(
+        lineWidthWorld: Double, alignment: Int, maxWidth: Double?,
+        specAlignH: Int, specFitWidth: Double?
+    ) -> Double {
+        if alignment != 0, let maxWidth, maxWidth > 0 {
+            let referenceBoxLeft: Double
+            switch specAlignH {
+            case 1, 4: referenceBoxLeft = -maxWidth * 0.5
+            case 2: referenceBoxLeft = -maxWidth
+            default: referenceBoxLeft = 0
+            }
+            switch alignment == 5 ? 0 : alignment {
+            case 1, 4: return referenceBoxLeft + (maxWidth - lineWidthWorld) * 0.5
+            case 2: return referenceBoxLeft + maxWidth - lineWidthWorld
+            default: return referenceBoxLeft
+            }
+        }
+        let effectiveAlignment: Int
+        if alignment != 0 {
+            effectiveAlignment = alignment == 5 ? 0 : alignment
+        } else if specAlignH == 3 || specAlignH == 5 {
+            effectiveAlignment = (specFitWidth ?? 0) > 0 ? 0 : 1
+        } else {
+            effectiveAlignment = specAlignH
+        }
+        switch effectiveAlignment {
+        case 1, 4: return -lineWidthWorld * 0.5
+        case 2: return -lineWidthWorld
+        default: return 0
+        }
+    }
+
+    // Styled runs, mirroring styledSegments(for:).
+    private func styledRuns(for line: CADTextFormatter.Line) -> [(text: String, bold: Bool, italic: Bool, scale: Double)] {
+        var result: [(text: String, bold: Bool, italic: Bool, scale: Double)] = []
+        for glyph in line.glyphs {
+            if let last = result.last,
+               last.bold == glyph.bold,
+               last.italic == glyph.italic,
+               last.scale == glyph.heightScale {
+                result[result.count - 1].text += glyph.text
+            } else {
+                result.append((
+                    text: glyph.text,
+                    bold: glyph.bold,
+                    italic: glyph.italic,
+                    scale: glyph.heightScale))
+            }
+        }
+        return result
+    }
+
     /// Lay out one text entity into atlas-backed glyph quads, creating the
     /// background mask and underline geometry the sprite path would create.
     /// Threading: main actor (owns fonts + atlas + geometry manager).
@@ -349,55 +420,6 @@ extension EngineTextManager {
                 x: spec.x + localX * cosR - localY * sinR,
                 y: spec.y + localX * sinR + localY * cosR,
                 z: spec.z)
-        }
-
-        func horizontalOffset(lineWidthWorld: Double, alignment: Int, maxWidth: Double?) -> Double {
-            if alignment != 0, let maxWidth, maxWidth > 0 {
-                let referenceBoxLeft: Double
-                switch spec.alignH {
-                case 1, 4: referenceBoxLeft = -maxWidth * 0.5
-                case 2: referenceBoxLeft = -maxWidth
-                default: referenceBoxLeft = 0
-                }
-                switch alignment == 5 ? 0 : alignment {
-                case 1, 4: return referenceBoxLeft + (maxWidth - lineWidthWorld) * 0.5
-                case 2: return referenceBoxLeft + maxWidth - lineWidthWorld
-                default: return referenceBoxLeft
-                }
-            }
-            let effectiveAlignment: Int
-            if alignment != 0 {
-                effectiveAlignment = alignment == 5 ? 0 : alignment
-            } else if spec.alignH == 3 || spec.alignH == 5 {
-                effectiveAlignment = (spec.fitWidth ?? 0) > 0 ? 0 : 1
-            } else {
-                effectiveAlignment = spec.alignH
-            }
-            switch effectiveAlignment {
-            case 1, 4: return -lineWidthWorld * 0.5
-            case 2: return -lineWidthWorld
-            default: return 0
-            }
-        }
-
-        // Styled runs, mirroring styledSegments(for:).
-        func styledRuns(for line: CADTextFormatter.Line) -> [(text: String, bold: Bool, italic: Bool, scale: Double)] {
-            var result: [(text: String, bold: Bool, italic: Bool, scale: Double)] = []
-            for glyph in line.glyphs {
-                if let last = result.last,
-                   last.bold == glyph.bold,
-                   last.italic == glyph.italic,
-                   last.scale == glyph.heightScale {
-                    result[result.count - 1].text += glyph.text
-                } else {
-                    result.append((
-                        text: glyph.text,
-                        bold: glyph.bold,
-                        italic: glyph.italic,
-                        scale: glyph.heightScale))
-                }
-            }
-            return result
         }
 
         struct CharSlot {
@@ -521,7 +543,9 @@ extension EngineTextManager {
             let offsetX = horizontalOffset(
                 lineWidthWorld: lineWidthWorld,
                 alignment: line.alignment,
-                maxWidth: spec.maxWidth)
+                maxWidth: spec.maxWidth,
+                specAlignH: spec.alignH,
+                specFitWidth: spec.fitWidth)
             let inkH = max(lineTops[li] - lineBottoms[li], 1.0)
             let lineHeightActual = inkH * wppEff
             let offsetY = baseY + Double(li) * lineHeightWorld
@@ -619,5 +643,155 @@ extension EngineTextManager {
             underlineZ: spec.z + 0.01,
             entityIndex: entityIndex,
             sortZ: spec.z))
+    }
+
+    /// Measure-only twin of `layoutGlyphQuads` for far-zoom solid blocks:
+    /// same line breaking, fit rescale, line pitch, and alignment, but no
+    /// rasterization or atlas packing — advances and ink extents come from
+    /// TTF glyph metrics alone. Returns renderOrigin-local corners for one
+    /// filled quad covering the laid-out lines (the same union the glyph
+    /// path's mask box spans, without SDF spread margins), or nil when the
+    /// glyph path would fall back (non-TTF file, missing font, complex
+    /// script) so the caller keeps full sprite rendering.
+    func solidTextCorners(
+        spec: TextSpriteSpec,
+        renderOrigin: CADRenderOrigin,
+        minWorld: Double
+    ) -> [SDL_FPoint]? {
+        let lowerPath = spec.fontPath.lowercased()
+        guard lowerPath.hasSuffix(".ttf") || lowerPath.hasSuffix(".otf") || lowerPath.hasSuffix(".ttc") else {
+            return nil
+        }
+        guard let base = canonicalSDFFont(path: spec.fontPath) else { return nil }
+        let wpp = spec.height / base.capHeightPx
+        guard wpp.isFinite, wpp > 0 else { return nil }
+        var horizontalWpp = wpp * max(spec.widthFactor, 1e-9)
+        let maxWidthCanon = spec.maxWidth.map { $0 / horizontalWpp }
+        let baseFont = base.sdfFont
+        let basePath = spec.fontPath
+        let measure: (String) -> Double = { [self] s in
+            var total = 0.0
+            for scalar in s.unicodeScalars {
+                guard let m = self.canonicalMetrics(
+                    font: baseFont, fontPath: basePath, codepoint: scalar.value)
+                else { return 0 }
+                total += Double(m.advance)
+            }
+            return total
+        }
+        let lines: [CADTextFormatter.Line]
+        if let formatted = spec.formattedText {
+            lines = CADTextFormatter.layout(
+                formatted: formatted, maxWidth: maxWidthCanon, measure: measure)
+        } else {
+            lines = CADTextFormatter.layout(
+                spec.text, maxWidth: maxWidthCanon, measure: measure)
+        }
+        guard !lines.isEmpty else { return nil }
+        for line in lines {
+            guard Self.supportsGlyphPath(line.text) else { return nil }
+        }
+        var lineWidthsCanon: [Double] = []
+        lineWidthsCanon.reserveCapacity(lines.count)
+        for line in lines {
+            var w = 0.0
+            var idx = line.glyphs.startIndex
+            while idx < line.glyphs.endIndex {
+                let scale = line.glyphs[idx].heightScale
+                var end = line.glyphs.index(after: idx)
+                while end < line.glyphs.endIndex, line.glyphs[end].heightScale == scale {
+                    end = line.glyphs.index(after: end)
+                }
+                w += measure(line.glyphs[idx..<end].map(\.text).joined()) * scale
+                idx = end
+            }
+            lineWidthsCanon.append(w)
+        }
+        var effectiveHeight = spec.height
+        var wppEff = wpp
+        if let fitWidth = spec.fitWidth, fitWidth > 0, (spec.alignH == 3 || spec.alignH == 5),
+           lines.count == 1, let firstW = lineWidthsCanon.first, firstW > 0 {
+            let naturalWorld = firstW * horizontalWpp
+            if naturalWorld > 1e-12 {
+                let k = fitWidth / naturalWorld
+                horizontalWpp *= k
+                if spec.alignH == 3 {
+                    effectiveHeight *= k
+                    wppEff *= k
+                }
+            }
+        }
+        let spacingFactor = max(spec.lineSpacingFactor, 0.01)
+        let requestedLineHeight = effectiveHeight * (5.0 / 3.0) * spacingFactor
+        let renderedLineHeight = base.lineHeightPx * wppEff
+        let lineHeightWorld = spec.lineSpacingStyle == 2
+            ? requestedLineHeight
+            : max(requestedLineHeight, renderedLineHeight)
+
+        // Per-line ink tops/bottoms in canonical px (true TTF ink box, no
+        // SDF spread): baseline-relative, scaled per styled run.
+        var lineTops: [Double] = []
+        var lineBottoms: [Double] = []
+        for line in lines {
+            var top = 0.0, bottom = 0.0
+            for run in styledRuns(for: line) where !run.text.isEmpty {
+                let runPath = (run.bold || run.italic)
+                    ? styledFontPath(basePath: spec.fontPath, bold: run.bold, italic: run.italic)
+                    : spec.fontPath
+                guard let runInfo = canonicalSDFFont(path: runPath) else { return nil }
+                for scalar in run.text.unicodeScalars {
+                    guard let m = canonicalInkMetrics(
+                        font: runInfo.sdfFont, fontPath: runPath, codepoint: scalar.value)
+                    else { return nil }
+                    top = max(top, Double(m.maxY) * run.scale)
+                    bottom = min(bottom, Double(m.minY) * run.scale)
+                }
+            }
+            lineTops.append(top)
+            lineBottoms.append(bottom)
+        }
+        var lastLineHeight = max(base.lineHeightPx, 1.0) * wppEff
+        if let last = lines.indices.last {
+            lastLineHeight = max(lineTops[last] - lineBottoms[last], 1.0) * wppEff
+        }
+        let blockHeight = Double(max(lines.count, 1) - 1) * lineHeightWorld + lastLineHeight
+        let baseY: Double
+        if spec.alignH == 4 {
+            baseY = -blockHeight * 0.5
+        } else {
+            switch spec.alignV {
+            case 1: baseY = -blockHeight
+            case 2, 4: baseY = -blockHeight * 0.5
+            case 3: baseY = -(max(0.0, base.ascentPx - base.capHeightPx)) * wppEff
+            default: baseY = -effectiveHeight
+            }
+        }
+        var gMinX = Double.greatestFiniteMagnitude
+        var gMinY = Double.greatestFiniteMagnitude
+        var gMaxX = -Double.greatestFiniteMagnitude
+        var gMaxY = -Double.greatestFiniteMagnitude
+        for li in lines.indices {
+            let lineWidthWorld = lineWidthsCanon[li] * horizontalWpp
+            let offsetX = horizontalOffset(
+                lineWidthWorld: lineWidthWorld,
+                alignment: lines[li].alignment,
+                maxWidth: spec.maxWidth,
+                specAlignH: spec.alignH,
+                specFitWidth: spec.fitWidth)
+            let inkH = max(lineTops[li] - lineBottoms[li], 1.0)
+            let offsetY = baseY + Double(li) * lineHeightWorld
+            gMinX = min(gMinX, offsetX)
+            gMaxX = max(gMaxX, offsetX + lineWidthWorld)
+            gMinY = min(gMinY, offsetY)
+            gMaxY = max(gMaxY, offsetY + inkH * wppEff)
+        }
+        guard gMinX.isFinite, gMinY.isFinite, gMaxX.isFinite, gMaxY.isFinite else { return nil }
+        return TextLOD.solidCorners(
+            bounds: (minX: gMinX, maxX: gMaxX, minY: gMinY, maxY: gMaxY),
+            origin: Vector3(x: spec.x, y: spec.y, z: spec.z),
+            rotation: spec.rotation,
+            obliqueAngle: spec.obliqueAngle,
+            minWorld: minWorld,
+            renderOrigin: renderOrigin)
     }
 }
