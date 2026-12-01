@@ -237,22 +237,32 @@ final class BlockLODTests: XCTestCase {
         XCTAssertEqual(kept.count, 2, "open dash fragments always survive")
     }
 
-    func testDecimatedPolylineDropsTinyClosedLoops() {
+    func testDecimatedPolylineCollapsesTinyClosedLoopsToDot() {
         // Closed 0.4px square: every edge is below R, so it collapses to
-        // nothing instead of a zero-length (v0, v0) segment.
+        // a one-segment dot instead of a zero-length (v0, v0) segment —
+        // and instead of nothing, so an isolated loop stays visible.
         let loop: [SDL_FPoint] = [
             fpoint(0, 0), fpoint(0.4, 0), fpoint(0.4, 0.4),
             fpoint(0, 0.4), fpoint(0, 0),
         ]
-        XCTAssertTrue(
-            BlockLOD.decimatedPolyline(loop, pixelsPerUnit: 1.0).isEmpty,
-            "sub-pixel closed loop must vanish, not emit (v0, v0)")
+        let dot = BlockLOD.decimatedPolyline(loop, pixelsPerUnit: 1.0)
+        XCTAssertEqual(dot.count, 2, "sub-pixel loop keeps one dot segment")
+        XCTAssertEqual(dot.first!.x, loop.first!.x, accuracy: 1e-6)
         // Degenerate closed spike: everything within R of first.
         let spike: [SDL_FPoint] = [
             fpoint(0, 0), fpoint(0.4, 0), fpoint(0.3, 0.1), fpoint(0, 0),
         ]
-        XCTAssertTrue(
-            BlockLOD.decimatedPolyline(spike, pixelsPerUnit: 1.0).isEmpty)
+        XCTAssertEqual(
+            BlockLOD.decimatedPolyline(spike, pixelsPerUnit: 1.0).count, 2)
+        // Deep zoom-out: a sparse 10-unit parcel is 0.1px, still a dot —
+        // this is the reported dropout (no overlapping line covers it).
+        let parcel: [SDL_FPoint] = [
+            fpoint(0, 0), fpoint(10, 0), fpoint(10, 10),
+            fpoint(0, 10), fpoint(0, 0),
+        ]
+        let far = BlockLOD.decimatedPolyline(parcel, pixelsPerUnit: 0.01)
+        XCTAssertEqual(far.count, 2, "zoomed-out parcel keeps its dot")
+        XCTAssertEqual(far.first!.x, parcel.first!.x, accuracy: 1e-6)
     }
 
     func testDecimatedPolylineKeepsNeedleClosedLoops() {
@@ -330,6 +340,64 @@ final class BlockLODTests: XCTestCase {
             region: region, mutationGen: 0)
         XCTAssertLessThan(result?.vertexCount ?? Int.max, pts.count * 2)
         XCTAssertGreaterThan(result?.vertexCount ?? 0, 0, "endpoints always survive")
+    }
+
+    func testTessellateClampsSubPixelLineToOnePixel() {
+        // A 0.01-world-unit segment at 0.01 zoom is 0.0001px: emitted as-is
+        // it loses the GPU rasterization lottery most of the time, leaving
+        // sparse speckle where AutoCAD draws every entity. Clamped to 1px
+        // (100 world units here) centered on the segment midpoint.
+        let input = TessInput(
+            type: .line, points: [fpoint(0, 0), fpoint(0.01, 0)], rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0.0, geomWidth: 0.0, entityIndex: 1)
+        let region = (minX: -100000.0, minY: -100000.0, maxX: 100000.0, maxY: 100000.0)
+        let result = CADVertexBufferBuilder.tessellate(
+            [input],
+            cameraZoom: 0.01, pixelScale: 1.0,
+            antiAliasLines: false, hairlineQuads: false,
+            region: region, mutationGen: 0)
+        XCTAssertEqual(result?.vertexCount, 2, "clamp moves verts, never adds them")
+        let xs = (result?.vertices ?? []).map { Double($0.x) }
+        XCTAssertEqual((xs.max() ?? 0) - (xs.min() ?? 0), 100.0, accuracy: 0.5)
+        XCTAssertEqual(((xs.max() ?? 0) + (xs.min() ?? 0)) * 0.5, 0.005, accuracy: 0.5)
+    }
+
+    func testTessellateClampsZeroLengthLineToOnePixelDot() {
+        // Degenerate segments have no direction: extend along +x from the point.
+        let input = TessInput(
+            type: .line, points: [fpoint(5, 5), fpoint(5, 5)], rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0.0, geomWidth: 0.0, entityIndex: 1)
+        let region = (minX: -100000.0, minY: -100000.0, maxX: 100000.0, maxY: 100000.0)
+        let result = CADVertexBufferBuilder.tessellate(
+            [input],
+            cameraZoom: 0.01, pixelScale: 1.0,
+            antiAliasLines: false, hairlineQuads: false,
+            region: region, mutationGen: 0)
+        XCTAssertEqual(result?.vertexCount, 2)
+        let xs = (result?.vertices ?? []).map { Double($0.x) }
+        let ys = (result?.vertices ?? []).map { Double($0.y) }
+        XCTAssertEqual((xs.max() ?? 0) - (xs.min() ?? 0), 100.0, accuracy: 0.5)
+        XCTAssertEqual(((xs.max() ?? 0) + (xs.min() ?? 0)) * 0.5, 5.0, accuracy: 0.5)
+        XCTAssertEqual((ys.max() ?? 0) - (ys.min() ?? 0), 0.0, accuracy: 1e-6)
+    }
+
+    func testTessellateLeavesReadableLinesAlone() {
+        // A 1000-world-unit segment at zoom 1 is 1000px: no clamp applies.
+        let input = TessInput(
+            type: .line, points: [fpoint(0, 0), fpoint(1000, 0)], rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0.0, geomWidth: 0.0, entityIndex: 1)
+        let region = (minX: -100000.0, minY: -100000.0, maxX: 100000.0, maxY: 100000.0)
+        let result = CADVertexBufferBuilder.tessellate(
+            [input],
+            cameraZoom: 1.0, pixelScale: 1.0,
+            antiAliasLines: false, hairlineQuads: false,
+            region: region, mutationGen: 0)
+        XCTAssertEqual(result?.vertexCount, 2)
+        let xs = (result?.vertices ?? []).map { Double($0.x) }
+        XCTAssertEqual((xs.max() ?? 0) - (xs.min() ?? 0), 1000.0, accuracy: 1e-3)
     }
 
     private func textSnapshot() -> CADDocumentSnapshot {
@@ -989,9 +1057,10 @@ final class BlockLODTests: XCTestCase {
             inputs, cameraZoom: 0.01, pixelScale: 1.0,
             antiAliasLines: false, hairlineQuads: false,
             region: testRegion, mutationGen: 0)
-        // Dashes survive as 2 verts each (600); the closed parcel drops to
-        // 0; the dense contour decimates well below its 400-vert undecimated
-        // size. Total must stay far below the naive 300*2 + 8 + 400 = 1008.
+        // Dashes survive as 2 verts each (600); the closed parcel keeps
+        // one dot segment (2); the dense contour decimates well below its
+        // 400-vert undecimated size. Total must stay far below the naive
+        // 300*2 + 8 + 400 = 1008.
         XCTAssertLessThan(result?.vertexCount ?? Int.max, 1008)
         XCTAssertGreaterThanOrEqual(result?.vertexCount ?? 0, 600)
         XCTAssertFalse(result?.capped ?? true)

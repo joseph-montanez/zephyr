@@ -420,7 +420,8 @@ public final class CADVertexBufferBuilder {
 
         // Budget-gated hairline degrade: the quad upgrade unifies pipelines
         // (fewer draws), but past one chunk of hairline verts the memory
-        // cost dominates — fall back to 1px line pairs (same pixels).
+        // cost dominates — fall back to 1px line pairs (same pixels, with
+        // sub-pixel segments extended to 1px so they still rasterize).
         // Input-driven, never zoom-driven, so no band flip-flop.
         // Overrides are test seams; production passes nil for env/defaults.
         let hairlineBudget = hairlineBudgetOverride ?? Self.hairlineVertBudget()
@@ -480,13 +481,42 @@ public final class CADVertexBufferBuilder {
             vertices.append(CADVertex(x: p.x, y: p.y, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
         }
 
+        // Minimum 1px screen length for isolated segments. Sub-pixel lines
+        // and thin quads cover a pixel center only by luck, so zoomed-out
+        // linework renders as sparse speckle where AutoCAD draws every
+        // entity. Extending short segments to 1px along their direction
+        // (centered on the midpoint; +x when degenerate) makes each one
+        // reliably cover its pixel. Same vert count — positions only.
+        func clampSegmentToMinPixels(_ p1: SDL_FPoint, _ p2: SDL_FPoint) -> (SDL_FPoint, SDL_FPoint) {
+            let dx = p2.x - p1.x
+            let dy = p2.y - p1.y
+            let len = sqrt(dx * dx + dy * dy)
+            let minWorld = Float(1.0 / Double(safePixelZoom))
+            guard len < minWorld else { return (p1, p2) }
+            let ux: Float
+            let uy: Float
+            if len > 1e-9 {
+                ux = dx / len
+                uy = dy / len
+            } else {
+                ux = 1
+                uy = 0
+            }
+            let mx = (p1.x + p2.x) * 0.5
+            let my = (p1.y + p2.y) * 0.5
+            let hx = ux * minWorld * 0.5
+            let hy = uy * minWorld * 0.5
+            return (SDL_FPoint(x: mx - hx, y: my - hy), SDL_FPoint(x: mx + hx, y: my + hy))
+        }
+
         func appendLineSegment(_ p1: SDL_FPoint, _ p2: SDL_FPoint, _ r: Float, _ g: Float, _ b: Float, _ a: Float) {
             // Non-finite endpoints produce undefined GPU behavior (and have
             // removed devices in the wild): drop the segment. The quad path
             // below already rejects these via its length guard.
-            guard p1.x.isFinite, p1.y.isFinite, p2.x.isFinite, p2.y.isFinite else { return }
-            appendLineVertex(p1, r, g, b, a)
-            appendLineVertex(p2, r, g, b, a)
+            let (q1, q2) = clampSegmentToMinPixels(p1, p2)
+            guard q1.x.isFinite, q1.y.isFinite, q2.x.isFinite, q2.y.isFinite else { return }
+            appendLineVertex(q1, r, g, b, a)
+            appendLineVertex(q2, r, g, b, a)
         }
 
         func appendQuadSegment(
@@ -498,6 +528,7 @@ public final class CADVertexBufferBuilder {
             _ b: Float,
             _ a: Float
         ) {
+            let (p1, p2) = clampSegmentToMinPixels(p1, p2)
             let dx = p2.x - p1.x
             let dy = p2.y - p1.y
             let len = sqrt(dx * dx + dy * dy)
@@ -994,9 +1025,11 @@ public final class CADVertexBufferBuilder {
                 // Screen-space running-anchor decimation. Open inputs
                 // always keep their endpoints (sub-pixel dashes still draw
                 // their dot, so dashed lines can never vanish); closed
-                // sub-pixel loops collapse to nothing. Dash-safe: dash
-                // splitting happens upstream at regen, and fragments are
-                // open paths that survive here by construction.
+                // sub-pixel loops collapse to a one-segment dot (same
+                // dot parity, so isolated loops stay visible).
+                // Dash-safe: dash splitting happens upstream at regen,
+                // and fragments are open paths that survive here by
+                // construction.
                 let pathPoints = BlockLOD.decimatedPolyline(
                     input.points, pixelsPerUnit: Double(safePixelZoom))
                 guard pathPoints.count >= 2 else { break }
