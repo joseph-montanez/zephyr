@@ -2,12 +2,6 @@
 
 Monthly digest condensed from the git history. Instead of per-release notes, all changes are grouped by calendar month and summarized under **New Features** (brand-new capabilities), **New Commands** (new drawing/modify commands on existing features), **Improvements** (refinements to existing features), **DXF & File Formats**, **Bug Fixes**, **Maintenance** (toolchain, packaging, CI, housekeeping), and **Performance**. Fixes and refinements made to a feature during the same month it ships are folded into that feature's entry rather than listed again.
 
-## December 2026
-
-### Bug Fixes
-- **Tiny closed loops keep a dot** - tessellate-time polyline decimation collapsed sub-pixel closed loops to nothing, so isolated parcels vanished at deep zoom-out while sub-pixel open dashes still drew their dots; loops now collapse to a one-segment dot instead, keeping sparse areas visible at no extra vertex cost.
-- **Zoomed-out linework matches AutoCAD density** - isolated sub-pixel segments were emitted as-is and lost the GPU rasterization lottery, rendering a 926k-entity survey as sparse speckle next to AutoCAD's solid coverage; short segments are now extended to a 1px minimum along their direction (same vert count, positions only), so every entity reliably covers its pixel.
-
 ## November 2026
 
 ### New Features
