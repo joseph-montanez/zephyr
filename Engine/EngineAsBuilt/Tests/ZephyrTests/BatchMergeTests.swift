@@ -69,6 +69,53 @@ final class BatchMergeTests: XCTestCase {
                        [.triangle, .line, .triangle])
     }
 
+    /// Triangle fills, AA lines, and SDF glyphs draw through the same
+    /// triangle pipeline object, so consecutive runs merge into one draw
+    /// call. The batch keeps the first input's type; per-vertex shader
+    /// modes ride the mode runs, and the converter tags each vertex from
+    /// its own run — never from the merged batch.
+    func testTriangleAALineGlyphMergeIntoOneBatchWithModeRuns() {
+        let glyph = TessInput(
+            type: .fillRect,
+            points: [], rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0, geomWidth: 0,
+            entityIndex: 9, sortZ: 1,
+            glyphs: [GlyphQuad(
+                corners: [
+                    SDL_FPoint(x: 0, y: 10), SDL_FPoint(x: 10, y: 10),
+                    SDL_FPoint(x: 10, y: 0), SDL_FPoint(x: 0, y: 0),
+                ],
+                uv: SDL_FRect(x: 0, y: 0, w: 0.25, h: 0.25),
+                color: (255, 255, 255, 255),
+                entityIndex: 9)])
+        let result = CADVertexBufferBuilder.tessellate(
+            [fillInput(), lineInput(weight: 1.0), glyph],
+            cameraZoom: 10.0,
+            pixelScale: 1.0,
+            antiAliasLines: true,
+            hairlineQuads: true,
+            region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            mutationGen: 0)
+        // Fill (triangle) + wide AA line + glyph: one batch, first type wins.
+        XCTAssertEqual(result?.batches.count, 1)
+        XCTAssertEqual(result?.batches.first?.pipelineType, .triangle)
+        // One run per input, in order, with the input's own mode.
+        XCTAssertEqual(result?.modeRuns.map(\.mode),
+                       [.solid, .aaLine, .sdfText])
+        // Converter tags each vertex from its run: solid fill, AA line,
+        // SDF glyph — order and modes exact.
+        guard let result else { return XCTFail("tessellate") }
+        let uverts = UnifiedVertexConverter.convert(
+            result.vertices, modeRuns: result.modeRuns)
+        XCTAssertEqual(uverts.count, result.vertices.count)
+        XCTAssertTrue(uverts[0..<6].allSatisfy { $0.mode == UnifiedBatchMode.solid.rawValue })
+        XCTAssertTrue(uverts[6..<12].allSatisfy { $0.mode == UnifiedBatchMode.aaLine.rawValue })
+        XCTAssertTrue(uverts[12..<18].allSatisfy { $0.mode == UnifiedBatchMode.sdfText.rawValue })
+        XCTAssertEqual(uverts.map(\.entityIndex),
+                       [UInt32](repeating: 2, count: 6) + [UInt32](repeating: 1, count: 6) + [UInt32](repeating: 9, count: 6))
+    }
+
     /// With hairline quads (the app's rendering path), thin lines, fills,
     /// and points all share the triangle pipeline and merge into ONE draw
     /// call, preserving input order. This is the 24k-draws-to-1 collapse.

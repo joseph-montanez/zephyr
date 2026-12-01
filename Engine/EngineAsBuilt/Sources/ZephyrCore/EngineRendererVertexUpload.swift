@@ -227,7 +227,7 @@ extension EngineRenderer {
         // CADVertex values; the single GPU buffer holds 32-byte unified
         // vertices in the same order, so chunk-local batch offsets index
         // it directly.
-        let uverts = UnifiedVertexConverter.convert(result.vertices, batches: result.batches)
+        let uverts = UnifiedVertexConverter.convert(result.vertices, modeRuns: result.modeRuns)
 
         // --- Build NEW GPU buffers into locals, one chunk at a time ---
         // Copies are submitted WITH fences and transfer buffers stay alive

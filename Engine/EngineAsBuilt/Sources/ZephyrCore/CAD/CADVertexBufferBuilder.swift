@@ -126,12 +126,31 @@ public struct TessInput: Sendable {
     }
 }
 
+/// One input's worth of converted vertices: a contiguous run of the output
+/// array sharing a single uber-shader mode. Batches merge across modes
+/// (triangle fills, AA lines, SDF glyphs all draw through the same
+/// pipeline), so the converter tags modes from these runs, not from
+/// batches. Every non-empty tessellated input contributes exactly one run;
+/// runs tile `[0, vertexCount)` in input order.
+public struct ModeRun: Sendable {
+    public var firstVertex: UInt32
+    public var vertexCount: UInt32
+    public var mode: UnifiedBatchMode
+
+    public init(firstVertex: UInt32, vertexCount: UInt32, mode: UnifiedBatchMode) {
+        self.firstVertex = firstVertex
+        self.vertexCount = vertexCount
+        self.mode = mode
+    }
+}
+
 /// Sendable output of the tessellation pass. Carries both the vertex data and
 /// the region+zoom metadata so `applyVertexBuild` can write cache fields
 /// atomically at swap time.
 public struct VertexBuildResult: Sendable {
     public let vertices: [CADVertex]
     public let batches: [CADDrawBatch]
+    public let modeRuns: [ModeRun]
     public let vertexCount: Int
 
     /// The buffered region this build is valid for.
@@ -164,6 +183,7 @@ public struct VertexBuildResult: Sendable {
     public init(
         vertices: [CADVertex],
         batches: [CADDrawBatch],
+        modeRuns: [ModeRun] = [],
         vertexCount: Int,
         hatchVerts: Int = 0,
         capped: Bool = false,
@@ -177,6 +197,7 @@ public struct VertexBuildResult: Sendable {
     ) {
         self.vertices = vertices
         self.batches = batches
+        self.modeRuns = modeRuns
         self.vertexCount = vertexCount
         self.hatchVerts = hatchVerts
         self.capped = capped
@@ -340,6 +361,27 @@ public final class CADVertexBufferBuilder {
         return chunks
     }
 
+    /// Whether an input on `next` can extend a batch on `current` without a
+    /// pipeline rebind. Triangle fills, anti-aliased wide lines, and SDF
+    /// glyph quads all draw through the same triangle pipeline object (see
+    /// `drawCADChunks`), so they merge; the batch keeps the first input's
+    /// type and the converter tags modes per `ModeRun`. Every other pair —
+    /// line-list vs triangle-list topologies, point lists, and textured
+    /// image quads (one texture bind per asset) — must split.
+    internal nonisolated static func pipelinesMerge(
+        _ current: CADPipelineType, _ next: CADPipelineType
+    ) -> Bool {
+        if current == next { return true }
+        switch (current, next) {
+        case (.triangle, .aaLine), (.triangle, .glyphs),
+            (.aaLine, .triangle), (.aaLine, .glyphs),
+            (.glyphs, .triangle), (.glyphs, .aaLine):
+            return true
+        default:
+            return false
+        }
+    }
+
     public nonisolated static func tessellate(
         _ inputs: [TessInput],
         cameraZoom: Double,
@@ -392,8 +434,12 @@ public final class CADVertexBufferBuilder {
 
         var vertices: [CADVertex] = []
         vertices.reserveCapacity(estimatedVertices)
-        
+
         var batches: [CADDrawBatch] = []
+        // One run per non-empty input, in input order; the converter tags
+        // uber-shader modes from these (batches merge across modes).
+        var modeRuns: [ModeRun] = []
+        modeRuns.reserveCapacity(inputs.count)
         var hatchVerts = 0
         let safeZoom = max(Float(cameraZoom), 0.000001)
         let safePixelScale = max(pixelScale, 0.000001)
@@ -1139,11 +1185,26 @@ public final class CADVertexBufferBuilder {
             // Line weight is baked per-vertex (world width + AA falloff in
             // the vertex UVs) and never read from the batch at draw time, so
             // it must not split batches: runs of the same pipeline merge
-            // across weight changes. Only the pipeline and — for textured
-            // image quads — the image asset may start a new batch.
-            // Consecutive quads of the same image merge into one draw.
+            // across weight changes. Triangle fills, AA lines, and SDF glyphs
+            // all draw through the same triangle pipeline, so they merge too;
+            // per-vertex modes come from `modeRuns`, not the batch. The batch
+            // keeps the first input's pipeline; textured image quads (bound
+            // per-asset) still split on the image asset.
+            let runMode: UnifiedBatchMode
+            switch pipeType {
+            case .triangle, .line, .point, .textured:
+                runMode = .solid
+            case .aaLine:
+                runMode = .aaLine
+            case .glyphs:
+                runMode = .sdfText
+            }
+            modeRuns.append(ModeRun(
+                firstVertex: firstVtx,
+                vertexCount: vtxCount,
+                mode: runMode))
             if !batches.isEmpty
-                && batches.last!.pipelineType == pipeType
+                && Self.pipelinesMerge(batches.last!.pipelineType, pipeType)
                 && batches.last!.imageName == batchImageName
             {
                 batches[batches.count - 1].vertexCount += vtxCount
@@ -1162,9 +1223,22 @@ public final class CADVertexBufferBuilder {
             print("[CADVertex] vertex budget exceeded (\(vertices.count) verts) — dropping \(cappedInputs) inputs; zoom in to recover full detail")
         }
 
+        // Mode runs must tile the vertex array exactly: the converter walks
+        // runs, not batches, so a gap or overlap would drop or double-tag
+        // vertices. Debug-only; release pays nothing.
+        assert({
+            var cursor: UInt32 = 0
+            for run in modeRuns {
+                guard run.vertexCount > 0, run.firstVertex == cursor else { return false }
+                cursor &+= run.vertexCount
+            }
+            return cursor == UInt32(vertices.count)
+        }(), "mode runs must tile [0, vertexCount) in input order")
+
         return VertexBuildResult(
             vertices: vertices,
             batches: batches,
+            modeRuns: modeRuns,
             vertexCount: vertices.count,
             hatchVerts: hatchVerts,
             capped: cappedInputs > 0,

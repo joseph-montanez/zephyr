@@ -73,13 +73,13 @@ final class UnifiedConverterTests: XCTestCase {
         let line = [legacyVertex(x: 5, y: 5, r: 0, g: 1, b: 0, a: 1),
                     legacyVertex(x: 9, y: 9, r: 0, g: 1, b: 0, a: 1)]
         let vertices = tri + line
-        let batches = [
-            CADDrawBatch(pipelineType: .triangle, firstVertex: 0, vertexCount: 3),
-            CADDrawBatch(pipelineType: .line, firstVertex: 3, vertexCount: 2),
+        let runs = [
+            ModeRun(firstVertex: 0, vertexCount: 3, mode: .solid),
+            ModeRun(firstVertex: 3, vertexCount: 2, mode: .solid),
         ]
         // Position-preserving: every tessellated vertex converts in place,
         // so chunk-local batch offsets index the unified array directly.
-        let uverts = UnifiedVertexConverter.convert(vertices, batches: batches)
+        let uverts = UnifiedVertexConverter.convert(vertices, modeRuns: runs)
         XCTAssertEqual(uverts.count, 5)
         XCTAssertEqual(uverts[2].x, 0)
         XCTAssertEqual(uverts[2].y, 1)
@@ -87,22 +87,22 @@ final class UnifiedConverterTests: XCTestCase {
         XCTAssertTrue(uverts.allSatisfy { $0.mode == UnifiedBatchMode.solid.rawValue })
     }
 
-    func testConverterTagsAALineBatchesWithMode2() {
+    func testConverterTagsAALineRunsWithMode2() {
         // AA quads keep the tessellator's (coreHalf, signedDist) uv pair;
         // the converter must tag them aaLine so the uber-shader applies
         // the analytical coverage formula instead of solid fill.
         let quad = (0..<6).map { i in
             CADVertex(x: Float(i), y: 0, r: 1, g: 1, b: 1, a: 1, u: 0.5, v: Float(i) - 2.5)
         }
-        let batches = [CADDrawBatch(pipelineType: .aaLine, firstVertex: 0, vertexCount: 6)]
-        let uverts = UnifiedVertexConverter.convert(quad, batches: batches)
+        let runs = [ModeRun(firstVertex: 0, vertexCount: 6, mode: .aaLine)]
+        let uverts = UnifiedVertexConverter.convert(quad, modeRuns: runs)
         XCTAssertEqual(uverts.count, 6)
         XCTAssertTrue(uverts.allSatisfy { $0.mode == UnifiedBatchMode.aaLine.rawValue })
         XCTAssertEqual(uverts[0].u, 0.5)
         XCTAssertEqual(uverts[0].v, -2.5)
     }
 
-    func testConverterOrdersMixedBatchesAndTags() {
+    func testConverterOrdersMixedRunsAndTags() {
         let fill = [CADVertex(x: 0, y: 0, r: 1, g: 0, b: 0, a: 1),
                     CADVertex(x: 1, y: 0, r: 1, g: 0, b: 0, a: 1),
                     CADVertex(x: 0, y: 1, r: 1, g: 0, b: 0, a: 1)]
@@ -110,12 +110,12 @@ final class UnifiedConverterTests: XCTestCase {
                     CADVertex(x: 9, y: 9, r: 0, g: 1, b: 0, a: 1)]
         let aa = (0..<6).map { CADVertex(x: 2, y: Float($0), r: 0, g: 0, b: 1, a: 0.5, u: 1.0, v: 0.0) }
         let vertices = fill + line + aa
-        let batches = [
-            CADDrawBatch(pipelineType: .triangle, firstVertex: 0, vertexCount: 3),
-            CADDrawBatch(pipelineType: .line, firstVertex: 3, vertexCount: 2),
-            CADDrawBatch(pipelineType: .aaLine, firstVertex: 5, vertexCount: 6),
+        let runs = [
+            ModeRun(firstVertex: 0, vertexCount: 3, mode: .solid),
+            ModeRun(firstVertex: 3, vertexCount: 2, mode: .solid),
+            ModeRun(firstVertex: 5, vertexCount: 6, mode: .aaLine),
         ]
-        let uverts = UnifiedVertexConverter.convert(vertices, batches: batches)
+        let uverts = UnifiedVertexConverter.convert(vertices, modeRuns: runs)
         XCTAssertEqual(uverts.count, 11)
         XCTAssertTrue(uverts.prefix(3).allSatisfy { $0.mode == UnifiedBatchMode.solid.rawValue })
         XCTAssertTrue(uverts[3..<5].allSatisfy { $0.mode == UnifiedBatchMode.solid.rawValue })
@@ -123,6 +123,18 @@ final class UnifiedConverterTests: XCTestCase {
         // Order preserved end to end.
         XCTAssertEqual(uverts[4].x, 9)
         XCTAssertEqual(uverts[5].x, 2)
+    }
+
+    func testConverterSkipsEmptyAndOutOfRangeRuns() {
+        let one = [legacyVertex(x: 1, y: 2, r: 1, g: 1, b: 1, a: 1)]
+        let runs = [
+            ModeRun(firstVertex: 0, vertexCount: 0, mode: .aaLine),
+            ModeRun(firstVertex: 0, vertexCount: 1, mode: .sdfText),
+            ModeRun(firstVertex: 99, vertexCount: 4, mode: .solid),
+        ]
+        let uverts = UnifiedVertexConverter.convert(one, modeRuns: runs)
+        XCTAssertEqual(uverts.count, 1)
+        XCTAssertEqual(uverts[0].mode, UnifiedBatchMode.sdfText.rawValue)
     }
 }
 

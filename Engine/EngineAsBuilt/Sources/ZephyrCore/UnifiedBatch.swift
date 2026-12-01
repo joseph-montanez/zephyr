@@ -429,27 +429,23 @@ public final class UnifiedAtlas {
 
 public enum UnifiedVertexConverter {
     /// Convert a tessellated vertex array to the unified GPU layout,
-    /// preserving order. `batches` locate each vertex run for mode
-    /// tagging; out-of-range batches are skipped defensively.
+    /// preserving order. `modeRuns` locate each input's vertex run for mode
+    /// tagging; out-of-range or empty runs are skipped defensively.
+    /// Batches are not consulted: merged triangle batches span runs of
+    /// several modes, and only the runs know the per-vertex mode.
     public static func convert(
         _ vertices: [CADVertex],
-        batches: [CADDrawBatch]
+        modeRuns: [ModeRun]
     ) -> [UnifiedCADVertex] {
         var out: [UnifiedCADVertex] = []
         out.reserveCapacity(vertices.count)
-        for batch in batches {
-            let mode: UnifiedBatchMode
-            switch batch.pipelineType {
-            case .triangle, .line, .point, .textured: mode = .solid
-            case .aaLine: mode = .aaLine
-            case .glyphs: mode = .sdfText
-            }
-            let count = Int(batch.vertexCount)
+        for run in modeRuns {
+            let count = Int(run.vertexCount)
             guard count > 0 else { continue }
-            let start = Int(batch.firstVertex)
+            let start = Int(run.firstVertex)
             guard start >= 0, start + count <= vertices.count else { continue }
             for i in 0..<count {
-                out.append(UnifiedCADVertex(converting: vertices[start + i], mode: mode))
+                out.append(UnifiedCADVertex(converting: vertices[start + i], mode: run.mode))
             }
         }
         return out

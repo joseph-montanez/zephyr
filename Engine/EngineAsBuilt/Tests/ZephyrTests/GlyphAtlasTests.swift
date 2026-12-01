@@ -188,18 +188,25 @@ final class GlyphTessellationTests: XCTestCase {
             hairlineQuads: false,
             region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
             mutationGen: 0)
-        XCTAssertEqual(result?.batches.map(\.pipelineType), [.triangle, .glyphs, .line])
+        // Fill and glyph merge (same triangle pipeline); the plain-line run
+        // still splits. Draw order is unchanged — the mode runs, not the
+        // batches, carry the per-vertex shader mode.
+        XCTAssertEqual(result?.batches.map(\.pipelineType), [.triangle, .line])
+        XCTAssertEqual(result?.modeRuns.map(\.mode), [.solid, .sdfText, .solid])
+        // Entity order preserved end to end: fill, glyph, line.
+        XCTAssertEqual(result?.vertices.map(\.entityIndex),
+                       [UInt32](repeating: 2, count: 6) + [UInt32](repeating: 9, count: 6) + [UInt32](repeating: 3, count: 2))
     }
 
     func testGlyphConverterTagsMode1() {
         let q = glyphQuad(x: 0, y: 0, w: 10, h: 10)
-        let batches = [CADDrawBatch(pipelineType: .glyphs, firstVertex: 0, vertexCount: 6)]
+        let runs = [ModeRun(firstVertex: 0, vertexCount: 6, mode: .sdfText)]
         let legacy = (0..<6).map { i in
             CADVertex(x: Float(i), y: 0, r: 1, g: 1, b: 1, a: 1,
                       u: [0.0, 0.25, 0.25, 0.0, 0.25, 0.0][i],
                       v: [0.0, 0.0, 0.25, 0.0, 0.25, 0.25][i])
         }
-        let uverts = UnifiedVertexConverter.convert(legacy, batches: batches)
+        let uverts = UnifiedVertexConverter.convert(legacy, modeRuns: runs)
         XCTAssertEqual(uverts.count, 6)
         XCTAssertTrue(uverts.allSatisfy { $0.mode == UnifiedBatchMode.sdfText.rawValue })
         XCTAssertEqual(uverts[2].u, 0.25, accuracy: 1e-6)

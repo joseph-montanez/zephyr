@@ -1,12 +1,11 @@
 inputs: 70
 vertexCount: 564
 vertexArrayCount: 564
-batchCount: 2
+batchCount: 1
 mutationGen: 7
 region: -10.0,-10.0,200.0,200.0
 zoom: 2.5
 pipeline: aaLine batches=1
-pipeline: triangle batches=1
 entityIndex: 1 vertices=24
 entityIndex: 2 vertices=6
 entityIndex: 3 vertices=6
@@ -78,4 +77,4 @@ entityIndex: 117 vertices=6
 entityIndex: 118 vertices=6
 entityIndex: 119 vertices=6
 verticesHash: cfeaace26074c69a
-DIGEST: e34db172b393b578
+DIGEST: 180a0376d5e22b73
