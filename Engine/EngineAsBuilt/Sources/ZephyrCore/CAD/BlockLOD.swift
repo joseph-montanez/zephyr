@@ -156,9 +156,11 @@ public enum BlockLOD: Sendable {
     /// Open inputs always keep their endpoints (a sub-pixel dash still
     /// draws its dot, so dashed lines can never vanish). Closed inputs
     /// (`first == last`, which `tessellatedPoints()` guarantees for closed
-    /// paths) collapse to nothing when fewer than 3 distinct vertices
-    /// survive — this also swallows the zero-length closing segment that
-    /// would otherwise feed degenerate quads.
+    /// paths) collapse to a one-segment dot when fewer than 3 distinct
+    /// vertices survive — an isolated sub-pixel loop stays visible exactly
+    /// like a sub-pixel dash, since no overlapping line covers its pixel.
+    /// This also swallows the zero-length closing segment that would
+    /// otherwise feed degenerate quads.
     public static func decimatedPolyline(
         _ points: [SDL_FPoint],
         pixelsPerUnit: Double,
@@ -196,9 +198,12 @@ public enum BlockLOD: Sendable {
             }
         }
         // `first` is duplicated at the end: fewer than 4 entries means
-        // fewer than 3 distinct vertices. Drop only when the whole loop
-        // is sub-pixel — a larger collapsed needle still draws (and has
-        // no zero-length segment after the merge above).
+        // fewer than 3 distinct vertices. Collapse to a one-segment dot
+        // only when the whole loop is sub-pixel — a larger collapsed
+        // needle still draws (and has no zero-length segment after the
+        // merge above). The dot keeps an isolated loop visible exactly
+        // like a sub-pixel open dash; dense loops still shrink from N
+        // verts to one tiny segment.
         if kept.count < 4 {
             var mnx = kept[0].x, mxx = kept[0].x
             var mny = kept[0].y, mxy = kept[0].y
@@ -209,7 +214,12 @@ public enum BlockLOD: Sendable {
                 if p.y > mxy { mxy = p.y }
             }
             let diag = hypot(Double(mxx - mnx), Double(mxy - mny))
-            if diag * pixelsPerUnit < 1.0 { return [] }
+            if diag * pixelsPerUnit < 1.0 {
+                for p in points where p.x != first.x || p.y != first.y {
+                    return [first, p]
+                }
+                return []
+            }
         }
         return kept
     }
