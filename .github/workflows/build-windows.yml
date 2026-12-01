@@ -564,13 +564,13 @@ jobs:
             # Wrap DXC in vcvarsall.bat context so ARM64 VC++ runtime DLLs are on PATH
             # (Error 0x8007007e == ERROR_MOD_NOT_FOUND when run outside vcvars on ARM64)
             $dxcLines = @(
-              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad.vert.dxil`"   `"$shaderDir\cad.vert.hlsl`"",
-              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad.frag.dxil`"   `"$shaderDir\cad.frag.hlsl`"",
-              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_aa.frag.dxil`" `"$shaderDir\cad_aa.frag.hlsl`"",
-              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\imgui.vert.dxil`"  `"$shaderDir\imgui.vert.hlsl`"",
-              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\imgui.frag.dxil`"  `"$shaderDir\imgui.frag.hlsl`"",
-              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad_id.vert.dxil`" `"$shaderDir\cad_id.vert.hlsl`"",
-              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_id.frag.dxil`" `"$shaderDir\cad_id.frag.hlsl`""
+              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad_unified.vert.dxil`" `"$shaderDir\cad_unified.vert.hlsl`"",
+              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_unified.frag.dxil`" `"$shaderDir\cad_unified.frag.hlsl`"",
+              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad_unified_id.vert.dxil`" `"$shaderDir\cad_unified_id.vert.hlsl`"",
+              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_unified_id.frag.dxil`" `"$shaderDir\cad_unified_id.frag.hlsl`"",
+              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_unified_textured.frag.dxil`" `"$shaderDir\cad_unified_textured.frag.hlsl`"",
+              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\imgui.vert.dxil`" `"$shaderDir\imgui.vert.hlsl`"",
+              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\imgui.frag.dxil`" `"$shaderDir\imgui.frag.hlsl`""
             )
 
             $cmdScriptPath = "$env:TEMP\compile-shaders-${{ matrix.arch }}.cmd"
