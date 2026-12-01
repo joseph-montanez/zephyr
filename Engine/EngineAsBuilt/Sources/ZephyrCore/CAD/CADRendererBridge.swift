@@ -2533,6 +2533,16 @@ public final class CADRendererBridge {
         var newEntityIndexToHandle: [UInt32: UUID] = [:]
         var newHandleToEntityIndex: [UUID: UInt32] = [:]
         var nextEntityIndex: UInt32 = 1
+        // Per-regen text-route census: where every text sprite spec landed
+        // (glyph quads, far-zoom solid, sprite fallback by cause). Printed
+        // once below as the `[CADBridge] textRoutes` line; the Issue 3
+        // decision reads the fallback buckets off that line.
+        var textSpriteTotal = 0
+        var solidifiedTexts = 0
+        var clippedTexts = 0
+        var noGlyphPathTexts = 0
+        var atlasOverflowSprites = 0
+        var glyphFallbacks: [EngineTextManager.GlyphFallbackReason: Int] = [:]
 
         // Add new primitives
         for (entityIdx, res) in results.enumerated() {
@@ -2611,6 +2621,7 @@ public final class CADRendererBridge {
                 }
             }
             for ts in res.textSprites {
+                textSpriteTotal += 1
                 // Far-zoom TTF solid block: measured with exact TTF
                 // metrics on the main actor (see solidTextCorners);
                 // computeSpecs deliberately lets TTF-routed text
@@ -2633,6 +2644,7 @@ public final class CADRendererBridge {
                     // entity's sole geometry at far zoom: register it so
                     // per-entity update/removal paths can find it.
                     entityPrimitiveMap[res.handle, default: []].append(blockID)
+                    solidifiedTexts += 1
                     continue
                 }
                 if glyphPathReady {
@@ -2674,7 +2686,8 @@ public final class CADRendererBridge {
                             sortZ: laidOut.sortZ,
                             glyphs: laidOut.quads))
                         continue
-                    case .fallback:
+                    case .fallback(let reason):
+                        glyphFallbacks[reason, default: 0] += 1
                         break
                     case .overflow:
                         if !glyphResetUsed {
@@ -2685,6 +2698,9 @@ public final class CADRendererBridge {
                             atlas.resetForCurrentBuild()
                             atlas.bumpGeneration()
                             engine.renderer.invalidateAllBuiltState()
+                            // Drop this attempt's miss census: the replay
+                            // re-runs every entity and only its outcomes count.
+                            _ = engine.textManager.takeGlyphMissLog()
                             return applySpecs(
                                 results,
                                 into: geometryManager,
@@ -2696,8 +2712,13 @@ public final class CADRendererBridge {
                                 curveLODContext: curveLODContext,
                                 glyphResetUsed: true)
                         }
+                        atlasOverflowSprites += 1
                         break
                     }
+                } else if res.clipPolygon != nil {
+                    clippedTexts += 1
+                } else {
+                    noGlyphPathTexts += 1
                 }
                 renderSprites(ts)
             }
@@ -2818,6 +2839,21 @@ public final class CADRendererBridge {
         }
         if !glyphTessInputs.isEmpty {
             print("[CADBridge] \(glyphTessInputs.count) text entit(ies) in GPU pass (draw-ordered SDF quads)")
+        }
+        if textSpriteTotal > 0 {
+            let fallbackBits = EngineTextManager.GlyphFallbackReason.allCases.compactMap { reason in
+                glyphFallbacks[reason].map { "\(reason.rawValue)=\($0)" }
+            }.joined(separator: " ")
+            print("[CADBridge] textRoutes total=\(textSpriteTotal) glyph=\(glyphTessInputs.count) solid=\(solidifiedTexts) clipped=\(clippedTexts) noPath=\(noGlyphPathTexts) overflow=\(atlasOverflowSprites) fallback={\(fallbackBits)}")
+            let misses = engine.textManager.takeGlyphMissLog()
+                .sorted { $0.count > $1.count }
+            if !misses.isEmpty {
+                let top = misses.prefix(12).map { entry in
+                    let name = (entry.font as NSString).lastPathComponent
+                    return "\(name):U+\(String(entry.codepoint, radix: 16, uppercase: true))=\(entry.count)"
+                }.joined(separator: " ")
+                print("[CADBridge] glyphMisses \(top)")
+            }
         }
         imageAssetsForGPU = imageStore
 

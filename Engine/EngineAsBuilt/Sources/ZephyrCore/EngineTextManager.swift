@@ -93,8 +93,31 @@ public final class EngineTextManager {
     }
 
     private var cadFontMetricsCache: [UInt: CADFontMetrics] = [:]
-    
+
+    /// SDF rasterization misses since the last take: (font path, codepoint,
+    /// miss count), capped at `glyphMissCap` distinct entries. Read once
+    /// per regen by the bridge (`takeGlyphMissLog`) for the
+    /// `[CADBridge] glyphMisses` census line.
+    private(set) var glyphMissLog: [(font: String, codepoint: UInt32, count: Int)] = []
+    private static let glyphMissCap = 256
+
     public init() {}
+
+    /// Take and clear the glyph-miss census (bridge calls once per regen).
+    func takeGlyphMissLog() -> [(font: String, codepoint: UInt32, count: Int)] {
+        let log = glyphMissLog
+        glyphMissLog.removeAll(keepingCapacity: true)
+        return log
+    }
+
+    func recordGlyphMiss(fontPath: String, codepoint: UInt32) {
+        if let i = glyphMissLog.firstIndex(where: { $0.font == fontPath && $0.codepoint == codepoint }) {
+            glyphMissLog[i].count += 1
+            return
+        }
+        guard glyphMissLog.count < Self.glyphMissCap else { return }
+        glyphMissLog.append((font: fontPath, codepoint: codepoint, count: 1))
+    }
     
     // MARK: - TTF/Font Management
 

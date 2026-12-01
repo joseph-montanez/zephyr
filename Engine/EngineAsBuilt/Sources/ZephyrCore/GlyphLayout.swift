@@ -145,7 +145,9 @@ extension EngineTextManager {
     /// white+alpha layout, extracts R8, measures the ink bbox (pads) and
     /// reads SDF bearings/advance. Returns nil on any failure (caller
     /// falls back to sprites); blank glyphs (space) yield zero-size bytes
-    /// with a valid advance.
+    /// with a valid advance — including blank surfaces whose layout fails
+    /// the white check (SDF clears to non-white): with no ink there is
+    /// nothing to extract, so the layout is irrelevant.
     private func rasterizeSDFGlyph(font: OpaquePointer, codepoint: UInt32) -> GlyphBits? {
         var minX: Int32 = 0, maxX: Int32 = 0, minY: Int32 = 0, maxY: Int32 = 0, advance: Int32 = 0
         guard TTF_GetGlyphMetrics(font, codepoint, &minX, &maxX, &minY, &maxY, &advance),
@@ -164,16 +166,17 @@ extension EngineTextManager {
         let pitch = Int(surf.pointee.pitch)
         guard w > 0, h > 0, pitch >= w * 4, surf.pointee.pixels != nil else { return nil }
         let px = surf.pointee.pixels!.bindMemory(to: UInt8.self, capacity: h * pitch)
-        // Validate white+alpha and locate the ink bbox in one scan.
+        // Validate white+alpha and locate the ink bbox in one scan. The
+        // white check is deferred past the blank test: a blank surface
+        // carries no ink to extract, so its layout cannot matter.
         var x0 = w, y0 = h, x1 = -1, y1 = -1
+        var nonWhite = false
         var bytes = [UInt8](repeating: 0, count: w * h)
         for y in 0..<h {
             for x in 0..<w {
                 let base = y * pitch + x * 4
-                // Fail closed: any non-white color channel means the
-                // surface layout is not what the R8 extractor assumes.
-                guard px[base] == 255, px[base + 1] == 255, px[base + 2] == 255 else {
-                    return nil
+                if px[base] != 255 || px[base + 1] != 255 || px[base + 2] != 255 {
+                    nonWhite = true
                 }
                 let v = px[base + 3]
                 bytes[y * w + x] = v
@@ -186,12 +189,15 @@ extension EngineTextManager {
             }
         }
         guard x1 >= x0 else {
-            // Fully blank (space-like): advance-only.
+            // Fully blank (space-like): advance-only, whatever the clear color.
             return GlyphBits(
                 bytes: [], w: 0, h: 0,
                 padL: 0, padT: 0, padR: 0, padB: 0,
                 minX: Int(minX), maxY: Int(maxY), advance: Int(advance))
         }
+        // Fail closed: ink with non-white color channels means the surface
+        // layout is not what the R8 extractor assumes.
+        guard !nonWhite else { return nil }
         return GlyphBits(
             bytes: bytes, w: w, h: h,
             padL: x0, padT: y0, padR: w - (x1 + 1), padB: h - (y1 + 1),
@@ -220,8 +226,22 @@ extension EngineTextManager {
 
     enum GlyphLayoutOutcome {
         case quads(GlyphLayoutResult)
-        case fallback
+        case fallback(GlyphFallbackReason)
         case overflow
+    }
+
+    /// Why one text entity stayed on whole-string sprite rasterization.
+    /// Carried by `GlyphLayoutOutcome.fallback` so regen logs can attribute
+    /// the sprite population per cause (see the `[CADBridge] textRoutes`
+    /// line). Raw values are the log tokens; do not renumber casually.
+    enum GlyphFallbackReason: String, Sendable, CaseIterable {
+        case notTrueType = "not-ttf"
+        case sdfFontOpen = "sdf-open"
+        case degenerateScale = "bad-scale"
+        case unsupportedScript = "script"
+        case runFontOpen = "run-sdf-open"
+        case missingMetrics = "metrics"
+        case rasterizeFailed = "rasterize"
     }
 
     /// Per-codepoint canonical metrics, cached per font path.
@@ -331,14 +351,14 @@ extension EngineTextManager {
         // TTF path only: a failed open covers non-TrueType files.
         let lowerPath = spec.fontPath.lowercased()
         guard lowerPath.hasSuffix(".ttf") || lowerPath.hasSuffix(".otf") || lowerPath.hasSuffix(".ttc") else {
-            return .fallback
+            return .fallback(.notTrueType)
         }
-        guard let base = canonicalSDFFont(path: spec.fontPath) else { return .fallback }
+        guard let base = canonicalSDFFont(path: spec.fontPath) else { return .fallback(.sdfFontOpen) }
 
         // World scale is self-consistent: entity height over the canonical
         // cap height. No layout-font pixels anywhere on this path.
         let wpp = spec.height / base.capHeightPx
-        guard wpp.isFinite, wpp > 0 else { return .fallback }
+        guard wpp.isFinite, wpp > 0 else { return .fallback(.degenerateScale) }
         var horizontalWpp = wpp * max(spec.widthFactor, 1e-9)
         let maxWidthCanon = spec.maxWidth.map { $0 / horizontalWpp }
 
@@ -368,7 +388,7 @@ extension EngineTextManager {
 
         // Script gate over the laid-out glyphs (covers formatted runs too).
         for line in lines {
-            guard Self.supportsGlyphPath(line.text) else { return .fallback }
+            guard Self.supportsGlyphPath(line.text) else { return .fallback(.unsupportedScript) }
         }
 
         // Per-line canonical widths for fit/align/masks.
@@ -439,14 +459,17 @@ extension EngineTextManager {
                 let runPath = (run.bold || run.italic)
                     ? styledFontPath(basePath: spec.fontPath, bold: run.bold, italic: run.italic)
                     : spec.fontPath
-                guard let runInfo = canonicalSDFFont(path: runPath) else { return .fallback }
+                guard let runInfo = canonicalSDFFont(path: runPath) else { return .fallback(.runFontOpen) }
                 let fakeBold = run.bold && runPath == spec.fontPath
                 var prev: UInt32? = nil
                 for scalar in run.text.unicodeScalars {
                     let cp = scalar.value
                     guard let m = canonicalMetrics(
                         font: runInfo.sdfFont, fontPath: runPath, codepoint: cp)
-                    else { return .fallback }
+                    else {
+                        recordGlyphMiss(fontPath: runPath, codepoint: cp)
+                        return .fallback(.missingMetrics)
+                    }
                     let kern = prev.map { canonicalKerning(font: runInfo.sdfFont, prev: $0, ch: cp) } ?? 0
                     prev = cp
                     let key = GlyphCacheKey(fontPath: runPath, codepoint: cp)
@@ -458,7 +481,8 @@ extension EngineTextManager {
                         continue
                     }
                     guard let bits = rasterizeSDFGlyph(font: runInfo.sdfFont, codepoint: cp) else {
-                        return .fallback
+                        recordGlyphMiss(fontPath: runPath, codepoint: cp)
+                        return .fallback(.rasterizeFailed)
                     }
                     if bits.bytes.isEmpty {
                         slots.append(CharSlot(

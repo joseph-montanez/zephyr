@@ -257,6 +257,40 @@ final class GlyphMergeTests: XCTestCase {
 
 @MainActor
 final class GlyphLayoutTests: XCTestCase {
+    /// Spaces must not sink the whole entity to sprites: this repo's
+    /// arial.ttf renders space as a non-white blank SDF surface, which the
+    /// old fail-closed scan rejected (see the `glyphMisses …:U+20` census on
+    /// Vivienda Unifamiliar 2). Blank means advance-only, whatever the
+    /// clear color; the other seven glyphs still pack as quads.
+    func testSpaceInTextKeepsGlyphPath() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        let outcome = tm.layoutGlyphQuads(
+            spec: spec(text: "Hi There", fontPath: url.path),
+            entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .quads(let laid) = outcome else {
+            XCTFail("space must not force fallback, got \(outcome)"); return
+        }
+        XCTAssertEqual(laid.quads.count, 7)
+        XCTAssertTrue(tm.takeGlyphMissLog().isEmpty)
+    }
+
+    func testGlyphMissLogCountsTakesAndClears() {
+        let tm = EngineTextManager()
+        tm.recordGlyphMiss(fontPath: "a.ttf", codepoint: 65)
+        tm.recordGlyphMiss(fontPath: "a.ttf", codepoint: 65)
+        tm.recordGlyphMiss(fontPath: "b.ttf", codepoint: 66)
+        XCTAssertEqual(tm.glyphMissLog.count, 2)
+        let taken = tm.takeGlyphMissLog()
+        XCTAssertEqual(taken.count, 2)
+        XCTAssertTrue(taken.contains { $0.font == "a.ttf" && $0.codepoint == 65 && $0.count == 2 })
+        XCTAssertTrue(tm.glyphMissLog.isEmpty)
+        XCTAssertTrue(tm.takeGlyphMissLog().isEmpty)
+    }
+
     private func arialURL() throws -> URL {
         let thisFile = URL(fileURLWithPath: #filePath)
         let root = thisFile
@@ -340,9 +374,10 @@ final class GlyphLayoutTests: XCTestCase {
             spec: spec(text: "مرحبا", fontPath: url.path),
             entityIndex: 7, atlas: atlas,
             renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
-        guard case .fallback = outcome else {
+        guard case .fallback(let reason) = outcome else {
             XCTFail("expected fallback, got \(outcome)"); return
         }
+        XCTAssertEqual(reason, .unsupportedScript)
         XCTAssertEqual(atlas.packedGlyphCount, 0)
     }
 
@@ -354,9 +389,10 @@ final class GlyphLayoutTests: XCTestCase {
             spec: spec(text: "Hi", fontPath: "C:\\nonexistent\\x.ttf"),
             entityIndex: 7, atlas: atlas,
             renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
-        guard case .fallback = outcome else {
+        guard case .fallback(let reason) = outcome else {
             XCTFail("expected fallback"); return
         }
+        XCTAssertEqual(reason, .sdfFontOpen)
     }
 
     // MARK: Measure-only solid block (far-zoom TTF LOD)
