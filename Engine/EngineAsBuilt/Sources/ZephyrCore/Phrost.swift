@@ -48,11 +48,6 @@ public final class Sprite: @unchecked Sendable {
     public var clipBasePosition: (Double, Double)? = nil
     public var worldQuad: [Vector3]? = nil
     public var worldQuadBasePosition: (Double, Double)? = nil
-    /// CAD TTF text may use a lightweight outline while the camera is panning.
-    /// This avoids a visible phase difference between ImGui texture quads and
-    /// CAD geometry rendered through the GPU camera matrix.
-    public var useBoundsWhilePanning: Bool
-
     init(
         id: SpriteID,
         position: (Double, Double, Double),
@@ -66,8 +61,7 @@ public final class Sprite: @unchecked Sendable {
         ownsTexture: Bool = false,
         text: String? = nil,
         font: OpaquePointer? = nil,
-        sourceRect: SDL_FRect? = nil,
-        useBoundsWhilePanning: Bool = false
+        sourceRect: SDL_FRect? = nil
     ) {
         self.id = id
         self.position = position
@@ -87,7 +81,6 @@ public final class Sprite: @unchecked Sendable {
         self.text = text
         self.font = font
         self.sourceRect = sourceRect
-        self.useBoundsWhilePanning = useBoundsWhilePanning
     }
 }
 
@@ -346,8 +339,6 @@ public final class RenderPrimitive: @unchecked Sendable {
     /// Uses the live CAD viewport clear color verbatim. Background masks must
     /// bypass display-palette contrast adjustment or they become visible.
     public var usesViewportBackgroundColor: Bool = false
-    /// Render only while the camera is actively panning.
-    public var isPanProxy: Bool = false
     /// Entity index (0-based, dense). 0 = no entity (default). Set during applySpecs
     /// so the vertex buffer builder can propagate it to each CADVertex.
     public var entityIndex: UInt32 = 0
@@ -465,7 +456,6 @@ public final class RenderPrimitive: @unchecked Sendable {
             entityIndex: entityIndex,
             isHatchLine: isHatchLine,
             hatchSpacing: hatchSpacing,
-            isPanProxy: isPanProxy,
             gradientData: gradientData,
             pointStyle: pointStyle,
             pointSize: pointSize,

@@ -193,8 +193,6 @@ public struct CADDrawBatch: Sendable {
     
     /// The total number of vertices to consume in this draw call.
     public var vertexCount: UInt32
-    /// Drawn only while the camera is actively panning.
-    public var isPanProxy: Bool
     /// Line weight in mm for this batch (informational only; widths are
     /// baked per-vertex, so runs merge across weight changes).
     public var lineWeight: Double
@@ -219,7 +217,6 @@ public struct CADDrawBatch: Sendable {
         pipelineType: CADPipelineType,
         firstVertex: UInt32,
         vertexCount: UInt32,
-        isPanProxy: Bool = false,
         lineWeight: Double = 0.0,
         imageName: String? = nil,
         entityIndex: UInt32 = 0
@@ -227,7 +224,6 @@ public struct CADDrawBatch: Sendable {
         self.pipelineType = pipelineType
         self.firstVertex = firstVertex
         self.vertexCount = vertexCount
-        self.isPanProxy = isPanProxy
         self.lineWeight = lineWeight
         self.imageName = imageName
         self.entityIndex = entityIndex

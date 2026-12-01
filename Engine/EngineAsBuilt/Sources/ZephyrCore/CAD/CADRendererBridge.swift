@@ -2772,12 +2772,11 @@ public final class CADRendererBridge {
                     color: spriteColor,
                     texture: texture
                 )
-                // Suppress textured quad during camera pan (like TTF fonts);
-                // bounding box is drawn by the CAD selection highlight.
+                // Record the world quad so the sprite tracks the entity
+                // through moves and pans.
                 if let sprite = spriteManager.getSprite(for: spriteID) {
                     sprite.ownsTexture = true
                     sprite.textureIsRefCounted = true
-                    sprite.useBoundsWhilePanning = true
                     let q0 = Vector3(
                         x: geometryManager.renderOrigin.worldX(imgSpec.c0.x),
                         y: geometryManager.renderOrigin.worldY(imgSpec.c0.y), z: imgSpec.z)

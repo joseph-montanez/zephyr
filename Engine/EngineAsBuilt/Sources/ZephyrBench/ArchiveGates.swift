@@ -189,7 +189,6 @@ extension Cases {
                 entityIndex: UInt32(index + 1),
                 isHatchLine: index % 7 == 0,
                 hatchSpacing: index % 7 == 0 ? 1.5 : 0.0,
-                isPanProxy: index % 11 == 0,
                 gradientData: nil))
         }
 
@@ -206,7 +205,6 @@ extension Cases {
                 entityIndex: UInt32(index + 100),
                 isHatchLine: false,
                 hatchSpacing: 0.0,
-                isPanProxy: false,
                 gradientData: nil))
         }
 

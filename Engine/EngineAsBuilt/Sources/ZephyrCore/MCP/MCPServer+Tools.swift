@@ -659,7 +659,7 @@ extension MCPServer {
                 wx: Double(v.x), wy: Double(v.y),
                 scale: scale, ox: ox, oy: oy)
         }
-        for batch in result.batches where !batch.isPanProxy {
+        for batch in result.batches {
             let start = Int(batch.firstVertex)
             let end = min(start + Int(batch.vertexCount), result.vertices.count)
             guard start < end else { continue }

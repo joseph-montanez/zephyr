@@ -145,21 +145,4 @@ final class BatchMergeTests: XCTestCase {
         XCTAssertEqual(result?.batches.first?.pipelineType, .line)
     }
 
-    /// Pan-proxy runs stay isolated from normal runs of the same pipeline.
-    func testPanProxyStaysIsolated() {
-        let proxy = TessInput(
-            type: .line,
-            points: [SDL_FPoint(x: 0, y: 0), SDL_FPoint(x: 10, y: 0)],
-            rects: [],
-            corners: [],
-            color: (255, 255, 255, 255),
-            lineWeight: 0.5,
-            geomWidth: 0.0,
-            entityIndex: 1,
-            isHatchLine: false,
-            hatchSpacing: 0.0,
-            isPanProxy: true)
-        let result = tessellate([proxy, lineInput(weight: 0.5)])
-        XCTAssertEqual(result?.batches.count, 2)
-    }
 }

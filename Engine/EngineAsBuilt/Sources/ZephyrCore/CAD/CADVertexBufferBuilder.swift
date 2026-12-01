@@ -57,7 +57,6 @@ public struct TessInput: Sendable {
     public let entityIndex: UInt32
     public let isHatchLine: Bool
     public let hatchSpacing: Double
-    public let isPanProxy: Bool
     public let gradientData: RenderPrimitive.GradientData?
     /// PDMODE glyph style + raw PDSIZE for `.point` inputs. The size is
     /// resolved to world units in `tessellate` (which knows the region
@@ -92,7 +91,6 @@ public struct TessInput: Sendable {
         entityIndex: UInt32,
         isHatchLine: Bool = false,
         hatchSpacing: Double = 0.0,
-        isPanProxy: Bool = false,
         gradientData: RenderPrimitive.GradientData? = nil,
         pointStyle: Int = 0,
         pointSize: Double = 0,
@@ -111,7 +109,6 @@ public struct TessInput: Sendable {
         self.entityIndex = entityIndex
         self.isHatchLine = isHatchLine
         self.hatchSpacing = hatchSpacing
-        self.isPanProxy = isPanProxy
         self.gradientData = gradientData
         self.pointStyle = pointStyle
         self.pointSize = pointSize
@@ -275,8 +272,8 @@ public final class CADVertexBufferBuilder {
     /// Splits a tessellated batch list into chunk-sized groups with
     /// chunk-local first-vertex offsets. All pipelines use LIST topologies,
     /// so cutting a batch mid-run into consecutive same-pipeline draws is
-    /// pixel-identical (same state, same order); pan-proxy and pipeline
-    /// boundaries are never crossed, only subdivided.
+    /// pixel-identical (same state, same order); pipeline boundaries are
+    /// never crossed, only subdivided.
     internal static func chunkBatches(
         _ batches: [CADDrawBatch],
         maxVertsPerChunk: Int = maxVertsPerChunk
@@ -331,7 +328,6 @@ public final class CADVertexBufferBuilder {
                     pipelineType: batch.pipelineType,
                     firstVertex: start - base,
                     vertexCount: take,
-                    isPanProxy: batch.isPanProxy,
                     lineWeight: batch.lineWeight,
                     imageName: batch.imageName,
                     entityIndex: batch.entityIndex))
@@ -1143,13 +1139,11 @@ public final class CADVertexBufferBuilder {
             // Line weight is baked per-vertex (world width + AA falloff in
             // the vertex UVs) and never read from the batch at draw time, so
             // it must not split batches: runs of the same pipeline merge
-            // across weight changes. Only pipeline, pan-proxy (a
-            // visibility gate evaluated per frame), and — for textured image
-            // quads — the image asset may start a new batch. Consecutive
-            // quads of the same image merge into one draw.
+            // across weight changes. Only the pipeline and — for textured
+            // image quads — the image asset may start a new batch.
+            // Consecutive quads of the same image merge into one draw.
             if !batches.isEmpty
                 && batches.last!.pipelineType == pipeType
-                && batches.last!.isPanProxy == input.isPanProxy
                 && batches.last!.imageName == batchImageName
             {
                 batches[batches.count - 1].vertexCount += vtxCount
@@ -1158,7 +1152,6 @@ public final class CADVertexBufferBuilder {
                     pipelineType: pipeType,
                     firstVertex: firstVtx,
                     vertexCount: vtxCount,
-                    isPanProxy: input.isPanProxy,
                     lineWeight: input.lineWeight,
                     imageName: batchImageName,
                     entityIndex: batchImageName != nil ? input.entityIndex : 0))

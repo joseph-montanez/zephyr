@@ -47,7 +47,6 @@ extension EngineRenderer {
             var vertexBinding = SDL_GPUBufferBinding(buffer: vertexBuf, offset: 0)
             SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1)
             for (bi, batch) in chunk.batches.enumerated() {
-                if batch.isPanProxy { continue }
                 var batchTexture: OpaquePointer? = nil
                 if batch.pipelineType == .textured {
                     guard batch.entityIndex != 0,
@@ -101,7 +100,6 @@ extension EngineRenderer {
             var vertexBinding = SDL_GPUBufferBinding(buffer: chunkBuf, offset: 0)
             SDL_BindGPUVertexBuffers(pickPass, 0, &vertexBinding, 1)
             for batch in chunk.batches {
-                if batch.isPanProxy { continue }
                 let pipe: OpaquePointer?
                 switch batch.pipelineType {
                 case .line: pipe = cadIDLinePipeline

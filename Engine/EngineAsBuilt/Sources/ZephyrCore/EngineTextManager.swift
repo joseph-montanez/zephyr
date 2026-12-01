@@ -725,45 +725,12 @@ public final class EngineTextManager {
 
             let lineMetrics = linePixelMetrics[lineIndex]
             let lineWidthWorld = lineMetrics.w * horizontalWorldScale
-            let lineHeightWorldActual = max(lineMetrics.h, 1.0) * worldScale
 
             let offsetX = horizontalOffset(
                 for: line,
                 lineWidthWorld: lineWidthWorld)
 
             let offsetY = baseY + Double(lineIndex) * lineHeightWorld
-            let halfWidth = lineWidthWorld * 0.5
-            let halfHeight = lineHeightWorldActual * 0.5
-            let lineCenter = worldPoint(
-                localX: offsetX + halfWidth,
-                localY: offsetY + halfHeight)
-
-            func rotatedCorner(_ x: Double, _ y: Double) -> Vector3 {
-                Vector3(
-                    x: lineCenter.x + x * cosR - y * sinR,
-                    y: lineCenter.y + x * sinR + y * cosR,
-                    z: z)
-            }
-
-            let corners = [
-                rotatedCorner(-halfWidth, -halfHeight),
-                rotatedCorner(halfWidth, -halfHeight),
-                rotatedCorner(halfWidth, halfHeight),
-                rotatedCorner(-halfWidth, halfHeight),
-            ]
-            for cornerIndex in 0..<4 {
-                let a = corners[cornerIndex]
-                let b = corners[(cornerIndex + 1) % 4]
-                let proxyID = geometryManager.addLine(
-                    x1: renderOrigin.localX(a.x), y1: renderOrigin.localY(a.y),
-                    x2: renderOrigin.localX(b.x), y2: renderOrigin.localY(b.y),
-                    z: z,
-                    color: color)
-                if let proxy = geometryManager.getPrimitive(id: proxyID) {
-                    proxy.isPanProxy = true
-                }
-                primitiveIDs.append(proxyID)
-            }
 
             let sdlColor = SDL_Color(r: 255, g: 255, b: 255, a: color.3)
             var segmentCursorPixels = 0.0
@@ -827,8 +794,7 @@ public final class EngineTextManager {
                         texture: texture,
                         ownsTexture: ownsTexture,
                         text: segment.text,
-                        font: segmentFont,
-                        useBoundsWhilePanning: true)
+                        font: segmentFont)
                     sprite.textureIsRefCounted = true
                     spriteManager.addRawSprite(sprite)
                     spriteIDs.append(id)

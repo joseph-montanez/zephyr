@@ -552,7 +552,7 @@ public final class EngineRenderer {
 
     /// This catches every pan source, including radial navigation callbacks.
 
-    internal var _panProxyActiveThisFrame: Bool = false
+    internal var _panActiveThisFrame: Bool = false
 
     internal var _lastRenderedCameraOffset: (x: Double, y: Double)? = nil
 
@@ -1160,7 +1160,7 @@ public final class EngineRenderer {
             break
 
         case .requiresFullRegen:
-            if _panProxyActiveThisFrame { break }
+            if _panActiveThisFrame { break }
 
             ctx.regenGeneration &+= 1
 
@@ -2402,7 +2402,7 @@ public final class EngineRenderer {
 
         }
 
-        _panProxyActiveThisFrame =
+        _panActiveThisFrame =
 
             cameraMoved
 
@@ -4221,7 +4221,7 @@ public final class EngineRenderer {
 
         }
 
-        _panProxyActiveThisFrame =
+        _panActiveThisFrame =
 
             cameraMoved
 
@@ -8963,9 +8963,7 @@ public final class EngineRenderer {
 
         // Text texture quads always draw: they use the same per-frame camera
 
-        // as the CAD matrix, so there is no structural lag to hide behind
-
-        // pan-proxy outlines (which are now never drawn; see batch guards).
+        // as the CAD matrix, so there is no structural lag to hide behind.
 
         let clipOffset: (Double, Double)
 
