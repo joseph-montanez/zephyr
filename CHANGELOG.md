@@ -144,6 +144,8 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Faster hover and snap** - moving the cursor is cheaper on big drawings; snaps feel instant.
 - **Quieter hover** - panels and fast cursor moves no longer highlight.
 - **Fewer draw calls on line-heavy drawings** - renders much faster without changing the picture.
+- **One draw call per same-pipeline run on text-heavy drawings** - triangle fills, anti-aliased lines, and SDF text now merge into single draw calls with per-vertex shader modes, and never-drawn text pan-proxy outlines no longer split batches; on a large housing plan the header went from hundreds of batches to 1 at every zoom with identical pixels, and each regen logs a `[CADBridge] textRoutes` census attributing every text entity (glyph quads, far-zoom solids, sprite fallbacks by cause).
+- **Spaces no longer knock text off the SDF path** - blank glyphs whose SDF surface clears to non-white used to fail the whole entity back to whole-string sprite rasterization; blanks now advance without quads however the surface clears, so spaced annotation stays on atlas quads (518 of 1513 text entities on the reference plan moved from sprites to glyphs) while genuinely unsupported text (missing fonts, complex scripts) keeps sprites.
 - **Adaptive hairline rendering** - huge drawings fall back to 1px line pairs past the vertex budget, and a hard total-vertex cap with a `capped` PerfStats flag stops uploads that would remove the GPU device.
 - **Survives GPU trouble** - reports one clear message instead of spamming, so you can still save and close.
 - **Huge drawings keep working** - geometry uploads in safe chunks instead of killing the GPU.
