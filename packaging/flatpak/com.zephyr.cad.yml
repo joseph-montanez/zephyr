@@ -51,7 +51,10 @@ modules:
       # Desktop integration
       - install -Dm644 com.zephyr.cad.desktop /app/share/applications/com.zephyr.cad.desktop
       - install -Dm644 com.zephyr.cad.metainfo.xml /app/share/metainfo/com.zephyr.cad.metainfo.xml
-      - install -Dm644 zephyr.png /app/share/icons/hicolor/256x256/apps/com.zephyr.cad.png
+      - |
+        for n in 16 24 32 48 64 128 256 512; do
+          install -Dm644 "zephyr-${n}.png" "/app/share/icons/hicolor/${n}x${n}/apps/com.zephyr.cad.png"
+        done
       - install -Dm644 zephyr.svg /app/share/icons/hicolor/scalable/apps/com.zephyr.cad.svg
     sources:
       - type: dir

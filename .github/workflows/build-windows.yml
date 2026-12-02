@@ -70,6 +70,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # Fail in seconds (not after the full build) if the committed app
+      # icon assets are missing. Regenerate: packaging/icons/generate_icons.py
+      - name: Verify App Icon Assets
+        run: |
+          $ico = "packaging\icons\zephyr.ico"
+          if (-not (Test-Path $ico)) { throw "Missing $ico - run packaging/icons/generate_icons.py and commit the result" }
+          Write-Host "App icon OK: $ico ($((Get-Item $ico).Length) bytes)"
+
       # ------------------------------------------------------------------
 # 2. Download & extract SDL3, SDL3_ttf, SDL3_image
       # ------------------------------------------------------------------
@@ -715,6 +723,46 @@ jobs:
 
           Write-Host "--- DLLs in output ---"
           Get-ChildItem $dllDest -Filter "*.dll" | ForEach-Object { Write-Host "  $($_.Name)" }
+
+      # ------------------------------------------------------------------
+      # 9a. Embed app icon + version info into Zephyr.exe (rcedit)
+      # ------------------------------------------------------------------
+      - name: Embed App Icon
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $binDir = $env:BIN_DIR
+          if (-not $binDir) { throw "BIN_DIR not set by Verify Build Output Layout step" }
+          $exe = Join-Path $binDir "Zephyr.exe"
+          $ico = "${{ github.workspace }}\packaging\icons\zephyr.ico"
+          if (-not (Test-Path $ico)) { throw "App icon missing: $ico (regenerate with packaging/icons/generate_icons.py)" }
+
+          # The Swift toolchain does not link a .rc, so stamp the
+          # RT_GROUP_ICON + version strings post-link with rcedit. The x64
+          # tool runs emulated on the ARM64 runner and edits the resource
+          # section of either architecture's PE.
+          $rcedit = "$env:TEMP\rcedit-x64.exe"
+          Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
+
+          # File version: tag (v stripped, padded to 4 numeric parts) or nightly.
+          $version = "0.0.${{ github.run_number }}.0"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $parts = @("${{ github.ref_name }}".TrimStart("v") -split '\.' | ForEach-Object { $_ -replace '\D', '' })
+            while ($parts.Count -lt 4) { $parts += "0" }
+            $version = ($parts[0..3] -join ".")
+          }
+
+          & $rcedit $exe --set-icon $ico `
+            --set-file-version $version --set-product-version $version `
+            --set-version-string "ProductName" "Zephyr" `
+            --set-version-string "FileDescription" "Zephyr - 2D CAD" `
+            --set-version-string "CompanyName" "Zephyr" `
+            --set-version-string "OriginalFilename" "Zephyr.exe"
+          if ($LASTEXITCODE -ne 0) { throw "rcedit failed with exit code $LASTEXITCODE" }
+
+          $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
+          if ($vi.ProductName -ne "Zephyr") { throw "Icon/version stamp did not stick (ProductName='$($vi.ProductName)')" }
+          Write-Host "Embedded zephyr.ico + version $version into $exe"
 
       # ------------------------------------------------------------------
       # 9b. Verify standalone: every non-OS import must resolve from the

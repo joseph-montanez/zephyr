@@ -284,6 +284,10 @@ jobs:
           fi
           chmod +x "$STAGE_DIR/Tools/mcp-bridge.py"
 
+          # App icon for user-made launchers (source: packaging/icons/)
+          cp "$GITHUB_WORKSPACE/packaging/icons/zephyr.svg" "$STAGE_DIR/"
+          cp "$GITHUB_WORKSPACE/packaging/icons/zephyr.png" "$STAGE_DIR/"
+
           # SwiftPM resource bundle for ZephyrCore (hatch Patterns), next to
           # the executable. The app also finds the plain Patterns/ folder.
           for bundle in "Zephyr_ZephyrCore.bundle" "Zephyr_ZephyrCore.resources"; do
@@ -368,10 +372,14 @@ jobs:
           cp packaging/shared/com.zephyr.cad.desktop "$APPDIR/zephyr.desktop"
           cp packaging/shared/com.zephyr.cad.desktop "$APPDIR/usr/share/applications/com.zephyr.cad.desktop"
 
-          cp snap/gui/zephyr.png "$APPDIR/com.zephyr.cad.png"
-          cp snap/gui/zephyr.png "$APPDIR/zephyr.png"
-          cp snap/gui/zephyr.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/com.zephyr.cad.png"
-          cp snap/gui/zephyr.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/com.zephyr.cad.svg"
+          # App icon (source: packaging/icons/generate_icons.py)
+          for n in 16 24 32 48 64 128 256 512; do
+            mkdir -p "$APPDIR/usr/share/icons/hicolor/${n}x${n}/apps"
+            cp "packaging/icons/png/zephyr-${n}.png" "$APPDIR/usr/share/icons/hicolor/${n}x${n}/apps/com.zephyr.cad.png"
+          done
+          cp packaging/icons/zephyr.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/com.zephyr.cad.svg"
+          cp packaging/icons/png/zephyr-256.png "$APPDIR/com.zephyr.cad.png"
+          cp packaging/icons/png/zephyr-256.png "$APPDIR/zephyr.png"
           ln -sf com.zephyr.cad.png "$APPDIR/.DirIcon"
 
           cp packaging/shared/com.zephyr.cad.metainfo.xml "$APPDIR/usr/share/metainfo/com.zephyr.cad.metainfo.xml"
@@ -442,8 +450,9 @@ jobs:
           cd "$GITHUB_WORKSPACE"
           cp packaging/shared/com.zephyr.cad.desktop "$STAGE_PAYLOAD/"
           cp packaging/shared/com.zephyr.cad.metainfo.xml "$STAGE_PAYLOAD/"
-          cp snap/gui/zephyr.png "$STAGE_PAYLOAD/"
-          cp snap/gui/zephyr.svg "$STAGE_PAYLOAD/"
+          # App icon set (source: packaging/icons/generate_icons.py)
+          cp packaging/icons/zephyr.svg "$STAGE_PAYLOAD/"
+          cp packaging/icons/png/zephyr-*.png "$STAGE_PAYLOAD/"
 
           echo "Payload contents:"
           ls -lh "$STAGE_PAYLOAD"

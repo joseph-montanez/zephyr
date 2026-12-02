@@ -332,6 +332,16 @@ jobs:
           # Copy executable
           cp "$EXEC" "$APP_MACOS/$APP_NAME"
 
+          # App icon: committed iconset -> AppIcon.icns (Finder/Dock).
+          # Regenerate the assets with packaging/icons/generate_icons.py.
+          ICONSET="$GITHUB_WORKSPACE/packaging/icons/AppIcon.iconset"
+          if [ ! -d "$ICONSET" ]; then
+            echo "ERROR: AppIcon.iconset missing at $ICONSET - run packaging/icons/generate_icons.py"
+            exit 1
+          fi
+          iconutil -c icns "$ICONSET" -o "$APP_RESOURCES/AppIcon.icns"
+          echo "Bundled: AppIcon.icns ($(stat -f%z "$APP_RESOURCES/AppIcon.icns") bytes)"
+
           # Copy resources
           cp -R Fonts "$APP_RESOURCES/"
           cp -R "Plot Styles" "$APP_RESOURCES/" || true
@@ -381,6 +391,10 @@ jobs:
             <string>Zephyr</string>
             <key>CFBundleName</key>
             <string>Zephyr</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon.icns</string>
+            <key>CFBundleIconName</key>
+            <string>AppIcon</string>
             <key>CFBundleIdentifier</key>
             <string>com.zephyr.cad</string>
             <key>CFBundleInfoDictionaryVersion</key>

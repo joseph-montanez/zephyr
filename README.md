@@ -1,5 +1,9 @@
 > AutoCAD and DWG are registered trademarks of Autodesk, Inc. Zephyr is an independent application and is not affiliated with, sponsored by, or endorsed by Autodesk.
 
+<p align="center">
+  <img src="packaging/icons/zephyr.svg" width="120" alt="Zephyr logo">
+</p>
+
 # Zephyr
 
 **A native, GPU-accelerated 2D CAD application — free, open source, and built from scratch in Swift.**

@@ -12,6 +12,9 @@
 #ifndef MySrcDir
   #define MySrcDir "pkg-arm64"
 #endif
+#ifndef MyIconFile
+  #define MyIconFile "..\icons\zephyr.ico"
+#endif
 
 [Setup]
 AppName=Zephyr
@@ -31,6 +34,8 @@ SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
 UninstallDisplayName=Zephyr
+UninstallDisplayIcon={app}\Zephyr.exe
+SetupIconFile={#MyIconFile}
 VersionInfoVersion={#MyAppVersion}
 
 [Languages]
