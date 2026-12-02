@@ -15,6 +15,8 @@ Zephyr is a drafting app that runs natively on macOS (Metal), Windows (Direct3D 
 | macOS 12+ | Universal (Apple Silicon & Intel) | [Zephyr-macOS-Universal.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-macOS-Universal.zip) |
 | Windows 10+ | ARM64 (Snapdragon / Surface) | [Zephyr-Windows-arm64.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Windows-arm64.zip) |
 | Windows 10+ | x64 | [Zephyr-Windows-x64.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Windows-x64.zip) |
+| Windows 10+ (installer) | ARM64 (Snapdragon / Surface) | [Zephyr-Setup-Windows-arm64.exe](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Setup-Windows-arm64.exe) |
+| Windows 10+ (installer) | x64 | [Zephyr-Setup-Windows-x64.exe](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Setup-Windows-x64.exe) |
 | Linux (AppImage) | x64 | [Zephyr-Linux-x64.AppImage](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-x64.AppImage) |
 | Linux (AppImage) | ARM64 | [Zephyr-Linux-arm64.AppImage](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-arm64.AppImage) |
 | Linux (Flatpak) | x64 | [Zephyr-Linux-x64.flatpak](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-x64.flatpak) |
@@ -23,6 +25,8 @@ Zephyr is a drafting app that runs natively on macOS (Metal), Windows (Direct3D 
 | Linux (Portable ZIP, glibc 2.35+) | ARM64 | [Zephyr-Linux-arm64.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-arm64.zip) |
 | Linux (Snap) | x64 | [zephyr_1.0_amd64.snap](https://github.com/joseph-montanez/zephyr/releases/download/nightly/zephyr_1.0_amd64.snap) |
 | Linux (Snap) | ARM64 | [zephyr_1.0_arm64.snap](https://github.com/joseph-montanez/zephyr/releases/download/nightly/zephyr_1.0_arm64.snap) |
+
+*Note: the Windows installers are currently unsigned, so SmartScreen will warn on first run — choose "More info" → "Run anyway". The portable zips need no install.*
 
 ### Linux Distribution Compatibility
 
@@ -485,6 +489,8 @@ Same links as above — updated on every push.
 | macOS | Universal (Apple Silicon & Intel) | [Zephyr-macOS-Universal.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-macOS-Universal.zip) |
 | Windows | ARM64 | [Zephyr-Windows-arm64.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Windows-arm64.zip) |
 | Windows | x64 | [Zephyr-Windows-x64.zip](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Windows-x64.zip) |
+| Windows (installer) | ARM64 | [Zephyr-Setup-Windows-arm64.exe](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Setup-Windows-arm64.exe) |
+| Windows (installer) | x64 | [Zephyr-Setup-Windows-x64.exe](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Setup-Windows-x64.exe) |
 | Linux (AppImage) | x64 | [Zephyr-Linux-x64.AppImage](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-x64.AppImage) |
 | Linux (AppImage) | ARM64 | [Zephyr-Linux-arm64.AppImage](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-arm64.AppImage) |
 | Linux (Flatpak) | x64 | [Zephyr-Linux-x64.flatpak](https://github.com/joseph-montanez/zephyr/releases/download/nightly/Zephyr-Linux-x64.flatpak) |

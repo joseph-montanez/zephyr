@@ -48,6 +48,8 @@ To build a release configuration:
 
 *Note: If you installed your workspace to a directory other than `C:\dev`, pass the path via the `-DevRoot` parameter (e.g., `.\compile.ps1 -DevRoot "D:\workspace"`).*
 
+Windows installers (per-arch Inno Setup EXEs) are built in CI from the staged payload; see [packaging/windows/README.md](packaging/windows/README.md) for the local `ISCC` command.
+
 ## 4. IDE Setup
 
 To work on the Swift files with correct inferencing, use `launch-vscode.bat` to open the project. This ensures the environment variables are loaded properly unless you prefer to configure Swift manually in your VS Code `settings.json`.

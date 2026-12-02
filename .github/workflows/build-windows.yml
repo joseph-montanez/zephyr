@@ -847,6 +847,51 @@ jobs:
           Get-Item $zipPath | ForEach-Object { Write-Host "  Size: $($_.Length) bytes" }
 
       # ------------------------------------------------------------------
+      # 10b. Build Windows installer (Inno Setup)
+      # ------------------------------------------------------------------
+      - name: Build Windows Installer
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $stageDir = "$env:RUNNER_TEMP\pkg-${{ matrix.arch }}"
+          if (-not (Test-Path $stageDir)) { throw "Stage dir missing: $stageDir (Package Build must run first)" }
+          $iss = "${{ github.workspace }}\packaging\windows\zephyr-${{ matrix.arch }}.iss"
+          if (-not (Test-Path $iss)) { throw "ISS script missing: $iss" }
+
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found at $iscc" }
+
+          # Version: tag builds use the tag (strip leading v); otherwise a
+          # nightly pre-release version so upgrades to real releases work.
+          $version = "0.0.${{ github.run_number }}"
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $version = "${{ github.ref_name }}".TrimStart("v")
+          }
+
+          Write-Host "Building installer: $iss"
+          Write-Host "  Version: $version"
+          Write-Host "  SrcDir:  $stageDir"
+          & $iscc "/DMyAppVersion=$version" "/DMySrcDir=$stageDir" "/O$env:RUNNER_TEMP" $iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $exe = "$env:RUNNER_TEMP\Zephyr-Setup-Windows-${{ matrix.arch }}.exe"
+          if (-not (Test-Path $exe)) { throw "Installer not produced: $exe" }
+          Get-Item $exe | ForEach-Object { Write-Host "Created: $($_.Name) ($($_.Length) bytes)" }
+
+      # ------------------------------------------------------------------
+      # 10c. Upload installer artifact (PRs and branches)
+      # ------------------------------------------------------------------
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Zephyr-Setup-Windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}\Zephyr-Setup-Windows-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+      # ------------------------------------------------------------------
       # 11. Upload to Nightly Release
       # ------------------------------------------------------------------
       - name: Upload to Nightly Release
@@ -862,7 +907,9 @@ jobs:
             Automated nightly builds from `main` branch.
 
             See [downloads page](https://joseph-montanez.github.io/zephyr/#download) for all platforms.
-          files: ${{ runner.temp }}\Zephyr-Windows-${{ matrix.arch }}.zip
+          files: |
+            ${{ runner.temp }}\Zephyr-Windows-${{ matrix.arch }}.zip
+            ${{ runner.temp }}\Zephyr-Setup-Windows-${{ matrix.arch }}.exe
           prerelease: true
           make_latest: true
         env:
