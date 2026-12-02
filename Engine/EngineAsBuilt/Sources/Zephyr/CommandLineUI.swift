@@ -60,8 +60,10 @@ struct CommandLineUI {
         }
         _wasCommandLineActive = true
 
-        let cmdW: Float = 1000 // Centered fixed width
-        let winX = (dw - cmdW) / 2.0
+        // Capped at 1000pt but shrunk on smaller displays: a fixed width
+        // ran the popup off both screen edges once dw < 1000.
+        let cmdW = FeatureOptionLayoutPolicy.commandLineWidth(displayWidth: dw)
+        let winX = max(0, (dw - cmdW) / 2.0)
         let winY = dh * 0.3
 
         // Position centered
@@ -476,6 +478,27 @@ struct CommandLineUI {
         let transparent = ImVec4(x: 0, y: 0, z: 0, w: 0)
         let markerColumnWidth: Float = 14
 
+        // Description column clears the widest label in this list (incl.
+        // "— current" on active rows). A fixed offset overlapped long
+        // labels: THEME's "MACCHIATO [catppuccin-macchiato]" is wider than
+        // the old 260pt and its description drew back over it.
+        let currentSuffixWidth = ImGuiCalcTextSize("— current", nil, false, -1).x
+        var widestLabelWidth: Float = 0
+        for option in options {
+            let aliasText = option.aliases.isEmpty
+                ? option.value
+                : "\(option.value) [\(option.aliases.joined(separator: "/"))]"
+            var labelWidth = ImGuiCalcTextSize(aliasText, nil, false, -1).x
+            if option.isActive {
+                labelWidth += 6 + currentSuffixWidth
+            }
+            widestLabelWidth = max(widestLabelWidth, labelWidth)
+        }
+        let descriptionX = FeatureOptionLayoutPolicy.descriptionColumnX(
+            widestLabelWidth: widestLabelWidth,
+            markerWidth: markerColumnWidth,
+            padX: padX)
+
         for (index, option) in options.enumerated() {
             let aliasText = option.aliases.isEmpty
                 ? option.value
@@ -539,10 +562,21 @@ struct CommandLineUI {
                 ImGuiPopStyleColor(1)
             }
             if !option.description.isEmpty {
-                ImGuiSameLine(260, 0)
-                ImGuiPushStyleColor(Int32(ImGuiCol_Text.rawValue), engine.ui.theme.textDim)
-                ImGuiTextV(option.description)
-                ImGuiPopStyleColor(1)
+                // Clipped to the window's right edge when the window is
+                // narrow: an unclipped description overruns the popup.
+                let remaining = rowW - descriptionX - padX
+                if remaining >= FeatureOptionLayoutPolicy.minDescriptionWidth {
+                    let fitted = FeatureOptionLayoutPolicy.fitted(
+                        option.description, maxWidth: remaining) {
+                        ImGuiCalcTextSize($0, nil, false, -1).x
+                    }
+                    if !fitted.isEmpty {
+                        igSetCursorScreenPos(ImVec2(x: rowStart.x + descriptionX, y: rowStart.y))
+                        ImGuiPushStyleColor(Int32(ImGuiCol_Text.rawValue), engine.ui.theme.textDim)
+                        ImGuiTextV(fitted)
+                        ImGuiPopStyleColor(1)
+                    }
+                }
             }
             // Pin the cursor to the next row; the SameLine above leaves it
             // mid-row.

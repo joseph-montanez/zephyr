@@ -145,10 +145,23 @@ struct DynamicPromptMenuUI {
                 ImGuiTextV(aliasText)
                 ImGuiPopStyleColor(1)
                 if !option.description.isEmpty {
-                    ImGuiSameLine(0, 6)
-                    ImGuiPushStyleColor(Int32(ImGuiCol_Text.rawValue), engine.ui.theme.textDim)
-                    ImGuiTextV(option.description)
-                    ImGuiPopStyleColor(1)
+                    // Fitted to the menu's right edge: long labels (THEME's
+                    // "MACCHIATO [catppuccin-macchiato]") used to push the
+                    // description off the 300pt menu.
+                    let remaining = (rowStart.x + rowW - padX)
+                        - ImGuiGetItemRectMax().x - 6
+                    if remaining >= FeatureOptionLayoutPolicy.minDescriptionWidth {
+                        let fitted = FeatureOptionLayoutPolicy.fitted(
+                            option.description, maxWidth: remaining) {
+                            ImGuiCalcTextSize($0, nil, false, -1).x
+                        }
+                        if !fitted.isEmpty {
+                            ImGuiSameLine(0, 6)
+                            ImGuiPushStyleColor(Int32(ImGuiCol_Text.rawValue), engine.ui.theme.textDim)
+                            ImGuiTextV(fitted)
+                            ImGuiPopStyleColor(1)
+                        }
+                    }
                 }
                 igSetCursorScreenPos(ImVec2(x: rowStart.x, y: rowStart.y + rowH))
                 if clicked {
