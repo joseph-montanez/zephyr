@@ -16,6 +16,8 @@ on:
           - release
   push:
     branches: [ main, 'feature/swift-6.4' ]
+    tags:
+      - 'v*.*.*'
   pull_request:
     branches: [ main ]
 
@@ -288,6 +290,17 @@ jobs:
           cp "$GITHUB_WORKSPACE/packaging/icons/zephyr.svg" "$STAGE_DIR/"
           cp "$GITHUB_WORKSPACE/packaging/icons/zephyr.png" "$STAGE_DIR/"
 
+          # VERSION sidecar: AppInfo.linuxSidecarVersion() reads this at
+          # runtime. Must track the release version, not a hardcoded value.
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            LINUX_VERSION="${{ github.ref_name }}"
+            LINUX_VERSION="${LINUX_VERSION#v}"
+          else
+            LINUX_VERSION="0.0.${{ github.run_number }}"
+          fi
+          echo "$LINUX_VERSION" > "$STAGE_DIR/VERSION"
+          echo "Staged VERSION: $LINUX_VERSION"
+
           # SwiftPM resource bundle for ZephyrCore (hatch Patterns), next to
           # the executable. The app also finds the plain Patterns/ folder.
           for bundle in "Zephyr_ZephyrCore.bundle" "Zephyr_ZephyrCore.resources"; do
@@ -475,23 +488,23 @@ jobs:
       # 11. Upload to Nightly Release
       # ------------------------------------------------------------------
       - name: Upload to Nightly Release
-        # Only publish from `main`. The workflow now also runs on branch pushes and pull requests
-        # (see the `on:` block), and without this guard a branch build would move the `nightly`
-        # tag and overwrite the public download with unreleased code.
-        if: github.ref == 'refs/heads/main'
+        # Publish from `main` (moving `nightly`) or version tags (stable).
+        # Branch/PR builds upload artifacts only and must never move the
+        # public `nightly` tag.
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: Nightly Build
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'nightly' }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || 'Nightly Build' }}
           body: |
-            Automated nightly builds from `main` branch.
+            ${{ github.ref_type == 'tag' && format('Zephyr {0} stable release.', github.ref_name) || 'Automated nightly builds from `main` branch.' }}
 
             See [downloads page](https://joseph-montanez.github.io/zephyr/#download) for all platforms.
           files: |
             ${{ runner.temp }}/${{ matrix.zip_name }}
             ${{ runner.temp }}/${{ matrix.appimage_name }}
-          prerelease: true
-          make_latest: true
+          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -499,7 +512,7 @@ jobs:
     name: flatpak ${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
     needs: build
-    if: (inputs.configuration || 'release') == 'release' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    if: (inputs.configuration || 'release') == 'release' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || github.ref_type == 'tag')
 
     strategy:
       fail-fast: false
@@ -544,28 +557,29 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Flatpak to Nightly Release
-        if: github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: Nightly Build
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'nightly' }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || 'Nightly Build' }}
           body: |
-            Automated nightly builds from `main` branch.
+            ${{ github.ref_type == 'tag' && format('Zephyr {0} stable release.', github.ref_name) || 'Automated nightly builds from `main` branch.' }}
 
             See [downloads page](https://joseph-montanez.github.io/zephyr/#download) for all platforms.
           files: ${{ matrix.bundle_name }}
-          prerelease: true
-          make_latest: true
+          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   snap:
     name: snap ${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # Snaps are distribution artifacts: release builds from `main` only.
-    # Push/PR runs carry no inputs.configuration, so default to release and
-    # gate on the branch (a branch/PR snap build would move the `nightly` tag).
-    if: (inputs.configuration || 'release') == 'release' && github.ref == 'refs/heads/main'
+    # Snaps are distribution artifacts: release builds from `main` or
+    # version tags only. Push/PR runs carry no inputs.configuration, so
+    # default to release and gate on ref (a branch/PR snap build must
+    # not move the `nightly` tag).
+    if: (inputs.configuration || 'release') == 'release' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
 
     strategy:
       fail-fast: false
@@ -587,14 +601,14 @@ jobs:
       - name: Upload snap to Nightly Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: Nightly Build
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'nightly' }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || 'Nightly Build' }}
           body: |
-            Automated nightly builds from `main` branch.
+            ${{ github.ref_type == 'tag' && format('Zephyr {0} stable release.', github.ref_name) || 'Automated nightly builds from `main` branch.' }}
 
             See [downloads page](https://joseph-montanez.github.io/zephyr/#download) for all platforms.
           files: ${{ steps.snapcraft.outputs.snap }}
-          prerelease: true
-          make_latest: true
+          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

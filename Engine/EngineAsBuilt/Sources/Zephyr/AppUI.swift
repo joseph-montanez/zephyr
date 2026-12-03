@@ -75,6 +75,7 @@ struct AppUI {
         // keeps working even while the ribbon is closed.
         if !isFloat {
             RibbonUI.poll(engine: engine)
+            UpdateUI.render(engine: engine)
         }
         // Session-modal UIs (text editor, layer move, style managers,
         // block-close) render only in the window showing the active tab,

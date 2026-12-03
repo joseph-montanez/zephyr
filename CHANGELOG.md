@@ -2,6 +2,17 @@
 
 Monthly digest condensed from the git history. Instead of per-release notes, all changes are grouped by calendar month and summarized under **New Features** (brand-new capabilities), **New Commands** (new drawing/modify commands on existing features), **Improvements** (refinements to existing features), **DXF & File Formats**, **Bug Fixes**, **Maintenance** (toolchain, packaging, CI, housekeeping), and **Performance**. Fixes and refinements made to a feature during the same month it ships are folded into that feature's entry rather than listed again.
 
+## December 2026
+
+### New Features
+- **Auto-update from GitHub Releases** - Zephyr checks GitHub Releases in the background on launch and offers stable and nightly channels. Downloads are verified (size + SHA-256) before install; Windows installed and portable copies quit, install, and relaunch automatically, while Flatpak/Snap/AppImage show the package-manager command.
+
+### New Commands
+- **CHECKUPDATE / -CHECKUPDATE** - manual update check (`CHECKFORUPDATES`, `UPDATECHECK` aliases); `-CHECKUPDATE` reports to the command line only. Also in the ribbon menu next to Install DWG Converter.
+
+### Maintenance
+- **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.
+
 ## November 2026
 
 ### New Features

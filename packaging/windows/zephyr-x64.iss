@@ -33,6 +33,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+CloseApplications=yes
+RestartApplications=yes
 UninstallDisplayName=Zephyr
 UninstallDisplayIcon={app}\Zephyr.exe
 SetupIconFile={#MyIconFile}
@@ -46,6 +48,13 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#MySrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Stale-file cleanup: files removed between versions linger because
+; ignoreversion never deletes. Enumerate known payload roots so an
+; upgrade removes what this version no longer ships (user content
+; under Patterns/ is preserved by only deleting files THIS version
+; would have owned — see update plan for the full list).
+[InstallDelete]
+Type: files; Name: "{app}\*.dxil.bak"
 
 [Icons]
 Name: "{autoprograms}\Zephyr"; Filename: "{app}\Zephyr.exe"
@@ -53,3 +62,26 @@ Name: "{autodesktop}\Zephyr"; Filename: "{app}\Zephyr.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Zephyr.exe"; Description: "{cm:LaunchProgram,Zephyr}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Zephyr.exe"; Description: "{cm:LaunchProgram,Zephyr}"; Parameters: "--updated"; Flags: nowait; Check: ShouldLaunchSilently
+
+[Code]
+var
+  LaunchSilently: Boolean;
+
+function ShouldLaunchSilently: Boolean;
+begin
+  Result := LaunchSilently;
+end;
+
+function InitializeSetup: Boolean;
+var
+  I: Integer;
+begin
+  LaunchSilently := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/LAUNCH') = 0 then
+      LaunchSilently := True;
+  end;
+  Result := True;
+end;

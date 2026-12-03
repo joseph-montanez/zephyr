@@ -574,6 +574,8 @@ public struct CommandDescriptor: Sendable {
 
         // --- System ---
         CommandDescriptor(canonicalName: "INSTALLODA",  aliases: ["ODAINSTALL"],   category: .settings, syntax: "", description: "Download and install ODA FileConverter for DWG support"),
+        CommandDescriptor(canonicalName: "CHECKUPDATE", aliases: ["CHECKFORUPDATES", "UPDATECHECK"], category: .settings, syntax: "", description: "Check GitHub Releases for a newer Zephyr build"),
+        CommandDescriptor(canonicalName: "-CHECKUPDATE", aliases: [], category: .settings, syntax: "", description: "Check for updates and report to the command line only"),
     ]
 }
 
@@ -2112,6 +2114,18 @@ public final class CADCommandProcessor {
             guard let eng = engine else { clearCommand(); return }
             eng.ui.hasCompletedSetup = false
             eng.ui.setupDismissedThisSession = false
+            clearCommand()
+        // Manual update check — forwards to the Zephyr-target UpdateStore
+        // via a notification so ZephyrCore stays UI-agnostic. The store is
+        // nil in tests/headless contexts, where the command is a no-op.
+        case "CHECKUPDATE", "CHECKFORUPDATES", "UPDATECHECK":
+            guard let _ = engine else { clearCommand(); return }
+            NotificationCenter.default.post(name: Notification.Name("Zephyr.CheckUpdate.Manual"), object: nil)
+            print("[CAD] Checking GitHub Releases for updates…")
+            clearCommand()
+        case "-CHECKUPDATE":
+            guard let _ = engine else { clearCommand(); return }
+            NotificationCenter.default.post(name: Notification.Name("Zephyr.CheckUpdate.Console"), object: nil)
             clearCommand()
         case "LANGUAGE", "LANG", "UILANGUAGE", "FONTLANG":
             if !_inPendingCompletion {

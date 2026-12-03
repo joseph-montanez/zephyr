@@ -16,6 +16,8 @@ on:
           - release
   push:
     branches: [ main, 'feature/swift-6.4' ]
+    tags:
+      - 'v*.*.*'
   pull_request:
     branches: [ main ]
 
@@ -886,6 +888,16 @@ jobs:
             throw "No hatch pattern payload staged (neither Patterns\ nor Zephyr_ZephyrCore bundle) - hatch editing would have no patterns"
           }
 
+          # VERSION sidecar: AppInfo.sidecarVersion() reads this at runtime.
+          # Must match the rcedit/Inno version above.
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $sidecarVersion = "${{ github.ref_name }}".TrimStart("v")
+          } else {
+            $sidecarVersion = "0.0.${{ github.run_number }}"
+          }
+          $sidecarVersion | Set-Content -Path "$stageDir\VERSION" -NoNewline
+          Write-Host "Staged VERSION: $sidecarVersion"
+
           Write-Host "--- Staged files ---"
           Get-ChildItem $stageDir -Recurse | ForEach-Object { Write-Host "  $($_.FullName.Substring($stageDir.Length + 1))" }
 
@@ -943,22 +955,22 @@ jobs:
       # 11. Upload to Nightly Release
       # ------------------------------------------------------------------
       - name: Upload to Nightly Release
-        # Only publish from `main`. The workflow now also runs on branch pushes and pull requests
-        # (see the `on:` block), and without this guard a branch build would move the `nightly`
-        # tag and overwrite the public download with unreleased code.
-        if: github.ref == 'refs/heads/main'
+        # Publish from `main` (moving `nightly` tag) or from version tags
+        # (`vX.Y.Z` stable releases). Branch/PR builds upload artifacts only
+        # and must never move the public `nightly` tag.
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: Nightly Build
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'nightly' }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || 'Nightly Build' }}
           body: |
-            Automated nightly builds from `main` branch.
+            ${{ github.ref_type == 'tag' && format('Zephyr {0} stable release.', github.ref_name) || 'Automated nightly builds from `main` branch.' }}
 
             See [downloads page](https://joseph-montanez.github.io/zephyr/#download) for all platforms.
           files: |
             ${{ runner.temp }}\Zephyr-Windows-${{ matrix.arch }}.zip
             ${{ runner.temp }}\Zephyr-Setup-Windows-${{ matrix.arch }}.exe
-          prerelease: true
-          make_latest: true
+          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -16,6 +16,8 @@ on:
           - release
   push:
     branches: [ main, 'feature/swift-6.4' ]
+    tags:
+      - 'v*.*.*'
   pull_request:
     branches: [ main ]
 
@@ -379,8 +381,20 @@ jobs:
           # Ensure @rpath is configured on the executable
           install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_MACOS/$APP_NAME" 2>/dev/null || true
 
+          # Build version: tag (strip leading v) or nightly run-relative.
+          # AppInfo reads CFBundleShortVersionString at runtime, so this
+          # must track the same version the updater compares against.
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            BUNDLE_VERSION="${{ github.ref_name }}"
+            BUNDLE_VERSION="${BUNDLE_VERSION#v}"
+          else
+            BUNDLE_VERSION="0.0.${{ github.run_number }}"
+          fi
+          BUNDLE_BUILD="$(echo "$BUNDLE_VERSION" | tr '.' '\n' | sed 's/[^0-9]//g' | paste -sd '.' -)-$(date +%Y%m%d%H%M)"
+          echo "Stamping bundle version: $BUNDLE_VERSION (build $BUNDLE_BUILD)"
+
           # Create Info.plist
-          cat > "$APP_ROOT/Contents/Info.plist" << 'PLISTEOF'
+          cat > "$APP_ROOT/Contents/Info.plist" << PLISTEOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -402,9 +416,9 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>CFBundleShortVersionString</key>
-            <string>1.0</string>
+            <string>$BUNDLE_VERSION</string>
             <key>CFBundleVersion</key>
-            <string>1</string>
+            <string>$BUNDLE_BUILD</string>
             <key>LSMinimumSystemVersion</key>
             <string>12.0</string>
             <key>NSHighResolutionCapable</key>
@@ -449,23 +463,23 @@ jobs:
       # 9. Upload to Nightly Release
       # ------------------------------------------------------------------
       - name: Upload to Nightly Release
-        # Only publish from `main`. The workflow now also runs on branch pushes and pull requests
-        # (see the `on:` block), and without this guard a branch build would move the `nightly`
-        # tag and overwrite the public download with unreleased code.
-        if: github.ref == 'refs/heads/main'
+        # Publish from `main` (moving `nightly`) or version tags (stable).
+        # Branch/PR builds upload artifacts only and must never move the
+        # public `nightly` tag.
+        if: github.ref == 'refs/heads/main' || github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: nightly
-          name: Nightly Build
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || 'nightly' }}
+          name: ${{ github.ref_type == 'tag' && github.ref_name || 'Nightly Build' }}
           body: |
-            Automated nightly builds from `main` branch.
+            ${{ github.ref_type == 'tag' && format('Zephyr {0} stable release.', github.ref_name) || 'Automated nightly builds from `main` branch.' }}
 
             See [downloads page](https://joseph-montanez.github.io/zephyr/#download) for all platforms.
           files: |
             ${{ runner.temp }}/Zephyr-macOS-Universal.zip
             ${{ runner.temp }}/Zephyr-macOS-arm64.zip
             ${{ runner.temp }}/Zephyr-macOS-x64.zip
-          prerelease: true
-          make_latest: true
+          prerelease: ${{ github.ref_type != 'tag' }}
+          make_latest: ${{ github.ref_type == 'tag' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -88,6 +88,44 @@ struct ZephyrApp {
         // Apply the default dark/light theme styling to all ImGui windows.
         engine.ui.applyTheme()
 
+        // Update subsystem: bridge CHECKUPDATE / -CHECKUPDATE notifications
+        // from ZephyrCore to the store, preserve launch args across
+        // update-relaunch, and run the throttled background check.
+        let mcpArgPort = Self.mcpPortFlag()
+        UpdateStore.shared.originalArguments = CommandLine.arguments
+        // If we were relaunched by the updater, surface the result once.
+        if CommandLine.arguments.contains("--updated") || CommandLine.arguments.contains("/LAUNCH") {
+            if let pending = UpdateState.load().pendingVersion, !pending.isEmpty {
+                print("Updated to \(pending) — update complete.")
+                var s = UpdateState.load()
+                s.clearPending()
+                s.save()
+            }
+        }
+        _ = mcpArgPort
+        let store = UpdateStore.shared
+        NotificationCenter.default.addObserver(forName: Notification.Name("Zephyr.CheckUpdate.Manual"), object: nil, queue: nil) { _ in
+            Task { @MainActor in
+                store.isModalVisible = true
+                await store.runCheck(channel: UpdateState.load().channel, force: true, manual: true)
+            }
+        }
+        NotificationCenter.default.addObserver(forName: Notification.Name("Zephyr.CheckUpdate.Console"), object: nil, queue: nil) { _ in
+            Task { @MainActor in
+                // Console variant: no modal, report to the command line only.
+                await store.runCheck(channel: UpdateState.load().channel, force: true, manual: false)
+                if case .upToDate = store.phase {
+                    print("Zephyr \(AppInfo.currentVersionString) is up to date (\(UpdateState.load().channel.displayName)).")
+                } else if case .available(let info) = store.phase {
+                    print("Update available: \(info.versionString). Run CHECKUPDATE to install.")
+                } else if case .failed(let msg) = store.phase {
+                    print("Update check failed: \(msg)")
+                }
+                store.isModalVisible = false
+            }
+        }
+        store.startupCheck()
+
         // Optional in-process MCP server for AI-driven CAD work. The server
         // speaks HTTP JSON-RPC on localhost; the frame hook below drains
         // its loop-thread tasks every iteration (rendered or idle).

@@ -33,6 +33,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+CloseApplications=yes
+RestartApplications=yes
 UninstallDisplayName=Zephyr
 UninstallDisplayIcon={app}\Zephyr.exe
 SetupIconFile={#MyIconFile}
@@ -53,3 +55,26 @@ Name: "{autodesktop}\Zephyr"; Filename: "{app}\Zephyr.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Zephyr.exe"; Description: "{cm:LaunchProgram,Zephyr}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Zephyr.exe"; Description: "{cm:LaunchProgram,Zephyr}"; Parameters: "--updated"; Flags: nowait; Check: ShouldLaunchSilently
+
+[Code]
+var
+  LaunchSilently: Boolean;
+
+function ShouldLaunchSilently: Boolean;
+begin
+  Result := LaunchSilently;
+end;
+
+function InitializeSetup: Boolean;
+var
+  I: Integer;
+begin
+  LaunchSilently := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/LAUNCH') = 0 then
+      LaunchSilently := True;
+  end;
+  Result := True;
+end;
