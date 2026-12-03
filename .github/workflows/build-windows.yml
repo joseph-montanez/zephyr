@@ -658,8 +658,10 @@ jobs:
             "swiftCore.dll", "swiftCRT.dll", "swift_Concurrency.dll", "swiftSwiftOnoneSupport.dll",
             # concurrency / dispatch
             "swiftDispatch.dll", "dispatch.dll", "BlocksRuntime.dll",
-            # Foundation (Foundation.dll pulls the rest transitively)
+            # Foundation (Foundation.dll pulls the rest transitively;
+            # Networking is a direct import since CHECKUPDATE's URLSession)
             "Foundation.dll", "FoundationEssentials.dll", "FoundationInternationalization.dll", "_FoundationICU.dll",
+            "FoundationNetworking.dll",
             # overlays pulled in transitively
             "swift_StringProcessing.dll", "swift_RegexParser.dll", "swiftSynchronization.dll",
             "swiftObservation.dll", "swiftWinSDK.dll",
