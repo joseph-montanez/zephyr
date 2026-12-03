@@ -743,6 +743,18 @@ jobs:
           # RT_GROUP_ICON + version strings post-link with rcedit. The x64
           # tool runs emulated on the ARM64 runner and edits the resource
           # section of either architecture's PE.
+          #
+          # rcedit v2.0.0 corrupts lld-link executables (SwiftPM links with
+          # -debug:dwarf): it bumps PointerToSymbolTable by the size delta
+          # but drops the symbol table data, leaving a dangling pointer,
+          # and dumpbin then fails with "LNK1106: cannot seek". Stash the
+          # symbol table before stamping and put it back after (see
+          # packaging/windows/restore_pe_symbols.py).
+          $symfix = "${{ github.workspace }}\packaging\windows\restore_pe_symbols.py"
+          $symtab = "$env:TEMP\zephyr-symtab.bin"
+          python $symfix stash $exe $symtab
+          if ($LASTEXITCODE -ne 0) { throw "restore_pe_symbols.py stash failed with exit code $LASTEXITCODE" }
+
           $rcedit = "$env:TEMP\rcedit-x64.exe"
           Invoke-WebRequest -Uri "https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe" -OutFile $rcedit
 
@@ -761,6 +773,9 @@ jobs:
             --set-version-string "CompanyName" "Zephyr" `
             --set-version-string "OriginalFilename" "Zephyr.exe"
           if ($LASTEXITCODE -ne 0) { throw "rcedit failed with exit code $LASTEXITCODE" }
+
+          python $symfix restore $exe $symtab
+          if ($LASTEXITCODE -ne 0) { throw "restore_pe_symbols.py restore failed with exit code $LASTEXITCODE" }
 
           $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
           if ($vi.ProductName -ne "Zephyr") { throw "Icon/version stamp did not stick (ProductName='$($vi.ProductName)')" }

@@ -26,3 +26,15 @@ ISCC "/DMyAppVersion=1.0.0" "/DMySrcDir=C:\dev\pkg-arm64" packaging\windows\zeph
 CI instead passes the `RUNNER_TEMP\pkg-<arch>` stage dir, derives
 `MyAppVersion` from the tag (`v` stripped) or `0.0.<run_number>` for
 nightly, and uploads both the zip and the setup exe.
+
+## Exe icon stamping
+
+`build-windows.yml` step 9a stamps the app icon + version strings into
+`Zephyr.exe` with rcedit. rcedit v2.0.0 corrupts lld-link executables
+(SwiftPM links debug builds with `-debug:dwarf`, which puts the COFF
+symbol table after the last section): it shifts `PointerToSymbolTable`
+but drops the data, and `dumpbin` then fails with
+`LNK1106: invalid file or disk full: cannot seek`. Step 9a therefore
+stashes the symbol table with `restore_pe_symbols.py` before stamping
+and restores it after. The loader, Inno Setup, and version-info readers
+are unaffected either way; the restore just keeps PE tools happy.

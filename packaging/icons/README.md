@@ -20,7 +20,7 @@ python packaging/icons/generate_icons.py
 
 | Asset | Bundled by |
 |---|---|
-| `zephyr.ico` (16–256 px) | Windows: stamped into `Zephyr.exe` with rcedit (step 9a) and used as the Inno Setup icon (`SetupIconFile`) |
+| `zephyr.ico` (16–256 px) | Windows: stamped into `Zephyr.exe` with rcedit (step 9a) and used as the Inno Setup icon (`SetupIconFile`). The step also stash/restore's the PE symbol table around rcedit (`packaging/windows/restore_pe_symbols.py`) — rcedit v2.0.0 corrupts lld-link (SwiftPM) exes otherwise |
 | `AppIcon.iconset/` | macOS: `iconutil -c icns` → `Zephyr.app/Contents/Resources/AppIcon.icns`, referenced by `CFBundleIconFile` |
 | `zephyr.svg`, `png/zephyr-<n>.png` | Linux: AppImage + Flatpak hicolor themes (16–512 px + scalable), `.DirIcon` |
 | `zephyr.png` (512 px), `zephyr.svg` | Linux portable ZIP (for user-made launchers) |
