@@ -232,4 +232,24 @@ final class SelectionCyclingTests: XCTestCase {
             XCTAssertEqual(SelectionCyclingSettings.value, -2)
         }
     }
+
+    func testSelectionPopupEnterSelectsWithoutRepeatingEditCommand() {
+        XCTAssertTrue(SelectionCyclingResolver.isPopupOpen(hitCount: 2, popupNeedsOpen: false))
+        XCTAssertTrue(SelectionCyclingResolver.isPopupOpen(hitCount: 0, popupNeedsOpen: true))
+        XCTAssertFalse(SelectionCyclingResolver.isPopupOpen(hitCount: 0, popupNeedsOpen: false))
+
+        // Pressing Enter before clicking any row picks the highlighted keyboard row.
+        XCTAssertEqual(
+            SelectionCyclingResolver.popupRowIndexToAcceptOnEnter(
+                keyboardIndex: 1, hitCount: 3, selectionMatchesInitial: true),
+            1)
+        // Pressing Enter after clicking a row keeps the already-selected row.
+        XCTAssertNil(
+            SelectionCyclingResolver.popupRowIndexToAcceptOnEnter(
+                keyboardIndex: 0, hitCount: 3, selectionMatchesInitial: false))
+        // Out-of-bounds keyboard index is ignored safely.
+        XCTAssertNil(
+            SelectionCyclingResolver.popupRowIndexToAcceptOnEnter(
+                keyboardIndex: 3, hitCount: 3, selectionMatchesInitial: true))
+    }
 }

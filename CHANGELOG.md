@@ -2,6 +2,23 @@
 
 Monthly digest condensed from the git history. Instead of per-release notes, all changes are grouped by calendar month and summarized under **New Features** (brand-new capabilities), **New Commands** (new drawing/modify commands on existing features), **Improvements** (refinements to existing features), **DXF & File Formats**, **Bug Fixes**, **Maintenance** (toolchain, packaging, CI, housekeeping), and **Performance**. Fixes and refinements made to a feature during the same month it ships are folded into that feature's entry rather than listed again.
 
+## December 2026
+
+### DXF & File Formats
+- **Native DWG lineweights and polyline widths** - direct DWG import now preserves `LWPOLYLINE` constant widths, 2D polyline default start/end widths, and per-entity lineweight overrides, and defaults older R13/R14 drawings without a stored lineweight to `ByLayer` instead of `0.00 mm`.
+- **Native DWG hatch loop flags and island styles** - direct DWG import now reads each hatch's island-detection style and boundary loop flags (including textbox exclusion loops), matching DXF import behavior.
+- **Nested dimension block offsets and style overrides** - DXF (`12/22/32` clone point) and native DWG dimension insertion offsets are now applied when placing anonymous `*D` dimension blocks so nested dimensions stay aligned with their definition points and keep AutoCAD's cached geometry; regenerated dimensions also honor per-dimension `DSTYLE` overrides (`DIMSCALE`, `DIMASZ`, `DIMTSZ`, `DIMTAD`, and arrowhead block names).
+
+### Bug Fixes
+- **Hatch exclusions around text** - text boxes that straddle abutting hatch boundaries, overhang an outer boundary, or overlap islands and other text boxes are now cleanly cut out of every affected hatch region instead of letting hatch lines draw through letters (both DXF and native DWG).
+- **Abutting multi-loop hatches missing sections** - hatches built from adjacent loops that share edges or corner vertices no longer misclassify neighboring loops as nested holes and drop them from rendering; loop nesting now tests a strictly interior point (with a scanline fallback for concave shapes) across DXF import, native DWG import, boundary detection, and DXF export, while keeping tangent holes and concave islands nested accurately.
+- **Model-space lineweight thickness on HiDPI displays** - lineweights above `0.25 mm` now scale with the OS display scale using AutoCAD's model-space lineweight scale so heavier lines visibly stand out from thin lines (`<= 0.25 mm` stays a crisp 1 physical pixel, and positive polyline widths clamp to at least 1 physical pixel when zoomed out); the Properties panel also shows `dxf.polylineWidth` in XData again.
+- **Accented text baseline alignment** - TrueType SDF glyph layout now places every character relative to the font's shared baseline and glyph bearings instead of per-line ink bounds, so accented capitals (such as `Ó`), lowercase letters, and descenders line up on the same baseline with accents extending cleanly above cap height.
+- **Multi-line dimension text and architectural ticks** - dimension text overrides using MTEXT `\P` paragraph breaks now wrap onto separate lines instead of showing a literal `\P`, and architectural ticks render as thick diagonal slashes matching AutoCAD's `_ArchTick` instead of thin hairlines.
+- **Tapered polyline segments and arrowheads** - polyline segments whose start and end widths differ (such as arrowheads tapering to zero width) now render as filled triangles and trapezoids instead of uniform-width bars.
+- **Selection Cycling Enter key** - pressing Enter while the overlapping-objects popup is open now selects the highlighted item and closes the picker instead of repeating the previous command.
+- **Hidden dimension definition points** - AutoCAD's internal associative `POINT` markers on layer `Defpoints` inside anonymous `*D` dimension blocks are no longer rendered as visible dots or listed as selectable entities in the Block Editor (across both DXF and native DWG import), while standalone user `POINT` entities and dimension grips remain intact.
+
 ## November 2026
 
 ### New Features

@@ -553,4 +553,55 @@ final class HatchIslandAndBackgroundTests: XCTestCase {
         cmd.initFromEntity(entity)
         XCTAssertEqual(cmd.currentPatternName, "ANSI31")
     }
+
+    func testClassifyLoopsAbuttingSiblingsAndTangentHoleAndConcaveIsland() {
+        // Two pairs of abutting DAD2F-style polygons sharing edges and vertices.
+        let loop4 = [
+            Vector3(x: -0.2364, y: 0.3321, z: 0),
+            Vector3(x: -3.7322, y: 0.3321, z: 0),
+            Vector3(x: -3.7322, y: 0.5725, z: 0),
+            Vector3(x: 0.1078, y: 0.5725, z: 0),
+            Vector3(x: 0.1078, y: 0.5329, z: 0),
+            Vector3(x: 0.0331, y: 0.4893, z: 0),
+        ]
+        let loop6 = [
+            Vector3(x: -3.7322, y: -3.0279, z: 0),
+            Vector3(x: -3.9726, y: -3.0279, z: 0),
+            Vector3(x: -3.9726, y: 0.5725, z: 0),
+            Vector3(x: -3.7322, y: 0.5725, z: 0),
+            Vector3(x: -3.7322, y: 0.3321, z: 0),
+        ]
+        let abuttingRegions = CADBoundaryDetector.classifyLoops([loop4, loop6], islandStyle: 0)
+        XCTAssertEqual(abuttingRegions.count, 2)
+        XCTAssertTrue(abuttingRegions.allSatisfy { $0.holes.isEmpty })
+
+        // Tangent hole sharing an outer boundary edge still classifies as a hole,
+        // and a concave C-shaped island whose centroid lies outside itself still nests.
+        let outer = [
+            Vector3(x: 0, y: 0, z: 0),
+            Vector3(x: 100, y: 0, z: 0),
+            Vector3(x: 100, y: 100, z: 0),
+            Vector3(x: 0, y: 100, z: 0),
+        ]
+        let tangentHole = [
+            Vector3(x: 0, y: 10, z: 0),
+            Vector3(x: 90, y: 10, z: 0),
+            Vector3(x: 90, y: 90, z: 0),
+            Vector3(x: 0, y: 90, z: 0),
+        ]
+        let concaveIsland = [
+            Vector3(x: 20, y: 20, z: 0),
+            Vector3(x: 80, y: 20, z: 0),
+            Vector3(x: 80, y: 35, z: 0),
+            Vector3(x: 35, y: 35, z: 0),
+            Vector3(x: 35, y: 65, z: 0),
+            Vector3(x: 80, y: 65, z: 0),
+            Vector3(x: 80, y: 80, z: 0),
+            Vector3(x: 20, y: 80, z: 0),
+        ]
+        let nestedRegions = CADBoundaryDetector.classifyLoops([outer, tangentHole, concaveIsland], islandStyle: 0)
+        XCTAssertEqual(nestedRegions.count, 2)
+        XCTAssertEqual(nestedRegions[0].holes.count, 1)
+        XCTAssertEqual(nestedRegions[1].holes.count, 0)
+    }
 }

@@ -468,6 +468,50 @@ public enum CADPrimitiveGenerator {
             return PrimitiveSpec(type: .line, points: [p1, p2], rects: [], corners: [], z: z, color: color, lineWeight: weight, geomWidth: transformedGeomWidth, isTrueColor: effectiveIsTrueColor)
         }
 
+        func appendVariableWidthSegment(p0: Vector3, p1: Vector3, rawWidth0: Double, rawWidth1: Double) {
+            let w0 = Swift.max(0.0, rawWidth0 * geometryScale)
+            let w1 = Swift.max(0.0, rawWidth1 * geometryScale)
+            if abs(w0 - w1) <= 1e-9 {
+                specs.append(PrimitiveSpec(
+                    type: .line,
+                    points: [renderPoint(p0), renderPoint(p1)],
+                    rects: [], corners: [], z: z, color: finalColor,
+                    lineWeight: lineWeight,
+                    geomWidth: (w0 + w1) * 0.5,
+                    isTrueColor: effectiveIsTrueColor))
+                return
+            }
+            let dx = p1.x - p0.x
+            let dy = p1.y - p0.y
+            let len = hypot(dx, dy)
+            guard len > 1e-12 else { return }
+            let nx = -dy / len
+            let ny = dx / len
+            let h0 = w0 * 0.5
+            let h1 = w1 * 0.5
+            var corners: [Vector3] = []
+            corners.reserveCapacity(4)
+            if h0 > 1e-12 {
+                corners.append(Vector3(x: p0.x + nx * h0, y: p0.y + ny * h0, z: p0.z))
+                corners.append(Vector3(x: p0.x - nx * h0, y: p0.y - ny * h0, z: p0.z))
+            } else {
+                corners.append(p0)
+            }
+            if h1 > 1e-12 {
+                corners.append(Vector3(x: p1.x - nx * h1, y: p1.y - ny * h1, z: p1.z))
+                corners.append(Vector3(x: p1.x + nx * h1, y: p1.y + ny * h1, z: p1.z))
+            } else {
+                corners.append(p1)
+            }
+            guard corners.count >= 3 else { return }
+            let triangles = CADTessellator.triangulatePolygon(corners.map(renderPoint))
+            guard !triangles.isEmpty else { return }
+            specs.append(PrimitiveSpec(
+                type: .fillRect,
+                points: [], rects: [], corners: triangles, z: z, color: finalColor,
+                isTrueColor: effectiveIsTrueColor))
+        }
+
         func makePathSpecs(points: [SDL_FPoint], dashPattern: [Double]?, scale: Double, weight: Double, z: Double, color: (UInt8, UInt8, UInt8, UInt8)) -> [PrimitiveSpec] {
             guard points.count >= 2 else { return [] }
             
@@ -738,14 +782,11 @@ public enum CADPrimitiveGenerator {
                         for index in 0..<(samples.count - 1) {
                             let width0 = vertex.startWidth + (vertex.endWidth - vertex.startWidth) * samples[index].localT
                             let width1 = vertex.startWidth + (vertex.endWidth - vertex.startWidth) * samples[index + 1].localT
-                            let width = Swift.max(0, (width0 + width1) * 0.5 * geometryScale)
-                            specs.append(PrimitiveSpec(
-                                type: .line,
-                                points: [renderPoint(samples[index].point), renderPoint(samples[index + 1].point)],
-                                rects: [], corners: [], z: z, color: finalColor,
-                                lineWeight: lineWeight,
-                                geomWidth: width,
-                                isTrueColor: effectiveIsTrueColor))
+                            appendVariableWidthSegment(
+                                p0: samples[index].point,
+                                p1: samples[index + 1].point,
+                                rawWidth0: width0,
+                                rawWidth1: width1)
                         }
                     }
                 } else if dashPattern != nil && !path.lineTypeGenerationEnabled {
@@ -791,14 +832,11 @@ public enum CADPrimitiveGenerator {
                         let p1 = transform.transformPoint(renderPath.point(onSegment: segment, t: t1))
                         let width0 = vertex.startWidth + (vertex.endWidth - vertex.startWidth) * t0
                         let width1 = vertex.startWidth + (vertex.endWidth - vertex.startWidth) * t1
-                        let width = Swift.max(0, (width0 + width1) * 0.5 * geometryScale)
-                        specs.append(PrimitiveSpec(
-                            type: .line,
-                            points: [renderPoint(p0), renderPoint(p1)],
-                            rects: [], corners: [], z: z, color: finalColor,
-                            lineWeight: lineWeight,
-                            geomWidth: width,
-                            isTrueColor: effectiveIsTrueColor))
+                        appendVariableWidthSegment(
+                            p0: p0,
+                            p1: p1,
+                            rawWidth0: width0,
+                            rawWidth1: width1)
                     }
                 }
             } else if dashPattern != nil && !renderPath.lineTypeGenerationEnabled {
@@ -1367,14 +1405,12 @@ public enum CADPrimitiveGenerator {
                 }
                 let transformedOuter = outer.map { transform.transformPoint($0) }
                 let transformedHoles = holes.map { $0.map { transform.transformPoint($0) } }
-                let patternPolygon = transformedHoles.isEmpty
-                    ? transformedOuter
-                    : DXFHatchGenerator.connectHoles(outer: transformedOuter, holes: transformedHoles)
-                let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: patternPolygon)
+                let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: transformedOuter)
                 let spacing = max(nominalSpacing, adaptiveMinimumSpacing)
 
                 let hatchLines = DXFHatchGenerator.generatePatternHatch(
-                    polygon: patternPolygon,
+                    outer: transformedOuter,
+                    holes: transformedHoles,
                     patternName: pattern,
                     scale: transformedHatchScale,
                     angleDegrees: hatchAngle * 180.0 / .pi,

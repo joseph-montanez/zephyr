@@ -124,8 +124,9 @@ public enum BlockLibraryService {
         return stamp >= entry.modified
     }
 
-    /// Serial ODA lane: at most one converter process at a time, no matter
-    /// how many background parses are in flight.
+    /// Serial DWG lane: at most one converter process at a time, no matter
+    /// how many background parses are in flight. Goes through DWGFileIO so
+    /// the backend toggle applies; native backends bypass the cache below.
     private actor SerialODALane {
         static let shared = SerialODALane()
 
@@ -134,21 +135,24 @@ public enum BlockLibraryService {
             try? fm.createDirectory(
                 at: destination.deletingLastPathComponent(),
                 withIntermediateDirectories: true)
-            try ODADWGConverter.convertSync(
-                input: source, output: destination, toFormat: "DXF")
+            try DWGFileIO.syncConvertDWGToDXF(input: source, output: destination)
         }
     }
 
     // MARK: - Bundle resolution (background)
 
     /// Local parse path for any supported source: the source itself for
-    /// `.dxf`/`.eab`, or the serial-lane converted DXF cache for `.dwg`.
-    /// All ODA conversion funnels through here, so background parses never
-    /// spawn concurrent converter processes.
+    /// `.dxf`/`.eab` (and `.dwg` under the native backend, which decodes
+    /// DWG directly), or the serial-lane converted DXF cache for `.dwg`
+    /// under ODA. All DWG conversion funnels through here, so background
+    /// parses never spawn concurrent converter processes.
     static func resolveLocalURL(sourcePath: String) async throws -> URL {
         let ext = (sourcePath as NSString).pathExtension.lowercased()
         guard FileManager.default.fileExists(atPath: sourcePath) else {
             throw DrawingFileInsert.InsertError.fileNotFound(sourcePath)
+        }
+        if ext == "dwg", DWGBackend.useNative {
+            return URL(fileURLWithPath: sourcePath)
         }
         guard ext == "dwg" else {
             guard supportedExtensions.contains(ext) else {

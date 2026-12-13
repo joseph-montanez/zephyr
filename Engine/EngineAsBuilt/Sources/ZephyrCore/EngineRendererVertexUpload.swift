@@ -398,6 +398,7 @@ extension EngineRenderer {
         ctx.lastCameraZoom = result.builtZoom
         ctx.cachedMutationGen = result.mutationGen
         ctx.cachedPaletteGen = paletteGen
+        ctx.cachedDisplayScale = result.displayScale
         ctx.lastHatchVerts = result.hatchVerts
         ctx.lastVertexCapped = result.capped
         ctx.builtAtlasGeneration = result.atlasGeneration
@@ -522,6 +523,7 @@ extension EngineRenderer {
         viewportWidth: Int32,
         viewportHeight: Int32,
         pixelScale: Float,
+        displayScale: Float = 1.0,
         geometry: GeometryManager,
         paletteGen: Int,
         useLightDisplayPalette: Bool,
@@ -586,6 +588,7 @@ extension EngineRenderer {
 
         let capturedZoom = zoom
         let capturedPixelScale = pixelScale
+        let capturedDisplayScale = displayScale
         let capturedAA = antiAliasLines
         let capturedHairlineQuads = usesTriangleHairlines
         let capturedMutationGen = mutationGen
@@ -597,6 +600,7 @@ extension EngineRenderer {
                 token: token,
                 cameraZoom: capturedZoom,
                 pixelScale: capturedPixelScale,
+                displayScale: capturedDisplayScale,
                 antiAliasLines: capturedAA,
                 hairlineQuads: capturedHairlineQuads,
                 region: region,
@@ -628,6 +632,7 @@ extension EngineRenderer {
         ctx.lastCameraZoom = result.builtZoom
         ctx.cachedMutationGen = result.mutationGen
         ctx.cachedPaletteGen = ctx.pendingSwapPaletteGen
+        ctx.cachedDisplayScale = result.displayScale
         ctx.lastHatchVerts = result.hatchVerts
         ctx.lastVertexCapped = result.capped
         ctx.builtAtlasGeneration = result.atlasGeneration

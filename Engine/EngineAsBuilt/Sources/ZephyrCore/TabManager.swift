@@ -771,18 +771,7 @@ public final class TabManager {
             return try openEAB(url: url)
         }
         if ext == "dwg" {
-            // Convert DWG → DXF via ODA FileConverter, then import the DXF.
-            guard ODADWGConverter.isAvailable else {
-                throw ODADWGConvertError.converterNotFound
-            }
-            let tempDXF = FileManager.default.temporaryDirectory
-                .appendingPathComponent("dwg-import-\(UUID().uuidString).dxf")
-            defer { try? FileManager.default.removeItem(at: tempDXF) }
-
-            try ODADWGConverter.convertSync(input: url, output: tempDXF, toFormat: "DXF")
-            print("[TabManager] DWG converted to DXF, importing...")
-
-            let imported = try DXFImporter.importDXFViews(filePath: tempDXF.path)
+            let imported = try DWGFileIO.syncReadImport(url: url)
             print("[TabManager] DWG import: \(imported.layers.count) layers, \(imported.blocks.count) blocks, \(imported.entities.count) entities")
 
             return appendImportedTab(
@@ -2970,20 +2959,11 @@ public final class TabManager {
             try PDFExporter.export(document: tab.document, to: url, backgroundColor: bg)
         } else if ext == "dwg" {
             warnAboutDXFXrefTargets(tab: tab, url: url)
-            // Save as DXF to temp, then convert to DWG via ODA FileConverter.
-            guard ODADWGConverter.isAvailable else {
-                throw ODADWGConvertError.converterNotFound
-            }
-            let tempDXF = FileManager.default.temporaryDirectory
-                .appendingPathComponent("dwg-export-\(UUID().uuidString).dxf")
-            defer { try? FileManager.default.removeItem(at: tempDXF) }
-
-            try DXFExporter.export(
-                views: tab.drawingViews, to: tempDXF, dxfVersion: dxfVersion, sheetSetHint: saveHint,
+            try DWGFileIO.syncWriteDWGViews(
+                views: tab.drawingViews, to: url, dxfVersion: dxfVersion, sheetSetHint: saveHint,
                 tileMode: tab.drawingViews[tab.activeViewIndex].kind == .sheet ? 0 : 1,
                 psltscale: tab.drawingViews[tab.activeViewIndex].document.paperSpaceLinetypeScale,
                 namedSetups: tab.namedPageSetups)
-            try ODADWGConverter.convertSync(odaVersion: ODADWGConverter.odaVersion(for: dxfVersion), input: tempDXF, output: url, toFormat: "DWG")
         } else {
             try DXFExporter.export(
                 views: tab.drawingViews, to: url, dxfVersion: dxfVersion, sheetSetHint: saveHint,
@@ -3276,25 +3256,15 @@ public final class TabManager {
                     options: exportOptions
                 )
             } else if ext == "dwg" {
-                guard ODADWGConverter.isAvailable else {
-                    throw ODADWGConvertError.converterNotFound
-                }
-                let tempDXF = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("dwg-async-\(UUID().uuidString).dxf")
-                defer { try? FileManager.default.removeItem(at: tempDXF) }
-
-                try DXFExporter.export(
+                try await DWGFileIO.asyncWriteDWGSnapshots(
                     snapshots: snapshot.drawingViews,
-                    to: tempDXF,
+                    to: targetURL,
                     dxfVersion: dxfVersion, sheetSetHint: snapshotHint,
                     tileMode: snapshotTileMode,
                     psltscale: snapshotPsltscale,
                     progress: progressHandler,
                     namedSetups: snapshot.namedPageSetups,
                 )
-                progressHandler?(0.9)
-                try await ODADWGConverter.convert(odaVersion: ODADWGConverter.odaVersion(for: dxfVersion), input: tempDXF, output: targetURL, toFormat: "DWG")
-                progressHandler?(1.0)
             } else {
                 try DXFExporter.export(
                     snapshots: snapshot.drawingViews,
@@ -3659,33 +3629,19 @@ public final class TabManager {
                 initialModelView: nil))
         }
 
-        var tempDXF: URL? = nil
-        let dxfPath: URL
+        let imported: DXFImportResult
         if ext == "dwg" {
-            guard ODADWGConverter.isAvailable else {
-                throw ODADWGConvertError.converterNotFound
-            }
             publishLoadProgress(
                 tabID: tabID, loadID: loadID, progress: 0.05,
-                phase: .converting, statusText: "Converting DWG via ODA…")
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("dwg-import-\(UUID().uuidString).dxf")
-            tempDXF = tmp
-            try await ODADWGConverter.convert(input: url, output: tmp, toFormat: "DXF")
-            print("[TabManager] DWG converted to DXF, importing...")
-            dxfPath = tmp
+                phase: .converting, statusText: "Converting DWG…")
+            imported = try await DWGFileIO.asyncReadImport(url: url)
         } else {
-            dxfPath = url
+            try Task.checkCancellation()
+            publishLoadProgress(
+                tabID: tabID, loadID: loadID, progress: 0.1,
+                phase: .parsing, statusText: "Parsing drawing…")
+            imported = try DXFImporter.importDXFViews(filePath: url.path)
         }
-        defer {
-            if let tmp = tempDXF { try? FileManager.default.removeItem(at: tmp) }
-        }
-
-        try Task.checkCancellation()
-        publishLoadProgress(
-            tabID: tabID, loadID: loadID, progress: ext == "dwg" ? 0.25 : 0.1,
-            phase: .parsing, statusText: "Parsing drawing…")
-        let imported = try DXFImporter.importDXFViews(filePath: dxfPath.path)
         print("[TabManager] Background import: \(imported.layers.count) layers, \(imported.blocks.count) blocks, \(imported.entities.count) entities, \(imported.views.count) views")
 
         try Task.checkCancellation()

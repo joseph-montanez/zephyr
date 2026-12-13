@@ -568,9 +568,9 @@ public final class WblockCommand: FeatureCommand {
         return try resolveTarget(resolved.path)
     }
 
-    /// Write prepared views to `url`: DXF directly, DWG via a temp DXF +
-    /// ODA FileConverter (the same pipeline as Save As DWG). Throws
-    /// without touching `url` when the converter is missing or fails.
+    /// Write prepared views to `url`: DXF directly, DWG via the configured
+    /// DWGBackend (the same pipeline as Save As DWG). Throws without
+    /// touching `url` when the backend is unavailable or fails.
     static func writeExport(
         views: [DrawingView], to url: URL,
         format: WblockFormat, dxfVersion: DXFVersion
@@ -579,16 +579,7 @@ public final class WblockCommand: FeatureCommand {
         case .dxf:
             try DXFExporter.export(views: views, to: url, dxfVersion: dxfVersion)
         case .dwg:
-            guard ODADWGConverter.isAvailable else {
-                throw ODADWGConvertError.converterNotFound
-            }
-            let tempDXF = FileManager.default.temporaryDirectory
-                .appendingPathComponent("wblock-\(UUID().uuidString).dxf")
-            defer { try? FileManager.default.removeItem(at: tempDXF) }
-            try DXFExporter.export(views: views, to: tempDXF, dxfVersion: dxfVersion)
-            try ODADWGConverter.convertSync(
-                odaVersion: ODADWGConverter.odaVersion(for: dxfVersion),
-                input: tempDXF, output: url, toFormat: "DWG")
+            try DWGFileIO.syncWriteDWGViews(views: views, to: url, dxfVersion: dxfVersion)
         }
     }
 

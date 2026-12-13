@@ -254,19 +254,39 @@ public enum DXFHatchGenerator {
         angleDegrees: Double,
         minimumSpacing: Double = 0.0
     ) -> [CADPrimitive] {
-        guard polygon.count >= 3 else { return [] }
+        generatePatternHatch(
+            outer: polygon,
+            holes: [],
+            patternName: patternName,
+            scale: scale,
+            angleDegrees: angleDegrees,
+            minimumSpacing: minimumSpacing
+        )
+    }
+
+    public static func generatePatternHatch(
+        outer: [Vector3],
+        holes: [[Vector3]],
+        patternName: String,
+        scale: Double,
+        angleDegrees: Double,
+        minimumSpacing: Double = 0.0
+    ) -> [CADPrimitive] {
+        guard outer.count >= 3 else { return [] }
 
         let key = patternName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if key.isEmpty || key == "SOLID" { return [] }
 
         let safeScale = max(abs(scale), 1e-9)
         let extraAngle = angleDegrees * .pi / 180.0
+        let validHoles = holes.filter { $0.count >= 3 }
 
         if let definition = patternDefinition(for: key), !definition.lines.isEmpty {
             var out: [CADPrimitive] = []
             for line in definition.lines {
                 out.append(contentsOf: generateDefinitionLine(
-                    polygon: polygon,
+                    outer: outer,
+                    holes: validHoles,
                     definitionLine: line,
                     scale: safeScale,
                     extraAngleRad: extraAngle,
@@ -280,7 +300,7 @@ public enum DXFHatchGenerator {
         // something usable, so use the pattern angle/scale as a user-defined
         // parallel-line hatch instead of silently dropping the fill.
         let spacing = max(1.0, max(minimumSpacing, 10.0 * safeScale))
-        return generateLineHatch(polygon: polygon, spacing: spacing, angleRad: extraAngle)
+        return generateLineHatch(outer: outer, holes: validHoles, spacing: spacing, angleRad: extraAngle)
     }
 
     public static func generateDotHatch(polygon: [Vector3], spacing: Double) -> [CADPrimitive] {
@@ -324,6 +344,15 @@ public enum DXFHatchGenerator {
     }
 
     public static func generateLineHatch(polygon: [Vector3], spacing: Double, angleRad: Double) -> [CADPrimitive] {
+        generateLineHatch(outer: polygon, holes: [], spacing: spacing, angleRad: angleRad)
+    }
+
+    public static func generateLineHatch(
+        outer: [Vector3],
+        holes: [[Vector3]],
+        spacing: Double,
+        angleRad: Double
+    ) -> [CADPrimitive] {
         let definitionLine = DXFHatchPatternLine(
             angleDegrees: angleRad * 180.0 / .pi,
             base: .zero,
@@ -331,7 +360,8 @@ public enum DXFHatchGenerator {
             dashes: []
         )
         return generateDefinitionLine(
-            polygon: polygon,
+            outer: outer,
+            holes: holes.filter { $0.count >= 3 },
             definitionLine: definitionLine,
             scale: 1.0,
             extraAngleRad: 0.0,
@@ -397,13 +427,14 @@ public enum DXFHatchGenerator {
     // MARK: - Definition-line generator
 
     private static func generateDefinitionLine(
-        polygon: [Vector3],
+        outer: [Vector3],
+        holes: [[Vector3]],
         definitionLine: DXFHatchPatternLine,
         scale: Double,
         extraAngleRad: Double,
         minimumSpacing: Double
     ) -> [CADPrimitive] {
-        guard polygon.count >= 3 else { return [] }
+        guard outer.count >= 3 else { return [] }
 
         let angleRad = definitionLine.angleDegrees * .pi / 180.0 + extraAngleRad
         let cosA = cos(-angleRad)
@@ -418,7 +449,19 @@ public enum DXFHatchGenerator {
             Vector3(x: p.x * cosBack - p.y * sinBack, y: p.x * sinBack + p.y * cosBack, z: p.z)
         }
 
-        let rotatedPoly = polygon.map(rotateToLineSpace)
+        let rotatedOuter = outer.map(rotateToLineSpace)
+        let rotatedHoles: [(poly: [Vector3], minY: Double, maxY: Double)] = holes.compactMap { hole in
+            guard hole.count >= 3 else { return nil }
+            let rotated = hole.map(rotateToLineSpace)
+            var hMinY = Double.infinity
+            var hMaxY = -Double.infinity
+            for p in rotated {
+                hMinY = min(hMinY, p.y)
+                hMaxY = max(hMaxY, p.y)
+            }
+            return (poly: rotated, minY: hMinY, maxY: hMaxY)
+        }
+
         let base = Vector3(x: definitionLine.base.x * scale, y: definitionLine.base.y * scale, z: 0)
         let rawSpacing = abs(definitionLine.offset.y * scale)
         let spacing = max(1e-9, max(rawSpacing, minimumSpacing))
@@ -427,7 +470,7 @@ public enum DXFHatchGenerator {
 
         var minY = Double.infinity
         var maxY = -Double.infinity
-        for p in rotatedPoly {
+        for p in rotatedOuter {
             minY = min(minY, p.y)
             maxY = max(maxY, p.y)
         }
@@ -439,37 +482,89 @@ public enum DXFHatchGenerator {
         var prims: [CADPrimitive] = []
         for lineIndex in startIndex...endIndex {
             let yVal = base.y + Double(lineIndex) * spacing
-            var intersections: [Double] = []
-            var j = rotatedPoly.count - 1
-            for i in 0..<rotatedPoly.count {
-                let p1 = rotatedPoly[i]
-                let p2 = rotatedPoly[j]
-                if (p1.y > yVal && p2.y <= yVal) || (p2.y > yVal && p1.y <= yVal) {
-                    if abs(p2.y - p1.y) > 1e-9 {
-                        let xVal = p1.x + (yVal - p1.y) * (p2.x - p1.x) / (p2.y - p1.y)
-                        intersections.append(xVal)
-                    }
+            var intervals = scanlineIntervals(for: rotatedOuter, at: yVal)
+            if intervals.isEmpty { continue }
+
+            for hole in rotatedHoles where yVal >= hole.minY - 1e-9 && yVal <= hole.maxY + 1e-9 {
+                let holeIntervals = scanlineIntervals(for: hole.poly, at: yVal)
+                if !holeIntervals.isEmpty {
+                    intervals = subtractScanlineIntervals(intervals, removing: holeIntervals)
+                    if intervals.isEmpty { break }
                 }
-                j = i
             }
-            intersections.sort()
 
             let phase = base.x + Double(lineIndex) * lineAdvance
-            var k = 0
-            while k + 1 < intersections.count {
+            for interval in intervals {
                 appendClippedPatternSegments(
-                    x1: intersections[k],
-                    x2: intersections[k + 1],
+                    x1: interval.0,
+                    x2: interval.1,
                     y: yVal,
                     dashes: dashes,
                     phase: phase,
                     rotateBack: rotateBack,
                     into: &prims
                 )
-                k += 2
             }
         }
         return prims
+    }
+
+    private static func scanlineIntervals(for rotatedPoly: [Vector3], at yVal: Double) -> [(Double, Double)] {
+        guard rotatedPoly.count >= 3 else { return [] }
+        var intersections: [Double] = []
+        var j = rotatedPoly.count - 1
+        for i in 0..<rotatedPoly.count {
+            let p1 = rotatedPoly[i]
+            let p2 = rotatedPoly[j]
+            if (p1.y > yVal && p2.y <= yVal) || (p2.y > yVal && p1.y <= yVal) {
+                if abs(p2.y - p1.y) > 1e-9 {
+                    let xVal = p1.x + (yVal - p1.y) * (p2.x - p1.x) / (p2.y - p1.y)
+                    intersections.append(xVal)
+                }
+            }
+            j = i
+        }
+        intersections.sort()
+        var intervals: [(Double, Double)] = []
+        var k = 0
+        while k + 1 < intersections.count {
+            let start = intersections[k]
+            let end = intersections[k + 1]
+            if end - start > 1e-9 {
+                intervals.append((start, end))
+            }
+            k += 2
+        }
+        return intervals
+    }
+
+    private static func subtractScanlineIntervals(
+        _ intervals: [(Double, Double)],
+        removing cuts: [(Double, Double)]
+    ) -> [(Double, Double)] {
+        var current = intervals
+        for cut in cuts {
+            let cutStart = cut.0
+            let cutEnd = cut.1
+            guard cutEnd - cutStart > 1e-9 else { continue }
+            var next: [(Double, Double)] = []
+            next.reserveCapacity(current.count)
+            for interval in current {
+                if interval.1 <= cutStart + 1e-9 || interval.0 >= cutEnd - 1e-9 {
+                    next.append(interval)
+                } else {
+                    if interval.0 < cutStart - 1e-9 {
+                        next.append((interval.0, cutStart))
+                    }
+                    if interval.1 > cutEnd + 1e-9 {
+                        next.append((cutEnd, interval.1))
+                    }
+                }
+            }
+            current = next
+            if current.isEmpty { break }
+        }
+        return current
     }
 
     private static func appendClippedPatternSegments(

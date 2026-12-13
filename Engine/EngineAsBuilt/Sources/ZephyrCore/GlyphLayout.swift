@@ -447,6 +447,7 @@ extension EngineTextManager {
             var scale: Double
             var kernCanon: Double
             var advanceCanon: Double
+            var spreadCanon: Double
             var fakeBold: Bool
         }
 
@@ -477,6 +478,7 @@ extension EngineTextManager {
                         slots.append(CharSlot(
                             entry: entry, scale: run.scale,
                             kernCanon: kern, advanceCanon: Double(m.advance) * run.scale,
+                            spreadCanon: Double(runInfo.spreadPx),
                             fakeBold: fakeBold))
                         continue
                     }
@@ -488,6 +490,7 @@ extension EngineTextManager {
                         slots.append(CharSlot(
                             entry: nil, scale: run.scale,
                             kernCanon: kern, advanceCanon: Double(m.advance) * run.scale,
+                            spreadCanon: 0,
                             fakeBold: false))
                         continue
                     }
@@ -507,36 +510,30 @@ extension EngineTextManager {
                     slots.append(CharSlot(
                         entry: packed, scale: run.scale,
                         kernCanon: kern, advanceCanon: Double(m.advance) * run.scale,
+                        spreadCanon: Double(runInfo.spreadPx),
                         fakeBold: fakeBold))
                 }
             }
             lineSlots.append(slots)
         }
 
-        // ---- Pass 2: line ink boxes from packed cells ----
-        var lineTops: [Double] = []
-        var lineBottoms: [Double] = []
+        // ---- Pass 2: line scales and widths ----
+        var lineMaxScales: [Double] = []
         var lineWidthsWorld: [Double] = []
+        lineMaxScales.reserveCapacity(lineSlots.count)
+        lineWidthsWorld.reserveCapacity(lineSlots.count)
         for slots in lineSlots {
-            var top = 0.0, bottom = 0.0, widthCanon = 0.0
+            var maxScale = 0.0, widthCanon = 0.0
             for s in slots {
                 widthCanon += (s.kernCanon + s.advanceCanon / max(s.scale, 1e-9)) * s.scale
-                if let e = s.entry {
-                    let iTop = (Double(e.bearingY) + Double(e.padT)) * s.scale
-                    let iBottom = (Double(e.bearingY) - Double(e.cellH - e.padB)) * s.scale
-                    top = max(top, iTop)
-                    bottom = min(bottom, iBottom)
-                }
+                maxScale = max(maxScale, s.scale)
             }
-            lineTops.append(top)
-            lineBottoms.append(bottom)
+            lineMaxScales.append(maxScale > 0 ? maxScale : 1.0)
             lineWidthsWorld.append(widthCanon * horizontalWpp)
         }
 
-        var lastLineHeight = max(base.lineHeightPx, 1.0) * wppEff
-        if let last = lineSlots.indices.last {
-            lastLineHeight = max(lineTops[last] - lineBottoms[last], 1.0) * wppEff
-        }
+        let lastLineScale = lineMaxScales.last ?? 1.0
+        let lastLineHeight = max(base.lineHeightPx * lastLineScale, 1.0) * wppEff
         let blockHeight = Double(max(lines.count, 1) - 1) * lineHeightWorld + lastLineHeight
         let baseY: Double
         if spec.alignH == 4 {
@@ -570,10 +567,10 @@ extension EngineTextManager {
                 maxWidth: spec.maxWidth,
                 specAlignH: spec.alignH,
                 specFitWidth: spec.fitWidth)
-            let inkH = max(lineTops[li] - lineBottoms[li], 1.0)
-            let lineHeightActual = inkH * wppEff
+            let lineScale = lineMaxScales[li]
+            let lineHeightActual = max(base.lineHeightPx * lineScale, 1.0) * wppEff
             let offsetY = baseY + Double(li) * lineHeightWorld
-            let baselineLocalY = offsetY - lineBottoms[li] * wppEff
+            let baselineLocalY = offsetY + base.ascentPx * lineScale * wppEff
             let lineCenterY = offsetY + lineHeightActual * 0.5
             let topShift = shearK * lineHeightActual
             var penCanon = 0.0
@@ -591,12 +588,12 @@ extension EngineTextManager {
                 if let e = s.entry {
                     let wppRun = wppEff * s.scale
                     let hwppRun = horizontalWpp * s.scale
-                    let leftW = offsetX + (penCanon + Double(e.bearingX - e.padL) * s.scale) * horizontalWpp
-                    let topW = baselineLocalY + Double(e.bearingY + e.padT) * wppRun
+                    let leftW = offsetX + (penCanon + (Double(e.bearingX) - s.spreadCanon) * s.scale) * horizontalWpp
+                    let cellTopY = baselineLocalY - (Double(e.bearingY) + s.spreadCanon) * wppRun
                     let rightW = leftW + Double(e.cellW) * hwppRun
-                    let bottomW = topW - Double(e.cellH) * wppRun
-                    let corners = [place(leftW, topW), place(rightW, topW),
-                                   place(rightW, bottomW), place(leftW, bottomW)]
+                    let cellBottomY = cellTopY + Double(e.cellH) * wppRun
+                    let corners = [place(leftW, cellBottomY), place(rightW, cellBottomY),
+                                   place(rightW, cellTopY), place(leftW, cellTopY)]
                     let uv = SDL_FRect(x: e.uvX, y: e.uvY, w: e.uvW, h: e.uvH)
                     quads.append(GlyphQuad(
                         corners: corners, uv: uv, color: spec.color, entityIndex: entityIndex))
@@ -604,8 +601,8 @@ extension EngineTextManager {
                         // Simulated bold: second strike one layout pixel
                         // right, mirroring the sprite double-draw.
                         let shift = wppEff * 64.0 / max(Double(spec.fontSize), 1.0)
-                        let corners2 = [place(leftW + shift, topW), place(rightW + shift, topW),
-                                        place(rightW + shift, bottomW), place(leftW + shift, bottomW)]
+                        let corners2 = [place(leftW + shift, cellBottomY), place(rightW + shift, cellBottomY),
+                                        place(rightW + shift, cellTopY), place(leftW + shift, cellTopY)]
                         quads.append(GlyphQuad(
                             corners: corners2, uv: uv, color: spec.color, entityIndex: entityIndex))
                     }
@@ -623,7 +620,7 @@ extension EngineTextManager {
                 measure(value)
             }
             let underlineOffsetPx = max(1.0, min(base.capHeightPx, -base.descentPx))
-            let underlineY = offsetY + (base.ascentPx + underlineOffsetPx) * wppEff
+            let underlineY = offsetY + (base.ascentPx * lineScale + underlineOffsetPx) * wppEff
             for range in ranges {
                 let x1 = offsetX + range.x * horizontalWpp
                 let x2 = offsetX + (range.x + range.width) * horizontalWpp
@@ -756,28 +753,37 @@ extension EngineTextManager {
         // SDF spread): baseline-relative, scaled per styled run.
         var lineTops: [Double] = []
         var lineBottoms: [Double] = []
+        var lineMaxScales: [Double] = []
         for line in lines {
-            var top = 0.0, bottom = 0.0
+            var top = -Double.greatestFiniteMagnitude
+            var bottom = Double.greatestFiniteMagnitude
+            var maxScale = 0.0
             for run in styledRuns(for: line) where !run.text.isEmpty {
+                maxScale = max(maxScale, run.scale)
                 let runPath = (run.bold || run.italic)
                     ? styledFontPath(basePath: spec.fontPath, bold: run.bold, italic: run.italic)
                     : spec.fontPath
                 guard let runInfo = canonicalSDFFont(path: runPath) else { return nil }
+                let spread2 = Int((runInfo.spreadPx * 2.0).rounded())
                 for scalar in run.text.unicodeScalars {
                     guard let m = canonicalInkMetrics(
                         font: runInfo.sdfFont, fontPath: runPath, codepoint: scalar.value)
                     else { return nil }
+                    let plainMinY = min(m.maxY, m.minY + spread2)
                     top = max(top, Double(m.maxY) * run.scale)
-                    bottom = min(bottom, Double(m.minY) * run.scale)
+                    bottom = min(bottom, Double(plainMinY) * run.scale)
                 }
+            }
+            if top < bottom {
+                top = 0.0
+                bottom = 0.0
             }
             lineTops.append(top)
             lineBottoms.append(bottom)
+            lineMaxScales.append(maxScale > 0 ? maxScale : 1.0)
         }
-        var lastLineHeight = max(base.lineHeightPx, 1.0) * wppEff
-        if let last = lines.indices.last {
-            lastLineHeight = max(lineTops[last] - lineBottoms[last], 1.0) * wppEff
-        }
+        let lastLineScale = lineMaxScales.last ?? 1.0
+        let lastLineHeight = max(base.lineHeightPx * lastLineScale, 1.0) * wppEff
         let blockHeight = Double(max(lines.count, 1) - 1) * lineHeightWorld + lastLineHeight
         let baseY: Double
         if spec.alignH == 4 {
@@ -802,12 +808,18 @@ extension EngineTextManager {
                 maxWidth: spec.maxWidth,
                 specAlignH: spec.alignH,
                 specFitWidth: spec.fitWidth)
-            let inkH = max(lineTops[li] - lineBottoms[li], 1.0)
+            let lineScale = lineMaxScales[li]
             let offsetY = baseY + Double(li) * lineHeightWorld
+            let baselineLocalY = offsetY + base.ascentPx * lineScale * wppEff
             gMinX = min(gMinX, offsetX)
             gMaxX = max(gMaxX, offsetX + lineWidthWorld)
-            gMinY = min(gMinY, offsetY)
-            gMaxY = max(gMaxY, offsetY + inkH * wppEff)
+            if lineTops[li] > lineBottoms[li] {
+                gMinY = min(gMinY, baselineLocalY - lineTops[li] * wppEff)
+                gMaxY = max(gMaxY, baselineLocalY - lineBottoms[li] * wppEff)
+            } else {
+                gMinY = min(gMinY, offsetY)
+                gMaxY = max(gMaxY, offsetY + base.lineHeightPx * lineScale * wppEff)
+            }
         }
         guard gMinX.isFinite, gMinY.isFinite, gMaxX.isFinite, gMaxY.isFinite else { return nil }
         return TextLOD.solidCorners(

@@ -2629,6 +2629,615 @@ final class DXFImportTests: XCTestCase {
         XCTAssertEqual(hole.map(\.y).max() ?? .nan, -4.0, accuracy: 0.001)
     }
 
+    /// Regression for D815F in "Vivienda Unifamiliar 2.dwg": a textbox loop
+    /// (group 92 bit 8) straddling two abutting outer boundary rectangles must
+    /// exclude the text area from BOTH regions without inverting parity outside
+    /// either outer loop.
+    func testHatchTextboxStraddlingTwoAbuttingOuterLoopsExcludesBoth() throws {
+        func makeStraddlingDXF(solid: Bool, style: Int) -> String {
+            let patternName = solid ? "SOLID" : "ANSI31"
+            let solidFlag = solid ? 1 : 0
+            let patternTail = solid ? "" : " 41\n1.0\n 52\n0.0\n"
+            return """
+            0
+            SECTION
+              2
+            ENTITIES
+              0
+            HATCH
+              8
+            0
+              2
+            \(patternName)
+             70
+            \(solidFlag)
+             71
+            0
+             91
+            3
+             92
+            7
+             72
+            0
+             73
+            1
+             93
+            4
+             10
+            0.0
+             20
+            3.0
+             10
+            10.0
+             20
+            3.0
+             10
+            10.0
+             20
+            10.0
+             10
+            0.0
+             20
+            10.0
+             97
+            0
+             92
+            7
+             72
+            0
+             73
+            1
+             93
+            4
+             10
+            0.0
+             20
+            0.0
+             10
+            10.0
+             20
+            0.0
+             10
+            10.0
+             20
+            3.0
+             10
+            0.0
+             20
+            3.0
+             97
+            0
+             92
+            136
+             93
+            4
+             72
+            1
+             10
+            3.0
+             20
+            8.0
+             11
+            7.0
+             21
+            8.0
+             72
+            1
+             10
+            7.0
+             20
+            8.0
+             11
+            7.0
+             21
+            1.0
+             72
+            1
+             10
+            7.0
+             20
+            1.0
+             11
+            3.0
+             21
+            1.0
+             72
+            1
+             10
+            3.0
+             20
+            1.0
+             11
+            3.0
+             21
+            8.0
+             97
+            0
+             75
+            \(style)
+             76
+            1
+            \(patternTail) 98
+            0
+              0
+            ENDSEC
+              0
+            EOF
+            """
+        }
+
+        func strictlyInsideTextbox(_ p: Vector3) -> Bool {
+            p.x > 3.01 && p.x < 6.99 && p.y > -7.99 && p.y < -1.01
+        }
+
+        // 1. Patterned ANSI31, hStyle = 1 (Outer) and hStyle = 0 (Normal)
+        for style in [1, 0] {
+            let doc = try importDXFString(makeStraddlingDXF(solid: false, style: style))
+            let entity = try XCTUnwrap(doc.allEntities.first)
+            let geom = try XCTUnwrap(doc.resolvedGeometry(for: entity))
+
+            let hatchPaths = geom.compactMap { prim -> (boundary: CADPolyline, holes: [CADPolyline], pattern: String, scale: Double, angle: Double)? in
+                if case .hatchPath(let boundary, let holes, let pattern, let scale, let angle, _, _) = prim {
+                    return (boundary, holes, pattern, scale, angle)
+                }
+                return nil
+            }
+            XCTAssertEqual(hatchPaths.count, 2, "style=\(style): expected 2 filled regions")
+
+            let carriers = geom.compactMap { prim -> CADPolyline? in
+                if case .polyline(let path, _) = prim, path.isHatchBoundaryCarrier { return path }
+                return nil
+            }
+            XCTAssertEqual(carriers.count, 3, "style=\(style): must preserve all 3 boundary carriers")
+            XCTAssertTrue(carriers.contains { (($0.hatchLoopType ?? 0) & 8) != 0 })
+
+            var upperMarginLines = 0
+            var lowerMarginLines = 0
+            for region in hatchPaths {
+                let lines = DXFHatchGenerator.generatePatternHatch(
+                    outer: region.boundary.tessellatedPoints(),
+                    holes: region.holes.map { $0.tessellatedPoints() },
+                    patternName: region.pattern,
+                    scale: region.scale,
+                    angleDegrees: region.angle * 180.0 / .pi
+                )
+                XCTAssertFalse(lines.isEmpty)
+                for prim in lines {
+                    guard case .line(let s, let e, _) = prim else { continue }
+                    let mid = Vector3(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5, z: 0)
+                    XCTAssertFalse(strictlyInsideTextbox(s), "style=\(style): line start inside textbox: \(s)")
+                    XCTAssertFalse(strictlyInsideTextbox(e), "style=\(style): line end inside textbox: \(e)")
+                    XCTAssertFalse(strictlyInsideTextbox(mid), "style=\(style): line mid inside textbox: \(mid)")
+                    if mid.y < -3.05 && mid.y > -9.95 { upperMarginLines += 1 }
+                    if mid.y > -2.95 && mid.y < -0.05 { lowerMarginLines += 1 }
+                }
+            }
+            XCTAssertGreaterThan(upperMarginLines, 0, "style=\(style): upper region should be hatched")
+            XCTAssertGreaterThan(lowerMarginLines, 0, "style=\(style): lower region should be hatched")
+        }
+
+        // 2. SOLID, hStyle = 1 (Outer)
+        let solidDoc = try importDXFString(makeStraddlingDXF(solid: true, style: 1))
+        let solidEntity = try XCTUnwrap(solidDoc.allEntities.first)
+        let solidGeom = try XCTUnwrap(solidDoc.resolvedGeometry(for: solidEntity))
+        let fills = solidGeom.compactMap { prim -> (outer: [Vector3], holes: [[Vector3]])? in
+            if case .fillComplexPolygon(let outer, let holes, _) = prim { return (outer, holes) }
+            return nil
+        }
+        XCTAssertEqual(fills.count, 2)
+        var upperTriangles = 0
+        var lowerTriangles = 0
+        for fill in fills {
+            let spec = CADTessellator.computeMultiLoopFillSpecs(
+                outer: fill.outer, holes: fill.holes, transform: .identity,
+                color: (255, 255, 255, 255), z: 0)
+            XCTAssertEqual(spec.corners.count % 3, 0)
+            XCTAssertGreaterThan(spec.corners.count, 0)
+            var idx = 0
+            while idx + 2 < spec.corners.count {
+                let a = spec.corners[idx]
+                let b = spec.corners[idx + 1]
+                let c = spec.corners[idx + 2]
+                let centroid = Vector3(
+                    x: Double(a.x + b.x + c.x) / 3.0,
+                    y: Double(a.y + b.y + c.y) / 3.0,
+                    z: 0)
+                XCTAssertFalse(strictlyInsideTextbox(centroid), "solid triangle centroid inside textbox: \(centroid)")
+                if centroid.y < -3.05 { upperTriangles += 1 }
+                if centroid.y > -2.95 { lowerTriangles += 1 }
+                idx += 3
+            }
+        }
+        XCTAssertGreaterThan(upperTriangles, 0)
+        XCTAssertGreaterThan(lowerTriangles, 0)
+    }
+
+    /// A textbox loop overhanging past the outer boundary must not invert
+    /// parity or fill outside the outer boundary.
+    func testHatchTextboxOverhangingSingleOuterLoopDoesNotInvertOutside() throws {
+        let dxf = """
+        0
+        SECTION
+          2
+        ENTITIES
+          0
+        HATCH
+          8
+        0
+          2
+        ANSI31
+         70
+        0
+         71
+        0
+         91
+        2
+         92
+        7
+         72
+        0
+         73
+        1
+         93
+        4
+         10
+        0.0
+         20
+        2.0
+         10
+        10.0
+         20
+        2.0
+         10
+        10.0
+         20
+        10.0
+         10
+        0.0
+         20
+        10.0
+         97
+        0
+         92
+        136
+         93
+        4
+         72
+        1
+         10
+        3.0
+         20
+        6.0
+         11
+        7.0
+         21
+        6.0
+         72
+        1
+         10
+        7.0
+         20
+        6.0
+         11
+        7.0
+         21
+        0.0
+         72
+        1
+         10
+        7.0
+         20
+        0.0
+         11
+        3.0
+         21
+        0.0
+         72
+        1
+         10
+        3.0
+         20
+        0.0
+         11
+        3.0
+         21
+        6.0
+         97
+        0
+         75
+        0
+         76
+        1
+         41
+        1.0
+         52
+        0.0
+         98
+        0
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        let doc = try importDXFString(dxf)
+        let entity = try XCTUnwrap(doc.allEntities.first)
+        let geom = try XCTUnwrap(doc.resolvedGeometry(for: entity))
+        let hatch = try XCTUnwrap(geom.compactMap { prim -> (CADPolyline, [CADPolyline], String, Double, Double)? in
+            if case .hatchPath(let b, let h, let p, let s, let a, _, _) = prim { return (b, h, p, s, a) }
+            return nil
+        }.first)
+
+        let lines = DXFHatchGenerator.generatePatternHatch(
+            outer: hatch.0.tessellatedPoints(),
+            holes: hatch.1.map { $0.tessellatedPoints() },
+            patternName: hatch.2,
+            scale: hatch.3,
+            angleDegrees: hatch.4 * 180.0 / .pi
+        )
+        XCTAssertFalse(lines.isEmpty)
+        for prim in lines {
+            guard case .line(let s, let e, _) = prim else { continue }
+            let mid = Vector3(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5, z: 0)
+            // Nothing outside outer [0, 10] x [-10, -2]
+            XCTAssertGreaterThanOrEqual(mid.x, -1e-6)
+            XCTAssertLessThanOrEqual(mid.x, 10.0 + 1e-6)
+            XCTAssertGreaterThanOrEqual(mid.y, -10.0 - 1e-6)
+            XCTAssertLessThanOrEqual(mid.y, -2.0 + 1e-6)
+            // Nothing inside textbox [3, 7] x [-6, 0]
+            let inTextbox = mid.x > 3.01 && mid.x < 6.99 && mid.y > -5.99 && mid.y < -0.01
+            XCTAssertFalse(inTextbox, "line midpoint inside overhanging textbox: \(mid)")
+        }
+    }
+
+    /// A textbox overlapping an island hole and another textbox must not
+    /// cause double-hole even-odd parity inversion in overlap zones.
+    func testHatchTextboxOverlappingIslandAndOverlappingTextboxes() throws {
+        let dxf = """
+        0
+        SECTION
+          2
+        ENTITIES
+          0
+        HATCH
+          8
+        0
+          2
+        ANSI31
+         70
+        0
+         71
+        0
+         91
+        4
+         92
+        7
+         72
+        0
+         73
+        1
+         93
+        4
+         10
+        0.0
+         20
+        0.0
+         10
+        20.0
+         20
+        0.0
+         10
+        20.0
+         20
+        20.0
+         10
+        0.0
+         20
+        20.0
+         97
+        0
+         92
+        22
+         72
+        0
+         73
+        1
+         93
+        4
+         10
+        2.0
+         20
+        2.0
+         10
+        10.0
+         20
+        2.0
+         10
+        10.0
+         20
+        10.0
+         10
+        2.0
+         20
+        10.0
+         97
+        0
+         92
+        136
+         93
+        4
+         72
+        1
+         10
+        8.0
+         20
+        12.0
+         11
+        14.0
+         21
+        12.0
+         72
+        1
+         10
+        14.0
+         20
+        12.0
+         11
+        14.0
+         21
+        4.0
+         72
+        1
+         10
+        14.0
+         20
+        4.0
+         11
+        8.0
+         21
+        4.0
+         72
+        1
+         10
+        8.0
+         20
+        4.0
+         11
+        8.0
+         21
+        12.0
+         97
+        0
+         92
+        136
+         93
+        4
+         72
+        1
+         10
+        12.0
+         20
+        14.0
+         11
+        18.0
+         21
+        14.0
+         72
+        1
+         10
+        18.0
+         20
+        14.0
+         11
+        18.0
+         21
+        6.0
+         72
+        1
+         10
+        18.0
+         20
+        6.0
+         11
+        12.0
+         21
+        6.0
+         72
+        1
+         10
+        12.0
+         20
+        6.0
+         11
+        12.0
+         21
+        14.0
+         97
+        0
+         75
+        0
+         76
+        1
+         41
+        1.0
+         52
+        0.0
+         98
+        0
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        let doc = try importDXFString(dxf)
+        let entity = try XCTUnwrap(doc.allEntities.first)
+        let geom = try XCTUnwrap(doc.resolvedGeometry(for: entity))
+        let hatch = try XCTUnwrap(geom.compactMap { prim -> (CADPolyline, [CADPolyline], String, Double, Double)? in
+            if case .hatchPath(let b, let h, let p, let s, let a, _, _) = prim { return (b, h, p, s, a) }
+            return nil
+        }.first)
+
+        let lines = DXFHatchGenerator.generatePatternHatch(
+            outer: hatch.0.tessellatedPoints(),
+            holes: hatch.1.map { $0.tessellatedPoints() },
+            patternName: hatch.2,
+            scale: hatch.3,
+            angleDegrees: hatch.4 * 180.0 / .pi
+        )
+        XCTAssertFalse(lines.isEmpty)
+        for prim in lines {
+            guard case .line(let s, let e, _) = prim else { continue }
+            let mid = Vector3(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5, z: 0)
+            let inIsland = mid.x > 2.01 && mid.x < 9.99 && mid.y > -9.99 && mid.y < -2.01
+            let inTextboxA = mid.x > 8.01 && mid.x < 13.99 && mid.y > -11.99 && mid.y < -4.01
+            let inTextboxB = mid.x > 12.01 && mid.x < 17.99 && mid.y > -13.99 && mid.y < -6.01
+            XCTAssertFalse(inIsland, "line midpoint inside island hole: \(mid)")
+            XCTAssertFalse(inTextboxA, "line midpoint inside textbox A: \(mid)")
+            XCTAssertFalse(inTextboxB, "line midpoint inside textbox B: \(mid)")
+        }
+    }
+
+    func testDXFHatchGeneratorOuterHolesIntervalSubtraction() throws {
+        let outer = [
+            Vector3(x: 0, y: 2, z: 0),
+            Vector3(x: 10, y: 2, z: 0),
+            Vector3(x: 10, y: 10, z: 0),
+            Vector3(x: 0, y: 10, z: 0),
+        ]
+        // Protruding hole [3,7]x[0,6] + overlapping hole [5,9]x[4,8]
+        let holeA = [
+            Vector3(x: 3, y: 0, z: 0),
+            Vector3(x: 7, y: 0, z: 0),
+            Vector3(x: 7, y: 6, z: 0),
+            Vector3(x: 3, y: 6, z: 0),
+        ]
+        let holeB = [
+            Vector3(x: 5, y: 4, z: 0),
+            Vector3(x: 9, y: 4, z: 0),
+            Vector3(x: 9, y: 8, z: 0),
+            Vector3(x: 5, y: 8, z: 0),
+        ]
+        let lines = DXFHatchGenerator.generatePatternHatch(
+            outer: outer,
+            holes: [holeA, holeB],
+            patternName: "ANSI31",
+            scale: 1.0,
+            angleDegrees: 0.0
+        )
+        XCTAssertFalse(lines.isEmpty)
+        for prim in lines {
+            guard case .line(let s, let e, _) = prim else { continue }
+            for pt in [s, e, Vector3(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5, z: 0)] {
+                XCTAssertGreaterThanOrEqual(pt.x, -1e-6)
+                XCTAssertLessThanOrEqual(pt.x, 10.0 + 1e-6)
+                XCTAssertGreaterThanOrEqual(pt.y, 2.0 - 1e-6)
+                XCTAssertLessThanOrEqual(pt.y, 10.0 + 1e-6)
+            }
+            let mid = Vector3(x: (s.x + e.x) * 0.5, y: (s.y + e.y) * 0.5, z: 0)
+            XCTAssertFalse(mid.x > 3.01 && mid.x < 6.99 && mid.y > 0.01 && mid.y < 5.99, "inside holeA: \(mid)")
+            XCTAssertFalse(mid.x > 5.01 && mid.x < 8.99 && mid.y > 4.01 && mid.y < 7.99, "inside holeB: \(mid)")
+        }
+    }
+
     func testEntityStylesAndDashing() throws {
         // DXF with a line styled with line weight, line type, and scale
         let styledDXF = """
@@ -2828,6 +3437,67 @@ final class DXFImportTests: XCTestCase {
             XCTAssertEqual(specs.count, 1)
             XCTAssertEqual(specs[0].geomWidth, 3.0)
         }
+    }
+
+    /// Tapered polyline segments (`startWidth != endWidth`, such as the
+    /// downward arrows `DAD57`/`DAD58`/`DAD90` in `Vivienda Unifamiliar 2.dwg`)
+    /// must emit tapered `.fillPolygon` triangles/trapezoids instead of
+    /// flattening to a uniform rectangle.
+    func testTaperedPolylineEmitsFillPolygonTriangleAndTrapezoid() async throws {
+        let layer = Layer(name: "INDICADORES")
+        // 3-vertex arrow polyline matching DAD57: (0,0) -> (0,1) constant 0,
+        // then (0,1) -> (0,1.2) tapering 0.036 -> 0.0.
+        let arrowPath = CADPolyline(vertices: [
+            CADPolylineVertex(position: Vector3(x: 0, y: 0, z: 0), startWidth: 0, endWidth: 0),
+            CADPolylineVertex(position: Vector3(x: 0, y: 1, z: 0), startWidth: 0.036, endWidth: 0.0),
+            CADPolylineVertex(position: Vector3(x: 0, y: 1.2, z: 0), startWidth: 0, endWidth: 0)
+        ], isClosed: false)
+        // Trapezoid taper 0.04 -> 0.01.
+        let trapPath = CADPolyline(vertices: [
+            CADPolylineVertex(position: Vector3(x: 2, y: 0, z: 0), startWidth: 0.04, endWidth: 0.01),
+            CADPolylineVertex(position: Vector3(x: 2, y: 1, z: 0), startWidth: 0, endWidth: 0)
+        ], isClosed: false)
+        // Constant width 0.15 -> 0.15 keeps the `.line` stroke path.
+        let constPath = CADPolyline(vertices: [
+            CADPolylineVertex(position: Vector3(x: 4, y: 0, z: 0), startWidth: 0.15, endWidth: 0.15),
+            CADPolylineVertex(position: Vector3(x: 4, y: 1, z: 0), startWidth: 0, endWidth: 0)
+        ], isClosed: false)
+
+        let arrowEnt = CADEntity(layerID: layer.handle, localGeometry: [.polyline(path: arrowPath)])
+        let trapEnt = CADEntity(layerID: layer.handle, localGeometry: [.polyline(path: trapPath)])
+        let constEnt = CADEntity(layerID: layer.handle, localGeometry: [.polyline(path: constPath)])
+        let snapshot = CADDocumentSnapshot(
+            layers: [layer.handle: layer],
+            blocks: [:],
+            entities: [
+                arrowEnt.handle: arrowEnt,
+                trapEnt.handle: trapEnt,
+                constEnt.handle: constEnt
+            ],
+            constraints: [:],
+            solvedTransforms: [:],
+            activeLayerID: layer.handle,
+            unit: .meter,
+            textStyleFonts: [:])
+
+        let results = await CADRendererBridge.computeSpecs(fromSnapshot: snapshot, simplifyComplexBlocks: false)
+        let byHandle = Dictionary(uniqueKeysWithValues: results.map { ($0.handle, $0.specs) })
+
+        let arrowSpecs = try XCTUnwrap(byHandle[arrowEnt.handle])
+        XCTAssertEqual(arrowSpecs.count, 2)
+        XCTAssertEqual(arrowSpecs[0].type, .line)
+        XCTAssertEqual(arrowSpecs[1].type, .fillRect)
+        XCTAssertEqual(arrowSpecs[1].corners.count, 3)
+
+        let trapSpecs = try XCTUnwrap(byHandle[trapEnt.handle])
+        XCTAssertEqual(trapSpecs.count, 1)
+        XCTAssertEqual(trapSpecs[0].type, .fillRect)
+        XCTAssertEqual(trapSpecs[0].corners.count, 6)
+
+        let constSpecs = try XCTUnwrap(byHandle[constEnt.handle])
+        XCTAssertEqual(constSpecs.count, 1)
+        XCTAssertEqual(constSpecs[0].type, .line)
+        XCTAssertEqual(constSpecs[0].geomWidth, 0.15, accuracy: 1e-9)
     }
 
     func testMergedVeluxLogoHatch() async throws {
@@ -4845,5 +5515,186 @@ final class DXFImportTests: XCTestCase {
         // Unordered input falls back to greedy: in-order returns nil.
         let shuffled = [square[2], square[0], square[3], square[1]]
         XCTAssertNil(DXFEntityConverter.stitchHatchPathsInFileOrder(shuffled, toleranceSquared: 1.0))
+    }
+
+    /// Regression (`Vivienda Unifamiliar 2.dwg` handle `DAD2F`): 8 abutting
+    /// boundary loops sharing edges and corner vertices must all classify as
+    /// depth-0 outer regions with 0 holes under Normal, Outer, and Ignore styles.
+    func testAbuttingMultiLoopHatchClassifiesAllLoopsAsOuterRegions() throws {
+        // Exact DXF loop coordinates from DAD2F (y values pre-flipped as stored in CAD space).
+        let loopCoords: [(type: Int, pts: [(Double, Double)])] = [
+            (7, [(0.7355317049614314, -3.027881840620239), (0.3482248112175057, -3.027881840620239),
+                 (0.3482248112175057, -2.7874733020464646), (0.6952443941804631, -2.7874733020464646)]),
+            (7, [(0.3482248112175057, -3.027881840620239), (0.10781627264350391, -3.027881840620239),
+                 (0.10781627264350391, -1.8130828147584452), (0.3482248112175057, -1.6728531283738448)]),
+            (7, [(0.3482248112175057, -1.6728531283738448), (0.10781627264350391, -1.8130828147584452),
+                 (0.10781627264350391, 0.33211815937966094), (0.3482248112175057, 0.33211815937966094)]),
+            (7, [(0.3482248112175057, 0.33211815937966094), (0.10781627264350391, 0.33211815937966094),
+                 (0.10781627264350391, 0.5328992496195042), (0.17575322085372136, 0.5725266979536627),
+                 (0.3482248112175057, 0.5725266979536627)]),
+            (7, [(-0.23640105909498743, 0.33211815937966094), (-3.7321837273564142, 0.33211815937966094),
+                 (-3.7321837273564142, 0.5725266979536627), (0.10781627264350391, 0.5725266979536627),
+                 (0.10781627264350391, 0.5328992496195042), (0.033102167435117735, 0.4893187029215369)]),
+            (23, [(0.10781627264350391, 0.33211815937966094), (-0.23640105909476006, 0.33211815937966094),
+                  (0.033102167435117735, 0.4893187029215369), (0.10781627264350391, 0.5328992496195042)]),
+            (7, [(-3.7321837273564142, -3.027881840620239), (-3.972592265930416, -3.027881840620239),
+                 (-3.972592265930416, -2.7874733020464646), (-3.972592265930416, 0.5725266979536627),
+                 (-3.7321837273564142, 0.5725266979536627), (-3.7321837273564142, 0.33211815937966094)]),
+            (7, [(-3.972592265930416, -3.027881840620239), (-4.380008583916833, -3.027881840620239),
+                 (-4.4202958946978015, -2.7874733020464646), (-3.972592265930416, -2.7874733020464646)]),
+        ]
+
+        let paths = loopCoords.map { entry in
+            CADPolyline(
+                points: entry.pts.map { Vector3(x: $0.0, y: $0.1, z: 0) },
+                isClosed: true,
+                hatchLoopType: entry.type)
+        }
+        for style in [0, 1, 2] {
+            let regions = DXFEntityConverter.classifyHatchPathRegions(paths: paths, islandStyle: style)
+            XCTAssertEqual(regions.count, 8, "All 8 abutting loops must be outer regions for style=\(style)")
+            XCTAssertTrue(regions.allSatisfy { $0.holes.isEmpty }, "Abutting loops must produce 0 holes for style=\(style)")
+        }
+
+        // Solid DXF import + export round-trip exercises DXFWriterBridge.classifyHatchPaths as well.
+        var loopLines: [String] = []
+        for entry in loopCoords {
+            loopLines.append(" 92\n\(entry.type)\n 72\n0\n 73\n1\n 93\n\(entry.pts.count)")
+            for (x, y) in entry.pts {
+                loopLines.append(" 10\n\(x)\n 20\n\(-y)")
+            }
+            loopLines.append(" 97\n0")
+        }
+        let dxf = """
+          0
+        SECTION
+          2
+        ENTITIES
+          0
+        HATCH
+          8
+        0
+        100
+        AcDbEntity
+        100
+        AcDbHatch
+         10
+        0.0
+         20
+        0.0
+         30
+        0.0
+        210
+        0.0
+        220
+        0.0
+        230
+        1.0
+          2
+        SOLID
+         70
+        1
+         71
+        0
+         91
+        \(loopCoords.count)
+        \(loopLines.joined(separator: "\n"))
+         75
+        0
+         76
+        1
+         98
+        0
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        let doc = try importDXFString(dxf)
+        var fills: [(outerCount: Int, holes: Int)] = []
+        for entity in doc.allEntities {
+            guard let geom = doc.resolvedGeometry(for: entity) else { continue }
+            for prim in geom {
+                if case .fillComplexPolygon(let outer, let holes, _) = prim {
+                    fills.append((outer.count, holes.count))
+                }
+            }
+        }
+        XCTAssertEqual(fills.count, 8)
+        XCTAssertTrue(fills.allSatisfy { $0.holes == 0 })
+
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("abutting_hatch_\(UUID().uuidString).dxf")
+        defer { try? FileManager.default.removeItem(at: outURL) }
+        try DXFExporter.export(document: doc, to: outURL)
+
+        let reimported = CADDocument()
+        try reimported.importDXF(url: outURL)
+        var reimportedFills = 0
+        var reimportedHoles = 0
+        for entity in reimported.allEntities {
+            guard let geom = reimported.resolvedGeometry(for: entity) else { continue }
+            for prim in geom {
+                if case .fillComplexPolygon(_, let holes, _) = prim {
+                    reimportedFills += 1
+                    reimportedHoles += holes.count
+                }
+            }
+        }
+        XCTAssertEqual(reimportedFills, 8)
+        XCTAssertEqual(reimportedHoles, 0)
+    }
+
+    func testTangentHoleAndNonConvexCShapedIslandNestAccurately() {
+        let outer = CADPolyline(points: [
+            Vector3(x: 0, y: 0, z: 0),
+            Vector3(x: 100, y: 0, z: 0),
+            Vector3(x: 100, y: 100, z: 0),
+            Vector3(x: 0, y: 100, z: 0),
+        ], isClosed: true)
+
+        // Hole tangent to the outer left edge (x = 0) at two vertices and a shared vertical edge.
+        let tangentHole = CADPolyline(points: [
+            Vector3(x: 0, y: 20, z: 0),
+            Vector3(x: 40, y: 20, z: 0),
+            Vector3(x: 40, y: 80, z: 0),
+            Vector3(x: 0, y: 80, z: 0),
+        ], isClosed: true)
+        let tangentRegions = DXFEntityConverter.classifyHatchPathRegions(
+            paths: [outer, tangentHole],
+            islandStyle: 0)
+        XCTAssertEqual(tangentRegions.count, 1)
+        XCTAssertEqual(tangentRegions[0].holes.count, 1)
+
+        // Non-convex C-shaped island whose centroid (around x=53, y=50) lies outside itself.
+        let cShape = CADPolyline(points: [
+            Vector3(x: 20, y: 20, z: 0),
+            Vector3(x: 80, y: 20, z: 0),
+            Vector3(x: 80, y: 35, z: 0),
+            Vector3(x: 35, y: 35, z: 0),
+            Vector3(x: 35, y: 65, z: 0),
+            Vector3(x: 80, y: 65, z: 0),
+            Vector3(x: 80, y: 80, z: 0),
+            Vector3(x: 20, y: 80, z: 0),
+        ], isClosed: true)
+        let cHoleRegions = DXFEntityConverter.classifyHatchPathRegions(
+            paths: [outer, cShape],
+            islandStyle: 0)
+        XCTAssertEqual(cHoleRegions.count, 1)
+        XCTAssertEqual(cHoleRegions[0].holes.count, 1)
+
+        // With an intermediate hole enclosing the C-shape, Normal mode nests it at depth 2.
+        let middleHole = CADPolyline(points: [
+            Vector3(x: 10, y: 10, z: 0),
+            Vector3(x: 90, y: 10, z: 0),
+            Vector3(x: 90, y: 90, z: 0),
+            Vector3(x: 10, y: 90, z: 0),
+        ], isClosed: true)
+        let cIslandRegions = DXFEntityConverter.classifyHatchPathRegions(
+            paths: [outer, middleHole, cShape],
+            islandStyle: 0)
+        XCTAssertEqual(cIslandRegions.count, 2)
+        XCTAssertEqual(cIslandRegions[0].holes.count, 1)
+        XCTAssertEqual(cIslandRegions[1].holes.count, 0)
     }
 }

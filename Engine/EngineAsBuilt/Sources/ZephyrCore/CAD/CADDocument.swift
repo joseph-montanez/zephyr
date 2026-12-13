@@ -4786,11 +4786,11 @@ public final class CADDocument {
             let outerPts = boundary.tessellatedPoints()
             guard outerPts.count >= 3 else { return nil }
             let holePts = holes.map { $0.tessellatedPoints() }
-            let patternPolygon = holePts.isEmpty ? outerPts : DXFHatchGenerator.connectHoles(outer: outerPts, holes: holePts)
-            let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: patternPolygon)
+            let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: outerPts)
             let nominalSpacing = DXFHatchGenerator.effectiveSpacing(patternName: pattern, scale: scale)
             let hatchLines = DXFHatchGenerator.generatePatternHatch(
-                polygon: patternPolygon,
+                outer: outerPts,
+                holes: holePts,
                 patternName: pattern,
                 scale: scale,
                 angleDegrees: angle * 180.0 / .pi,
@@ -5368,7 +5368,13 @@ public final class CADDocument {
     @MainActor
     public func importDXF(url: URL) throws {
         let imported = try DXFImporter.importDXFViews(filePath: url.path)
+        applyImportedViews(imported, sourceFileName: url.lastPathComponent)
+    }
 
+    /// Shared applicator for importer results (DXF directly, DWG via the
+    /// configured DWGBackend through DWGFileIO).
+    @MainActor
+    private func applyImportedViews(_ imported: DXFImportResult, sourceFileName: String) {
         for font in Set(imported.textStyles.values.map(\.fontFile)) {
             CADFontManager.debugFontLookup(font)
         }
@@ -5396,7 +5402,7 @@ public final class CADDocument {
         markEdited(regenerate: true)
         rebuildEntityGrid()
         finalizeOpen(
-            sourceFileName: url.lastPathComponent,
+            sourceFileName: sourceFileName,
             layoutName: imported.views.first?.name)
     }
 
@@ -5411,16 +5417,8 @@ public final class CADDocument {
 
     @MainActor
     public func importDWG(url: URL) throws {
-        // Convert DWG → DXF via ODA FileConverter, then import DXF.
-        guard ODADWGConverter.isAvailable else {
-            throw ODADWGConvertError.converterNotFound
-        }
-        let tempDXF = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dwg-import-\(UUID().uuidString).dxf")
-        defer { try? FileManager.default.removeItem(at: tempDXF) }
-
-        try ODADWGConverter.convertSync(input: url, output: tempDXF, toFormat: "DXF")
-        try importDXF(url: tempDXF)
+        let imported = try DWGFileIO.syncReadImport(url: url)
+        applyImportedViews(imported, sourceFileName: url.lastPathComponent)
     }
 
     @MainActor

@@ -41,6 +41,10 @@ Engine/EngineAsBuilt/libpdfium.dylib
 swift-6.3-book.xml
 swift-6.3-cpp-interop.md
 *.dwg
+# ...except the DWG parity corpus: small generated fixtures required by the
+# native-codec differential gate. Real-world samples need clear licensing
+# before commit.
+!Engine/EngineAsBuilt/Tools/bench/golden/*.dwg
 *.dwl
 *.dwl2
 *.dwt

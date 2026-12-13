@@ -791,6 +791,9 @@ internal final class EngineInputHandler {
            !engine.textManager.isEditorActive,
            !engine.interaction.tableCellEditorActive,
            !engine.ui.layerMoveActive,
+           !SelectionCyclingResolver.isPopupOpen(
+               hitCount: engine.interaction.popupHitList.count,
+               popupNeedsOpen: engine.interaction.popupNeedsOpen),
            !engine.interaction.gripActive,
            !engine.interaction.dragActive,
            !engine.interaction.rectSelectActive {
@@ -1129,7 +1132,11 @@ internal final class EngineInputHandler {
                 engine.ui.layerMoveBuffer = ""
                 engine.ui.layerMoveMatches = []
             } else if engine.commandProcessor.isSelectingObjects {
-                engine.commandProcessor.confirmObjectSelection()
+                if !SelectionCyclingResolver.isPopupOpen(
+                    hitCount: engine.interaction.popupHitList.count,
+                    popupNeedsOpen: engine.interaction.popupNeedsOpen) {
+                    engine.commandProcessor.confirmObjectSelection()
+                }
             } else if !engine.commandProcessor.pendingDistanceBuffer.isEmpty {
                 // Apply the accumulated distance.
                 engine.commandProcessor.executeCommand(engine.commandProcessor.pendingDistanceBuffer)
@@ -1145,12 +1152,16 @@ internal final class EngineInputHandler {
     /// Only true when nothing would be lost by doing so: no command line
     /// input, no running command, no picker/editor capturing keystrokes,
     /// and no partially typed numeric input.
-    private var shouldRepeatLastCommandOnKey: Bool {
+    /// `internal` for unit tests verifying popup Enter never repeats edit commands.
+    internal var shouldRepeatLastCommandOnKey: Bool {
         !engine.commandProcessor.commandLineActive
             && engine.commandProcessor.activeCommand == nil
             && engine.commandProcessor.activeFeatureCommand == nil
             && engine.commandProcessor.pendingDistanceBuffer.isEmpty
             && !engine.ui.layerMoveActive
+            && !SelectionCyclingResolver.isPopupOpen(
+                hitCount: engine.interaction.popupHitList.count,
+                popupNeedsOpen: engine.interaction.popupNeedsOpen)
             && !engine.textManager.isEditorActive
             && !engine.interaction.tableCellEditorActive
             && !engine.interaction.gripActive

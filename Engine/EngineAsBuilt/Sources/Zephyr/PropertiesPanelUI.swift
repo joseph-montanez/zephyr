@@ -677,7 +677,7 @@ struct PropertiesPanelUI {
         // Section 7: Remaining XData entries not shown in the overrides section
         let shownOverrideKeys: Set<String> = [
             "dxf.lineType", "dxf.lineWeight", "dxf.lineTypeScale",
-            "dxf.polylineWidth", "dxf.color", "dxf.drawOrder"]
+            "dxf.color", "dxf.drawOrder"]
         let remainingXData = entity.xdata.filter { !shownOverrideKeys.contains($0.key) }
         if !remainingXData.isEmpty {
             if ImGuiCollapsingHeader("XData", Int32(ImGuiTreeNodeFlags_None.rawValue)) {

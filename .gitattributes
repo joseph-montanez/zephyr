@@ -9,3 +9,4 @@
 # what is checked out, on every platform.
 Engine/EngineAsBuilt/Tools/bench/golden/*.dxf -text
 Engine/EngineAsBuilt/Tools/bench/golden/*.SHX -text
+Engine/EngineAsBuilt/Tools/bench/golden/*.dwg -text

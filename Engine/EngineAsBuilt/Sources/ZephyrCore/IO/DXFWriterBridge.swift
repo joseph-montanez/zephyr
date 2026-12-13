@@ -2404,14 +2404,13 @@ public enum DXFWriterBridge {
 
         var parent = Array<Int?>(repeating: nil, count: candidates.count)
         for child in candidates.indices {
-            let probe = loopProbe(candidates[child].points)
+            let probe = DXFEntityConverter.guaranteedInteriorProbe(candidates[child].points)
             var bestParent: Int?
             var bestArea = Double.infinity
             for possibleParent in candidates.indices where possibleParent != child {
                 guard candidates[possibleParent].area > candidates[child].area + 1e-9 else { continue }
                 let parentPoints = candidates[possibleParent].points
-                guard pointInPolygon(probe, parentPoints)
-                    || candidates[child].points.contains(where: { pointInPolygon($0, parentPoints) }) else { continue }
+                guard DXFEntityConverter.pointStrictlyInPolygon(probe, parentPoints) else { continue }
                 if candidates[possibleParent].area < bestArea {
                     bestParent = possibleParent
                     bestArea = candidates[possibleParent].area
@@ -2666,34 +2665,6 @@ public enum DXFWriterBridge {
             area += points[index].x * points[next].y - points[next].x * points[index].y
         }
         return area * 0.5
-    }
-
-    private static func loopProbe(_ points: [Vector3]) -> Vector3 {
-        guard let first = points.first else { return .zero }
-        let center = points.reduce(Vector3.zero, +) / Double(points.count)
-        if pointInPolygon(center, points) { return center }
-        guard points.count > 1 else { return first }
-        return Vector3(
-            x: first.x + (points[1].x - first.x) * 1e-6,
-            y: first.y + (points[1].y - first.y) * 1e-6,
-            z: first.z)
-    }
-
-    private static func pointInPolygon(_ point: Vector3, _ polygon: [Vector3]) -> Bool {
-        guard polygon.count >= 3 else { return false }
-        var inside = false
-        var previous = polygon.count - 1
-        for current in polygon.indices {
-            let a = polygon[current]
-            let b = polygon[previous]
-            if (a.y > point.y) != (b.y > point.y) {
-                let denominator = abs(b.y - a.y) < 1e-15 ? 1e-15 : b.y - a.y
-                let x = (b.x - a.x) * (point.y - a.y) / denominator + a.x
-                if point.x < x { inside.toggle() }
-            }
-            previous = current
-        }
-        return inside
     }
 
     // MARK: - Primitive → DXFEntity

@@ -1,0 +1,1120 @@
+import Foundation
+
+// =========================================================================
+// MARK: - DWGObjectWriter
+//
+// Object-record framing and common-data writers; inverse of
+// DWGObjectReader. Ported from acadrust object_writer/mod.rs
+// (register_object) and object_writer/common.rs, entities.rs (simple
+// entities), and table writers in mod.rs (MPL-2.0; see
+// NativeDWGCodec.swift for the provenance chain).
+// Record format: [MS size][R2010+: MC handle_bits][merged data][CRC16]
+// =========================================================================
+
+public struct DWGEntityWriteCommon: Sendable {
+    public var handle: UInt64
+    public var ownerHandle: UInt64 = 0
+    /// 0 = use ownerHandle, 1 = paper, 2 = model.
+    public var entityMode: UInt8 = 2
+    public var layerHandle: UInt64 = 0
+    public var color: DWGColorValue = .byLayer
+    public var transparencyRaw: Int32? = nil
+    public var invisible: Bool = false
+    public var linetypeScale: Double = 1.0
+    public var linetypeHandle: UInt64 = 0
+    public var lineWeightIndex: UInt8 = 0
+
+    public init(handle: UInt64) { self.handle = handle }
+}
+
+public final class DWGObjectWriter: @unchecked Sendable {
+    public let tier: DWGFileTier
+    public let dxfVersionRaw: String
+    public let writer: DWGMergedWriter
+    public private(set) var output: [UInt8] = []
+    public private(set) var handleMap: [(handle: UInt64, offset: Int)] = []
+    private var registeredHandles: Set<UInt64> = []
+    public var prevHandle: UInt64 = 0
+    public var nextHandle: UInt64 = 0
+
+    public init(tier: DWGFileTier, dxfVersionRaw: String) {
+        self.tier = tier
+        self.dxfVersionRaw = dxfVersionRaw
+        self.writer = DWGMergedWriter(tier: tier, dxfVersionRaw: dxfVersionRaw)
+        // R2004+: AcDbObjects stream opens with the 0x0DCA marker
+        // (acadrust object_writer write_with_class_metadata).
+        if writer.isAtLeast("AC1018") {
+            output = [0xCA, 0x0D, 0x00, 0x00]
+        }
+    }
+
+    private var r2000Plus: Bool { writer.isAtLeast("AC1015") }
+    private var r2004Plus: Bool { writer.isAtLeast("AC1018") }
+    private var r2007Plus: Bool { writer.isAtLeast("AC1021") }
+    private var r2010Plus: Bool { writer.isAtLeast("AC1024") }
+    private var r2013Plus: Bool { writer.isAtLeast("AC1027") }
+    private var r13_14Only: Bool { tier == .ac12 }
+
+    // MARK: - Framing
+
+    private static func modularShortBytes(_ value: Int) -> [UInt8] {
+        let w = DWGBitWriter(tier: .ac15, dxfVersionRaw: "AC1015")
+        w.writeModularShort(value)
+        return w.toBytes()
+    }
+
+    private static func modularCharBytes(_ value: Int) -> [UInt8] {
+        let w = DWGBitWriter(tier: .ac15, dxfVersionRaw: "AC1015")
+        w.writeModularChar(value)
+        return w.toBytes()
+    }
+
+    public func registerObject(handle: UInt64) {
+        if handle != 0, !registeredHandles.insert(handle).inserted {
+            writer.reset()
+            return
+        }
+        let data = writer.merge()
+        let handleBits: Int64 = r2010Plus
+            ? Int64(data.count) * 8 - writer.handleStartBits
+            : 0
+        let pos = output.count
+        output.append(contentsOf: Self.modularShortBytes(data.count))
+        if r2010Plus {
+            output.append(contentsOf: Self.modularCharBytes(Int(handleBits)))
+        }
+        output.append(contentsOf: data)
+        let crc = DWGChecksum.crc16(
+            seed: DWGChecksum.crc16Seed, data: Array(output[pos...]))
+        output.append(UInt8(crc & 0xFF))
+        output.append(UInt8(crc >> 8))
+        if handle != 0 {
+            handleMap.append((handle, pos))
+        }
+        writer.reset()
+    }
+
+    // MARK: - Common data
+
+    public func writeCommonData(typeCode: Int16, handle: UInt64) {
+        writer.writeObjectType(typeCode)
+        if r2000Plus && !r2010Plus {
+            writer.savePositionForSize()
+        }
+        writer.main.writeHandleUndefined(handle)
+        writer.writeBitShort(0) // no extended data
+    }
+
+    public func writeCommonEntityData(typeCode: Int16, common c: DWGEntityWriteCommon) {
+        writeCommonData(typeCode: typeCode, handle: c.handle)
+        writer.writeBit(false) // has graphic data
+        if r13_14Only { writer.savePositionForSize() }
+        writer.main.write2Bits(c.entityMode)
+        if c.entityMode == 0 {
+            writer.writeHandle(refType: .softPointer, handle: c.ownerHandle)
+        }
+        writer.writeBitLong(0) // reactor count
+        if r2004Plus {
+            writer.writeBit(true) // no xdictionary
+        } else {
+            writer.writeHandle(refType: .hardOwnership, handle: 0)
+        }
+        if r2013Plus { writer.writeBit(false) } // has_ds_data
+
+        if r13_14Only {
+            writer.writeHandle(refType: .hardPointer, handle: c.layerHandle)
+            if c.linetypeHandle == 0 {
+                writer.writeBit(true)
+            } else {
+                writer.writeBit(false)
+                writer.writeHandle(refType: .hardPointer, handle: c.linetypeHandle)
+            }
+        }
+        if !r2004Plus {
+            let hasLinks = prevHandle != 0 && prevHandle == c.handle &- 1
+                && nextHandle != 0 && nextHandle == c.handle &+ 1
+            writer.writeBit(hasLinks)
+            if !hasLinks {
+                writer.writeHandle(refType: .softPointer, handle: prevHandle)
+                writer.writeHandle(refType: .softPointer, handle: nextHandle)
+            }
+        }
+        if r2000Plus {
+            writer.writeEnColor(c.color, transparencyRaw: c.transparencyRaw)
+        } else {
+            writer.writeCmColor(c.color)
+        }
+        writer.writeBitDouble(c.linetypeScale)
+        if r13_14Only {
+            writer.writeBitShort(c.invisible ? 1 : 0)
+            return
+        }
+        writer.writeHandle(refType: .hardPointer, handle: c.layerHandle)
+        if c.linetypeHandle != 0 {
+            writer.main.write2Bits(0b11)
+            writer.writeHandle(refType: .hardPointer, handle: c.linetypeHandle)
+        } else {
+            writer.main.write2Bits(0)
+        }
+        if r2007Plus {
+            writer.main.write2Bits(0) // material flags
+            writer.writeByte(0) // shadow flags
+        }
+        writer.main.write2Bits(0) // plotstyle flags
+        if r2010Plus {
+            writer.writeBit(false)
+            writer.writeBit(false)
+            writer.writeBit(false)
+        }
+        writer.writeBitShort(c.invisible ? 1 : 0)
+        if r2000Plus { writer.writeByte(c.lineWeightIndex) }
+    }
+
+    public func writeCommonNonEntityData(typeCode: Int16, handle: UInt64, ownerHandle: UInt64) {
+        writeCommonData(typeCode: typeCode, handle: handle)
+        if r13_14Only { writer.savePositionForSize() }
+        writer.writeHandle(refType: .softPointer, handle: ownerHandle)
+        writer.writeBitLong(0) // reactor count
+        if r2004Plus {
+            writer.writeBit(true) // no xdictionary
+        } else {
+            writer.writeHandle(refType: .hardOwnership, handle: 0)
+        }
+        if r2013Plus { writer.writeBit(false) } // has_ds_data
+    }
+
+    public func writeXrefDependantBit(_ dependent: Bool = false) {
+        if r2007Plus {
+            writer.writeBitShort(dependent ? 0x100 : 0)
+        } else {
+            writer.writeBit(false)
+            writer.writeBitShort(dependent ? 0x100 : 0)
+            writer.writeBit(dependent)
+        }
+    }
+
+    // MARK: - Tables
+
+    public func writeTableControl(typeCode: Int16, handle: UInt64, entries: [UInt64]) {
+        writeCommonNonEntityData(typeCode: typeCode, handle: handle, ownerHandle: 0)
+        writer.writeBitLong(Int32(entries.count))
+        for entry in entries {
+            writer.writeHandle(refType: .softOwnership, handle: entry)
+        }
+        registerObject(handle: handle)
+    }
+
+    public func writeBlockControl(
+        handle: UInt64, regular: [UInt64], modelSpace: UInt64, paperSpace: UInt64
+    ) {
+        writeCommonNonEntityData(
+            typeCode: DWGObjectType.blockControl, handle: handle, ownerHandle: 0)
+        writer.writeBitLong(Int32(regular.count))
+        for entry in regular {
+            writer.writeHandle(refType: .softOwnership, handle: entry)
+        }
+        writer.writeHandle(refType: .hardOwnership, handle: modelSpace)
+        writer.writeHandle(refType: .hardOwnership, handle: paperSpace)
+        registerObject(handle: handle)
+    }
+
+    public func writeDimStyleControl(handle: UInt64, entries: [UInt64]) {
+        writeCommonNonEntityData(
+            typeCode: DWGObjectType.dimstyleControl, handle: handle, ownerHandle: 0)
+        writer.writeBitLong(Int32(entries.count))
+        if r2000Plus { writer.writeByte(0) }
+        for entry in entries {
+            writer.writeHandle(refType: .softOwnership, handle: entry)
+        }
+        registerObject(handle: handle)
+    }
+
+    public func writeVPEntHdrControl(handle: UInt64, entries: [UInt64]) {
+        writeCommonNonEntityData(
+            typeCode: DWGObjectType.vpentHdrControl, handle: handle, ownerHandle: 0)
+        writer.writeBitShort(Int16(entries.count))
+        for entry in entries {
+            writer.writeHandle(refType: .softOwnership, handle: entry)
+        }
+        registerObject(handle: handle)
+    }
+
+    public func writeLayer(
+        handle: UInt64, owner: UInt64, layer: DWGLayerData
+    ) {
+        writeCommonNonEntityData(typeCode: DWGObjectType.layer, handle: handle, ownerHandle: owner)
+        writer.writeVariableText(layer.name)
+        writeXrefDependantBit()
+        if r2000Plus {
+            var values = Int16(layer.lineWeightIndex & 0x1F) << 5
+            if layer.frozen { values |= 0b0001 }
+            if layer.off { values |= 0b0010 }
+            if layer.frozenInNewVP { values |= 0b0100 }
+            if layer.locked { values |= 0b1000 }
+            if layer.plottable { values |= 0b10000 }
+            writer.writeBitShort(values)
+        } else {
+            writer.writeBit(layer.frozen)
+            writer.writeBit(layer.off)
+            writer.writeBit(layer.frozenInNewVP)
+            writer.writeBit(layer.locked)
+        }
+        writer.writeCmColorWithNames(layer.color, colorName: nil, bookName: nil)
+        writer.writeHandle(refType: .hardPointer, handle: 0) // xref block
+        if r2000Plus { writer.writeHandle(refType: .hardPointer, handle: 0) } // plotstyle
+        if r2007Plus { writer.writeHandle(refType: .hardPointer, handle: 0) } // material
+        writer.writeHandle(refType: .hardPointer, handle: layer.linetypeHandle)
+        if r2013Plus { writer.writeHandle(refType: .hardPointer, handle: 0) }
+        registerObject(handle: handle)
+    }
+
+    public func writeTextStyleEntry(
+        handle: UInt64, owner: UInt64, style: DWGTextStyleData
+    ) {
+        writeCommonNonEntityData(typeCode: DWGObjectType.style, handle: handle, ownerHandle: owner)
+        writer.writeVariableText(style.name)
+        writeXrefDependantBit()
+        writer.writeBit(false) // shape file
+        writer.writeBit(false) // vertical
+        writer.writeBitDouble(style.height)
+        writer.writeBitDouble(style.widthFactor)
+        writer.writeBitDouble(style.obliqueAngle)
+        writer.writeByte(0) // generation
+        writer.writeBitDouble(style.height > 0 ? style.height : 2.5) // last height
+        writer.writeVariableText(style.fontFile)
+        writer.writeVariableText(style.bigFontFile)
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        registerObject(handle: handle)
+    }
+
+    public func writeLineTypeEntry(handle: UInt64, owner: UInt64, name: String) {
+        writeCommonNonEntityData(typeCode: DWGObjectType.ltype, handle: handle, ownerHandle: owner)
+        writer.writeVariableText(name)
+        writeXrefDependantBit()
+        writer.writeVariableText("")
+        writer.writeBitDouble(0) // pattern length
+        writer.writeByte(0x41) // 'A' alignment
+        writer.writeByte(0) // num dashes
+        if !r2007Plus {
+            for _ in 0..<256 { writer.writeByte(0) }
+        }
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        registerObject(handle: handle)
+    }
+
+    public func writeAppIdEntry(handle: UInt64, owner: UInt64, name: String) {
+        writeCommonNonEntityData(typeCode: DWGObjectType.appid, handle: handle, ownerHandle: owner)
+        writer.writeVariableText(name)
+        writeXrefDependantBit()
+        writer.writeByte(0)
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        registerObject(handle: handle)
+    }
+
+    public func writeBlockHeader(
+        handle: UInt64, owner: UInt64, name: String,
+        blockEntityHandle: UInt64, blockEndHandle: UInt64,
+        entityHandles: [UInt64], insertHandles: [UInt64] = [],
+        basePoint: Vector3 = .zero, layoutHandle: UInt64 = 0
+    ) {
+        writeCommonNonEntityData(
+            typeCode: DWGObjectType.blockHeader, handle: handle, ownerHandle: owner)
+        writer.writeVariableText(name)
+        writeXrefDependantBit()
+        writer.writeBit(name.hasPrefix("*") && name.uppercased() != "*MODEL_SPACE"
+            && !name.uppercased().hasPrefix("*PAPER_SPACE")) // anonymous
+        writer.writeBit(false) // has attributes
+        writer.writeBit(false) // is xref
+        writer.writeBit(false) // is xref overlay
+        if r2000Plus { writer.writeBit(false) } // loaded
+        if r2004Plus { writer.writeBitLong(Int32(entityHandles.count)) }
+        writer.write3BitDouble(basePoint)
+        writer.writeVariableText("") // xref path
+        if r2000Plus {
+            for _ in insertHandles { writer.writeByte(1) }
+            writer.writeByte(0)
+            writer.writeVariableText("") // description
+            writer.writeBitLong(0) // preview size
+        }
+        if r2007Plus {
+            writer.writeBitShort(0) // units
+            writer.writeBit(true) // explodable
+            writer.writeByte(0) // scale uniformly
+        }
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        writer.writeHandle(refType: .hardOwnership, handle: blockEntityHandle)
+        if tier == .ac12 || tier == .ac15 {
+            writer.writeHandle(
+                refType: .softPointer, handle: entityHandles.first ?? 0)
+            writer.writeHandle(
+                refType: .softPointer, handle: entityHandles.last ?? 0)
+        }
+        if r2004Plus {
+            for entityHandle in entityHandles {
+                writer.writeHandle(refType: .hardOwnership, handle: entityHandle)
+            }
+        }
+        writer.writeHandle(refType: .hardOwnership, handle: blockEndHandle)
+        if r2000Plus {
+            for insertHandle in insertHandles {
+                writer.writeHandle(refType: .softPointer, handle: insertHandle)
+            }
+            writer.writeHandle(refType: .hardPointer, handle: layoutHandle)
+        }
+        registerObject(handle: handle)
+    }
+
+    // MARK: - Entities
+
+    private func entityPreamble(_ typeCode: Int16, _ c: DWGEntityWriteCommon) {
+        writeCommonEntityData(typeCode: typeCode, common: c)
+    }
+
+    public func writePoint(common c: DWGEntityWriteCommon, location: Vector3) {
+        entityPreamble(DWGObjectType.point, c)
+        writer.write3BitDouble(location)
+        writer.writeBitThickness(0)
+        writer.writeBitExtrusion(Vector3(x: 0, y: 0, z: 1))
+        writer.writeBitDouble(0)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeLine(common c: DWGEntityWriteCommon, start: Vector3, end: Vector3) {
+        entityPreamble(DWGObjectType.line, c)
+        if tier == .ac12 {
+            writer.write3BitDouble(start)
+            writer.write3BitDouble(end)
+        } else {
+            let zAreZero = start.z == 0 && end.z == 0
+            writer.writeBit(zAreZero)
+            writer.writeRawDouble(start.x)
+            writer.writeBitDoubleWithDefault(end.x, default: start.x)
+            writer.writeRawDouble(start.y)
+            writer.writeBitDoubleWithDefault(end.y, default: start.y)
+            if !zAreZero {
+                writer.writeRawDouble(start.z)
+                writer.writeBitDoubleWithDefault(end.z, default: start.z)
+            }
+        }
+        writer.writeBitThickness(0)
+        writer.writeBitExtrusion(Vector3(x: 0, y: 0, z: 1))
+        registerObject(handle: c.handle)
+    }
+
+    public func writeCircle(
+        common c: DWGEntityWriteCommon, center: Vector3, radius: Double,
+        normal: Vector3 = Vector3(x: 0, y: 0, z: 1)
+    ) {
+        entityPreamble(DWGObjectType.circle, c)
+        writer.write3BitDouble(center)
+        writer.writeBitDouble(radius)
+        writer.writeBitThickness(0)
+        writer.writeBitExtrusion(normal)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeArc(
+        common c: DWGEntityWriteCommon, center: Vector3, radius: Double,
+        normal: Vector3 = Vector3(x: 0, y: 0, z: 1),
+        startAngle: Double, endAngle: Double
+    ) {
+        entityPreamble(DWGObjectType.arc, c)
+        writer.write3BitDouble(center)
+        writer.writeBitDouble(radius)
+        writer.writeBitThickness(0)
+        writer.writeBitExtrusion(normal)
+        writer.writeBitDouble(startAngle)
+        writer.writeBitDouble(endAngle)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeEllipse(
+        common c: DWGEntityWriteCommon, center: Vector3, majorAxis: Vector3,
+        normal: Vector3 = Vector3(x: 0, y: 0, z: 1),
+        minorRatio: Double, startParameter: Double = 0, endParameter: Double = 2 * .pi
+    ) {
+        entityPreamble(DWGObjectType.ellipse, c)
+        writer.write3BitDouble(center)
+        writer.write3BitDouble(majorAxis)
+        writer.write3BitDouble(normal)
+        writer.writeBitDouble(minorRatio)
+        writer.writeBitDouble(startParameter)
+        writer.writeBitDouble(endParameter)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeSpline(
+        common c: DWGEntityWriteCommon, degree: Int,
+        knots: [Double], controlPoints: [Vector3], weights: [Double]?,
+        closed: Bool = false
+    ) {
+        entityPreamble(DWGObjectType.spline, c)
+        if r2013Plus {
+            writer.writeBitLong(0) // flags1 (scenario 1 via knot param below)
+            writer.writeBitLong(15) // knot parameterization → scenario 1
+        } else {
+            writer.writeBitLong(1) // scenario
+        }
+        writer.writeBitLong(Int32(degree))
+        if r2013Plus {
+            // scenario-1 body is shared below
+        }
+        writer.writeBit(weights != nil) // rational
+        writer.writeBit(closed)
+        writer.writeBit(false) // periodic
+        writer.writeBitDouble(0) // knot tolerance
+        writer.writeBitDouble(0) // ctrl tolerance
+        writer.writeBitLong(Int32(knots.count))
+        writer.writeBitLong(Int32(controlPoints.count))
+        writer.writeBit(weights != nil)
+        for knot in knots { writer.writeBitDouble(knot) }
+        for (index, point) in controlPoints.enumerated() {
+            writer.write3BitDouble(point)
+            if let weights { writer.writeBitDouble(weights[index]) }
+        }
+        registerObject(handle: c.handle)
+    }
+
+    public func writeSolid(common c: DWGEntityWriteCommon, corners: [Vector3]) {
+        entityPreamble(DWGObjectType.solid, c)
+        writer.writeBitThickness(0)
+        writer.writeBitDouble(corners.first?.z ?? 0)
+        for corner in corners.prefix(4) {
+            writer.write2RawDouble(DWGPoint2(corner.x, corner.y))
+        }
+        writer.writeBitExtrusion(Vector3(x: 0, y: 0, z: 1))
+        registerObject(handle: c.handle)
+    }
+
+    public func writeFace3D(common c: DWGEntityWriteCommon, corners: [Vector3]) {
+        entityPreamble(DWGObjectType.face3D, c)
+        if tier == .ac12 {
+            for corner in corners.prefix(4) { writer.write3BitDouble(corner) }
+            writer.writeBitShort(0)
+        } else {
+            let p = Array(corners.prefix(4))
+            writer.writeBit(true) // has no flags
+            writer.writeBit(p.allSatisfy { $0.z == 0 })
+            writer.writeRawDouble(p[0].x)
+            writer.writeRawDouble(p[0].y)
+            if !p.allSatisfy({ $0.z == 0 }) { writer.writeRawDouble(p[0].z) }
+            writer.writeBitDoubleWithDefault(p[1].x, default: p[0].x)
+            writer.writeBitDoubleWithDefault(p[1].y, default: p[0].y)
+            writer.writeBitDoubleWithDefault(p[1].z, default: p[0].z)
+            writer.writeBitDoubleWithDefault(p[2].x, default: p[1].x)
+            writer.writeBitDoubleWithDefault(p[2].y, default: p[1].y)
+            writer.writeBitDoubleWithDefault(p[2].z, default: p[1].z)
+            writer.writeBitDoubleWithDefault(p[3].x, default: p[2].x)
+            writer.writeBitDoubleWithDefault(p[3].y, default: p[2].y)
+            writer.writeBitDoubleWithDefault(p[3].z, default: p[2].z)
+        }
+        registerObject(handle: c.handle)
+    }
+
+    public func writeRay(common c: DWGEntityWriteCommon, base: Vector3, direction: Vector3) {
+        entityPreamble(DWGObjectType.ray, c)
+        writer.write3BitDouble(base)
+        writer.write3BitDouble(direction)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeXLine(common c: DWGEntityWriteCommon, base: Vector3, direction: Vector3) {
+        entityPreamble(DWGObjectType.xline, c)
+        writer.write3BitDouble(base)
+        writer.write3BitDouble(direction)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeLWPolyline(
+        common c: DWGEntityWriteCommon, polyline: CADPolyline, elevation: Double
+    ) {
+        entityPreamble(DWGObjectType.lwpolyline, c)
+        let vertices = polyline.vertices
+        let hasBulges = vertices.contains { $0.bulge != 0 }
+        let hasWidths = vertices.contains { $0.startWidth != 0 || $0.endWidth != 0 }
+        var flags: Int16 = polyline.isClosed ? 0x200 : 0
+        if elevation != 0 { flags |= 0x8 }
+        if hasBulges { flags |= 0x10 }
+        if hasWidths { flags |= 0x20 }
+        if polyline.lineTypeGenerationEnabled { flags |= 0x100 }
+        writer.writeBitShort(flags)
+        if elevation != 0 { writer.writeBitDouble(elevation) }
+        writer.writeBitLong(Int32(vertices.count))
+        if hasBulges { writer.writeBitLong(Int32(vertices.count)) }
+        if hasWidths { writer.writeBitLong(Int32(vertices.count)) }
+        if tier == .ac12 {
+            for vertex in vertices {
+                writer.writeRawDouble(vertex.position.x)
+                writer.writeRawDouble(vertex.position.y)
+            }
+        } else if let first = vertices.first {
+            writer.writeRawDouble(first.position.x)
+            writer.writeRawDouble(first.position.y)
+            for i in 1..<vertices.count {
+                writer.writeBitDoubleWithDefault(
+                    vertices[i].position.x, default: vertices[i - 1].position.x)
+                writer.writeBitDoubleWithDefault(
+                    vertices[i].position.y, default: vertices[i - 1].position.y)
+            }
+        }
+        if hasBulges {
+            for vertex in vertices { writer.writeBitDouble(vertex.bulge) }
+        }
+        if hasWidths {
+            for vertex in vertices {
+                writer.writeBitDouble(vertex.startWidth)
+                writer.writeBitDouble(vertex.endWidth)
+            }
+        }
+        registerObject(handle: c.handle)
+    }
+
+    public func writePolyline2DHeader(
+        common c: DWGEntityWriteCommon, flags: Int16, elevation: Double,
+        ownedCount: Int32
+    ) {
+        entityPreamble(DWGObjectType.polyline2D, c)
+        writer.writeBitShort(flags)
+        writer.writeBitShort(0) // smooth surface
+        writer.writeBitDouble(0) // start width
+        writer.writeBitDouble(0) // end width
+        writer.writeBitThickness(0)
+        writer.writeBitDouble(elevation)
+        writer.writeBitExtrusion(Vector3(x: 0, y: 0, z: 1))
+        if r2004Plus { writer.writeBitLong(ownedCount) }
+        registerObject(handle: c.handle)
+    }
+
+    public func writeVertex2D(common c: DWGEntityWriteCommon, vertex: CADPolylineVertex) {
+        entityPreamble(DWGObjectType.vertex2D, c)
+        writer.writeByte(0) // flags
+        writer.writeBitDouble(vertex.position.x)
+        writer.writeBitDouble(vertex.position.y)
+        writer.writeBitDouble(vertex.position.z)
+        if vertex.startWidth == vertex.endWidth, vertex.startWidth != 0 {
+            writer.writeBitDouble(-vertex.startWidth)
+        } else {
+            writer.writeBitDouble(vertex.startWidth)
+            writer.writeBitDouble(vertex.endWidth)
+        }
+        writer.writeBitDouble(vertex.bulge)
+        if r2010Plus { writer.writeBitLong(0) } // vertex id
+        writer.writeBitDouble(0) // tangent direction
+        registerObject(handle: c.handle)
+    }
+
+    public func writeSeqEnd(common c: DWGEntityWriteCommon) {
+        entityPreamble(DWGObjectType.seqend, c)
+        registerObject(handle: c.handle)
+    }
+
+    public func writePolyline3DHeader(common c: DWGEntityWriteCommon, closedFlag: UInt8) {
+        entityPreamble(DWGObjectType.polyline3D, c)
+        writer.writeByte(0) // smooth surface type
+        writer.writeByte(closedFlag)
+        if r2004Plus { writer.writeBitLong(0) }
+        registerObject(handle: c.handle)
+    }
+
+    public func writeVertex3D(common c: DWGEntityWriteCommon, position: Vector3) {
+        entityPreamble(DWGObjectType.vertex3D, c)
+        writer.writeByte(0)
+        writer.write3BitDouble(position)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeText(common c: DWGEntityWriteCommon, text: DWGTextData) {
+        entityPreamble(DWGObjectType.text, c)
+        if tier == .ac12 {
+            writer.writeBitDouble(text.insertionPoint.z)
+            writer.writeRawDouble(text.insertionPoint.x)
+            writer.writeRawDouble(text.insertionPoint.y)
+            writer.writeRawDouble(text.alignmentPoint.x)
+            writer.writeRawDouble(text.alignmentPoint.y)
+            writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1))
+            writer.writeBitDouble(0) // thickness
+            writer.writeBitDouble(0) // oblique
+            writer.writeBitDouble(text.rotation)
+            writer.writeBitDouble(text.height)
+            writer.writeBitDouble(1) // width factor
+            writer.writeVariableText(text.value)
+            writer.writeBitShort(0) // generation
+            writer.writeBitShort(text.horizontalAlignment)
+            writer.writeBitShort(text.verticalAlignment)
+        } else {
+            writer.writeByte(0) // data flags: all fields present
+            writer.writeRawDouble(text.insertionPoint.z)
+            writer.writeRawDouble(text.insertionPoint.x)
+            writer.writeRawDouble(text.insertionPoint.y)
+            writer.writeBitDoubleWithDefault(text.alignmentPoint.x, default: text.insertionPoint.x)
+            writer.writeBitDoubleWithDefault(text.alignmentPoint.y, default: text.insertionPoint.y)
+            writer.writeBitExtrusion(Vector3(x: 0, y: 0, z: 1))
+            writer.writeBitThickness(0)
+            writer.writeRawDouble(0) // oblique
+            writer.writeRawDouble(text.rotation)
+            writer.writeRawDouble(text.height)
+            writer.writeRawDouble(1) // width factor
+            writer.writeVariableText(text.value)
+            writer.writeBitShort(0) // generation
+            writer.writeBitShort(text.horizontalAlignment)
+            writer.writeBitShort(text.verticalAlignment)
+        }
+        writer.writeHandle(refType: .hardPointer, handle: text.styleHandle)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeMText(common c: DWGEntityWriteCommon, mtext: DWGMTextData) {
+        entityPreamble(DWGObjectType.mtext, c)
+        writer.write3BitDouble(mtext.insertionPoint)
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // normal
+        writer.write3BitDouble(mtext.xDirection)
+        writer.writeBitDouble(mtext.rectangleWidth)
+        if writer.isAtLeast("AC1021") { writer.writeBitDouble(0) } // rect height
+        writer.writeBitDouble(mtext.height)
+        writer.writeBitShort(mtext.attachmentPoint)
+        writer.writeBitShort(1) // drawing direction
+        writer.writeBitDouble(0) // extents height
+        writer.writeBitDouble(0) // extents width
+        writer.writeVariableText(mtext.value)
+        writer.writeHandle(refType: .hardPointer, handle: mtext.styleHandle)
+        if writer.isAtLeast("AC1015") {
+            writer.writeBitShort(0) // line spacing style
+            writer.writeBitDouble(1) // line spacing factor
+            writer.writeBit(false) // unknown bit
+        }
+        if writer.isAtLeast("AC1018") {
+            writer.writeBitLong(0) // background flags
+        }
+        if writer.isAtLeast("AC1032") {
+            writer.writeBit(false) // not annotative
+        }
+        registerObject(handle: c.handle)
+    }
+
+    // MARK: - Dimensions / hatch
+
+    private func writeDimensionCommon(_ data: DWGDimensionData) {
+        if writer.isAtLeast("AC1024") { writer.writeByte(0) } // version
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // normal
+        writer.write2RawDouble(DWGPoint2(data.textMiddlePoint.x, data.textMiddlePoint.y))
+        writer.writeBitDouble(data.textMiddlePoint.z)
+        writer.writeByte(data.flagsByte)
+        writer.writeVariableText(data.text)
+        writer.writeBitDouble(data.textRotation)
+        writer.writeBitDouble(0) // horizontal direction
+        writer.write3BitDouble(Vector3(x: 1, y: 1, z: 1)) // insertion scale
+        writer.writeBitDouble(0) // insertion rotation
+        if writer.isAtLeast("AC1015") {
+            writer.writeBitShort(0)
+            writer.writeBitShort(0)
+            writer.writeBitDouble(0)
+            writer.writeBitDouble(data.actualMeasurement)
+        }
+        if writer.isAtLeast("AC1021") {
+            writer.writeBit(false)
+            writer.writeBit(false)
+            writer.writeBit(false)
+        }
+        writer.write2RawDouble(DWGPoint2(data.textMiddlePoint.x, data.textMiddlePoint.y))
+        writer.writeHandle(refType: .hardPointer, handle: data.dimstyleHandle)
+        writer.writeHandle(refType: .hardPointer, handle: data.blockHandle)
+    }
+
+    public func writeDimension(
+        common c: DWGEntityWriteCommon, typeCode: Int16, data: DWGDimensionData
+    ) {
+        entityPreamble(typeCode, c)
+        writeDimensionCommon(data)
+        switch typeCode {
+        case 21:
+            writer.write3BitDouble(data.first)
+            writer.write3BitDouble(data.second)
+            writer.write3BitDouble(data.definition)
+            writer.writeBitDouble(data.extLineRotation)
+            writer.writeBitDouble(data.rotation)
+        case 22:
+            writer.write3BitDouble(data.first)
+            writer.write3BitDouble(data.second)
+            writer.write3BitDouble(data.definition)
+            writer.writeBitDouble(data.extLineRotation)
+        case 25, 26:
+            writer.write3BitDouble(data.vertex)
+            writer.write3BitDouble(data.definition)
+            writer.writeBitDouble(data.leaderLength)
+        case 24:
+            writer.write2RawDouble(DWGPoint2(data.arcPoint.x, data.arcPoint.y))
+            writer.write3BitDouble(data.first)
+            writer.write3BitDouble(data.second)
+            writer.write3BitDouble(data.vertex)
+            writer.write3BitDouble(data.definition)
+        case 23:
+            writer.write3BitDouble(data.definition)
+            writer.write3BitDouble(data.first)
+            writer.write3BitDouble(data.second)
+            writer.write3BitDouble(data.vertex)
+        case 20:
+            writer.write3BitDouble(data.definition)
+            writer.write3BitDouble(data.first)
+            writer.write3BitDouble(data.second)
+            writer.writeByte(data.isOrdinateX ? 1 : 0)
+        default:
+            break
+        }
+        registerObject(handle: c.handle)
+    }
+
+    /// Legacy LEADER (DWG coordinates), port of acadrust write_leader.
+    public func writeLeader(common c: DWGEntityWriteCommon, leader: DWGEntityDecoders.DWGLeaderData) {
+        entityPreamble(DWGObjectType.leader, c)
+        writer.writeBit(false) // unknown bit
+        writer.writeBitShort(leader.annotationType)
+        writer.writeBitShort(leader.pathType)
+        writer.writeBitLong(Int32(leader.vertices.count))
+        for vertex in leader.vertices {
+            writer.write3BitDouble(vertex)
+        }
+        let origin = leader.origin == .zero
+            ? (leader.vertices.first ?? .zero) : leader.origin
+        writer.write3BitDouble(origin)
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // normal
+        writer.write3BitDouble(leader.horizontalDirection)
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // block offset
+        if writer.isAtLeast("AC1014") {
+            writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // annotation offset
+        }
+        if r13_14Only {
+            writer.writeBitDouble(0) // dimgap
+        }
+        if !r2010Plus {
+            writer.writeBitDouble(leader.textHeight)
+            writer.writeBitDouble(leader.textWidth)
+        }
+        writer.writeBit(leader.hooklineOnXDir)
+        writer.writeBit(leader.arrowheadOn)
+        writer.writeBitShort(0) // arrowhead type / unknown short
+        if r13_14Only {
+            writer.writeBitDouble(0) // dimasz
+            writer.writeBit(false)
+            writer.writeBit(false)
+            writer.writeBitShort(0)
+            writer.writeBitShort(0) // byblock color
+            writer.writeBit(false)
+            writer.writeBit(false)
+        } else {
+            writer.writeBit(false)
+            writer.writeBit(false)
+        }
+        writer.writeHandle(refType: .hardPointer, handle: leader.annotationHandle)
+        writer.writeHandle(refType: .hardPointer, handle: leader.dimstyleHandle)
+        registerObject(handle: c.handle)
+    }
+
+    /// Hatch with polyline boundary paths (DWG coordinates).
+    public func writeHatch(common c: DWGEntityWriteCommon, hatch: DWGHatchData) {
+        entityPreamble(DWGObjectType.hatch, c)
+        if r2004Plus {
+            writer.writeBitLong(0) // gradient flag (not 3 = no gradient block)
+            writer.writeBitLong(0)
+            writer.writeBitDouble(0)
+            writer.writeBitDouble(0)
+            writer.writeBitLong(0)
+            writer.writeBitDouble(0)
+            writer.writeBitLong(0) // gradient color count
+            writer.writeVariableText("")
+        }
+        writer.writeBitDouble(hatch.loops.first?.vertices.first?.position.z ?? 0)
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // normal
+        writer.writeVariableText(hatch.isSolid ? "SOLID" : hatch.patternName)
+        writer.writeBit(hatch.isSolid)
+        writer.writeBit(false) // associative
+        writer.writeBitLong(Int32(hatch.loops.count))
+        var hasDerived = false
+        for loop in hatch.loops {
+            writer.writeBitLong(2 | 1) // polyline + external
+            writer.writeBit(loop.vertices.contains { $0.bulge != 0 })
+            writer.writeBit(loop.isClosed)
+            writer.writeBitLong(Int32(loop.vertices.count))
+            let hasBulge = loop.vertices.contains { $0.bulge != 0 }
+            for vertex in loop.vertices {
+                writer.write2RawDouble(DWGPoint2(vertex.position.x, vertex.position.y))
+                if hasBulge { writer.writeBitDouble(vertex.bulge) }
+            }
+            writer.writeBitLong(0) // boundary handles
+        }
+        _ = hasDerived
+        writer.writeBitShort(0) // style
+        writer.writeBitShort(1) // pattern type (predefined)
+        if !hatch.isSolid {
+            writer.writeBitDouble(hatch.patternAngle)
+            writer.writeBitDouble(hatch.patternScale)
+            writer.writeBit(false) // double
+            writer.writeBitShort(0) // definition lines
+        }
+        writer.writeBitLong(0) // seed count
+        registerObject(handle: c.handle)
+    }
+
+    public func writeInsert(
+        common c: DWGEntityWriteCommon, insertPoint: Vector3,
+        xScale: Double, yScale: Double, zScale: Double,
+        rotation: Double, normal: Vector3 = Vector3(x: 0, y: 0, z: 1),
+        blockHandle: UInt64
+    ) {
+        entityPreamble(DWGObjectType.insert, c)
+        writer.write3BitDouble(insertPoint)
+        if tier == .ac12 {
+            writer.writeBitDouble(xScale)
+            writer.writeBitDouble(yScale)
+            writer.writeBitDouble(zScale)
+        } else if xScale == 1, yScale == 1, zScale == 1 {
+            writer.main.write2Bits(3)
+        } else if xScale == yScale, yScale == zScale {
+            writer.main.write2Bits(2)
+            writer.writeRawDouble(xScale)
+        } else if xScale == 1 {
+            writer.main.write2Bits(1)
+            writer.writeBitDoubleWithDefault(yScale, default: 1.0)
+            writer.writeBitDoubleWithDefault(zScale, default: 1.0)
+        } else {
+            writer.main.write2Bits(0)
+            writer.writeRawDouble(xScale)
+            writer.writeBitDoubleWithDefault(yScale, default: xScale)
+            writer.writeBitDoubleWithDefault(zScale, default: xScale)
+        }
+        writer.writeBitDouble(rotation)
+        writer.write3BitDouble(normal)
+        writer.writeBit(false) // has attribs (unsupported in v1 writer)
+        writer.writeHandle(refType: .hardPointer, handle: blockHandle)
+        registerObject(handle: c.handle)
+    }
+
+    // MARK: - Dictionaries / layouts / scaffold objects
+
+    public func writeDictionary(
+        handle: UInt64, owner: UInt64,
+        entries: [(name: String, handle: UInt64)], hardOwner: Bool = false
+    ) {
+        writeCommonNonEntityData(typeCode: 42, handle: handle, ownerHandle: owner)
+        writer.writeBitLong(Int32(entries.count))
+        if r2000Plus {
+            writer.writeBitShort(0) // duplicate cloning
+            writer.writeByte(hardOwner ? 1 : 0)
+        }
+        for entry in entries {
+            writer.writeVariableText(entry.name)
+            writer.writeHandle(refType: .softOwnership, handle: entry.handle)
+        }
+        registerObject(handle: handle)
+    }
+
+    public func writeDictionaryWithDefault(
+        handle: UInt64, owner: UInt64,
+        entries: [(name: String, handle: UInt64)], defaultHandle: UInt64
+    ) {
+        // Pre-R2004 uses the DXF class number (500).
+        writeCommonNonEntityData(typeCode: 500, handle: handle, ownerHandle: owner)
+        writer.writeBitLong(Int32(entries.count))
+        writer.writeBitShort(0) // duplicate cloning
+        writer.writeByte(0) // hard owner
+        for entry in entries {
+            writer.writeVariableText(entry.name)
+            writer.writeHandle(refType: .softOwnership, handle: entry.handle)
+        }
+        writer.writeHandle(refType: .hardPointer, handle: defaultHandle)
+        registerObject(handle: handle)
+    }
+
+    public func writePlaceholder(handle: UInt64, owner: UInt64) {
+        writeCommonNonEntityData(typeCode: 80, handle: handle, ownerHandle: owner)
+        registerObject(handle: handle)
+    }
+
+    /// LAYOUT object (class 502 pre-R2004) with default plot settings.
+    public func writeLayout(
+        handle: UInt64, owner: UInt64, name: String, tabOrder: Int16,
+        isModel: Bool, blockRecordHandle: UInt64,
+        extentsMin: Vector3, extentsMax: Vector3
+    ) {
+        // Pre-R2004 uses the DXF class number (502); R2004+ the fixed code 82.
+        writeCommonNonEntityData(
+            typeCode: r2004Plus ? 82 : 502, handle: handle, ownerHandle: owner)
+        // PlotSettings preamble
+        writer.writeVariableText("") // page setup name
+        writer.writeVariableText("") // printer
+        writer.writeBitShort(isModel ? 0x400 : 0) // plot flags (model type bit)
+        for _ in 0..<4 { writer.writeBitDouble(0) } // margins
+        writer.writeBitDouble(297) // paper width
+        writer.writeBitDouble(210) // paper height
+        writer.writeVariableText("") // paper size
+        writer.writeBitDouble(0); writer.writeBitDouble(0) // origin
+        writer.writeBitShort(0); writer.writeBitShort(0); writer.writeBitShort(0)
+        for _ in 0..<4 { writer.writeBitDouble(0) } // window
+        if tier == .ac12 || tier == .ac15 {
+            writer.writeVariableText("") // plot view name (R13-R2000 only)
+        }
+        writer.writeBitDouble(1) // scale numerator
+        writer.writeBitDouble(1) // scale denominator
+        writer.writeVariableText("") // style sheet
+        writer.writeBitShort(0) // scale type
+        writer.writeBitDouble(1) // scale factor
+        writer.writeBitDouble(0); writer.writeBitDouble(0) // image origin
+        if r2004Plus {
+            writer.writeBitShort(0) // shade plot mode
+            writer.writeBitShort(0) // shade plot resolution
+            writer.writeBitShort(0) // shade plot DPI
+            writer.writeHandle(refType: .hardPointer, handle: 0) // plot view
+            writer.writeHandle(refType: .hardPointer, handle: 0) // visual style (R2007+)
+        }
+        // Layout data
+        writer.writeVariableText(name)
+        writer.writeBitShort(tabOrder)
+        writer.writeBitShort(0) // flags
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // insertion base
+        writer.writeRawDouble(0); writer.writeRawDouble(0) // min limits
+        writer.writeRawDouble(0); writer.writeRawDouble(0) // max limits
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // ucs origin
+        writer.write3BitDouble(Vector3(x: 1, y: 0, z: 0))
+        writer.write3BitDouble(Vector3(x: 0, y: 1, z: 0))
+        writer.writeBitDouble(0) // elevation
+        writer.writeBitShort(0) // ucs ortho type
+        writer.write3BitDouble(extentsMin)
+        writer.write3BitDouble(extentsMax)
+        if r2004Plus {
+            writer.writeBitLong(0) // viewport count
+        }
+        writer.writeHandle(refType: .softPointer, handle: blockRecordHandle)
+        writer.writeHandle(refType: .softPointer, handle: 0) // last viewport
+        writer.writeHandle(refType: .hardPointer, handle: 0) // base UCS
+        writer.writeHandle(refType: .hardPointer, handle: 0) // named UCS
+        registerObject(handle: handle)
+    }
+
+    /// STANDARD dimstyle with default field values (R2000 layout).
+    public func writeDimStyleEntry(
+        handle: UInt64, owner: UInt64, name: String, textStyleHandle: UInt64
+    ) {
+        writeCommonNonEntityData(
+            typeCode: DWGObjectType.dimstyle, handle: handle, ownerHandle: owner)
+        writer.writeVariableText(name)
+        writeXrefDependantBit()
+        writer.writeVariableText("") // DIMPOST
+        writer.writeVariableText("") // DIMAPOST
+        for v in [1.0, 0.18, 0.0625, 0.38, 0.18, 0, 0, 0, 0] { writer.writeBitDouble(v) }
+        if r2007Plus {
+            writer.writeBitDouble(0) // DIMFXL
+            writer.writeBitDouble(0.7853981633974483) // DIMJOGANG 45°
+            writer.writeBitShort(0) // DIMTFILL
+            writer.writeCmColor(.byBlock) // DIMTFILLCLR
+        }
+        writer.writeBit(false); writer.writeBit(false); writer.writeBit(true)
+        writer.writeBit(true); writer.writeBit(false); writer.writeBit(false)
+        writer.writeBitShort(0); writer.writeBitShort(0); writer.writeBitShort(0)
+        if r2007Plus { writer.writeBitShort(0) } // DIMARCSYM
+        for v in [0.18, 0.09, 0, 25.4, 1.0, 0, 1.0, 0.09] { writer.writeBitDouble(v) }
+        writer.writeBitDouble(0) // DIMALTRND
+        writer.writeBit(false); writer.writeBitShort(2)
+        writer.writeBit(false); writer.writeBit(false); writer.writeBit(false); writer.writeBit(false)
+        writer.writeCmColor(.byBlock); writer.writeCmColor(.byBlock); writer.writeCmColor(.byBlock)
+        for v: Int16 in [0, 4, 4, 2, 4, 0, 0, 2, 46, 0, 0] { writer.writeBitShort(v) }
+        writer.writeBit(false); writer.writeBit(false)
+        for v: Int16 in [1, 0, 0, 0] { writer.writeBitShort(v) }
+        writer.writeBit(false)
+        writer.writeBitShort(3) // DIMATFIT
+        if r2007Plus { writer.writeBit(false) } // DIMFXLON
+        if r2010Plus {
+            writer.writeBit(false) // DIMTXTDIRECTION
+            writer.writeBitDouble(0) // DIMALTMZF
+            writer.writeVariableText("") // DIMALTMZS
+            writer.writeBitDouble(0) // DIMMZF
+            writer.writeVariableText("") // DIMMZS
+        }
+        writer.writeBitShort(-2); writer.writeBitShort(-2)
+        writer.writeBit(false) // unknown
+        writer.writeHandle(refType: .hardPointer, handle: 0) // xref
+        writer.writeHandle(refType: .hardPointer, handle: textStyleHandle)
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        if r2007Plus {
+            writer.writeHandle(refType: .hardPointer, handle: 0)
+            writer.writeHandle(refType: .hardPointer, handle: 0)
+            writer.writeHandle(refType: .hardPointer, handle: 0)
+        }
+        registerObject(handle: handle)
+    }
+
+    /// Default *Active viewport entry.
+    public func writeVPortEntry(handle: UInt64, owner: UInt64) {
+        writeCommonNonEntityData(typeCode: 65, handle: handle, ownerHandle: owner)
+        writer.writeVariableText("*Active")
+        writeXrefDependantBit()
+        writer.writeBitDouble(10) // view height
+        writer.writeBitDouble(10) // aspect * height (aspect 1.0)
+        writer.write2RawDouble(DWGPoint2(0, 0))
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0))
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1))
+        writer.writeBitDouble(0) // twist
+        writer.writeBitDouble(50) // lens
+        writer.writeBitDouble(0); writer.writeBitDouble(0) // clips
+        writer.writeBit(false); writer.writeBit(false)
+        writer.writeBit(false); writer.writeBit(false)
+        writer.writeByte(0) // render mode (R2000+)
+        if r2007Plus {
+            writer.writeBit(true) // use default lights
+            writer.writeByte(1) // default lighting type
+            writer.writeBitDouble(0) // brightness
+            writer.writeBitDouble(0) // contrast
+            writer.writeCmColor(.index(250)) // ambient color
+        }
+        writer.write2RawDouble(DWGPoint2(0, 0))
+        writer.write2RawDouble(DWGPoint2(1, 1))
+        writer.writeBit(false) // ucsfollow
+        writer.writeBitShort(100) // circle zoom
+        writer.writeBit(true) // fast zoom
+        writer.writeBit(true); writer.writeBit(false) // ucsicon
+        writer.writeBit(false) // grid on
+        writer.write2RawDouble(DWGPoint2(0.5, 0.5))
+        writer.writeBit(false) // snap on
+        writer.writeBit(false) // snap style
+        writer.writeBitShort(0) // snap isopair
+        writer.writeBitDouble(0) // snap rotation
+        writer.write2RawDouble(DWGPoint2(0, 0))
+        writer.write2RawDouble(DWGPoint2(0.5, 0.5))
+        // R2000+
+        writer.writeBit(true) // ucs at origin
+        writer.writeBit(false) // ucs per viewport
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0))
+        writer.write3BitDouble(Vector3(x: 1, y: 0, z: 0))
+        writer.write3BitDouble(Vector3(x: 0, y: 1, z: 0))
+        writer.writeBitDouble(0) // ucs elevation
+        writer.writeBitShort(0) // ucs ortho type
+        if r2007Plus {
+            writer.writeBitShort(2) // grid flags
+            writer.writeBitShort(5) // grid major
+        }
+        writer.writeHandle(refType: .hardPointer, handle: 0) // xref
+        if r2007Plus {
+            writer.writeHandle(refType: .hardPointer, handle: 0) // background
+            writer.writeHandle(refType: .hardPointer, handle: 0) // visual style
+            writer.writeHandle(refType: .hardPointer, handle: 0) // sun
+        }
+        if r2000Plus {
+            writer.writeHandle(refType: .hardPointer, handle: 0) // named UCS
+            writer.writeHandle(refType: .hardPointer, handle: 0) // base UCS
+        }
+        registerObject(handle: handle)
+    }
+
+    /// BLOCK begin marker; body is the (already Y-flipped) block name.
+    public func writeBlockBegin(common c: DWGEntityWriteCommon, name: String) {
+        entityPreamble(DWGObjectType.block, c)
+        writer.writeVariableText(name)
+        registerObject(handle: c.handle)
+    }
+
+    public func writeBlockEnd(common c: DWGEntityWriteCommon) {
+        entityPreamble(DWGObjectType.endblk, c)
+        registerObject(handle: c.handle)
+    }
+}

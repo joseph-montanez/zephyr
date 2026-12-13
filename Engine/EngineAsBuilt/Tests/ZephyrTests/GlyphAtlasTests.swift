@@ -474,4 +474,97 @@ final class GlyphLayoutTests: XCTestCase {
             spec: spec(text: "Hi", fontPath: "simplex.shx"),
             renderOrigin: .zero, minWorld: 0), "SHX styles never take this path")
     }
+
+    private func inkBoundsByChar(
+        text: String,
+        fontPath: String,
+        alignV: Int = 0
+    ) throws -> [(char: Unicode.Scalar, quad: GlyphQuad, entry: GlyphEntry, inkTopY: Double, inkBottomY: Double, wpp: Double)] {
+        let tm = EngineTextManager()
+        let atlas = UnifiedAtlas()
+        let s = TextSpriteSpec(
+            text: text, fontPath: fontPath, fontSize: 48,
+            x: 10, y: 20, z: 0, rotation: 0, height: 2.5,
+            maxWidth: nil, alignH: 0, alignV: alignV,
+            color: (255, 0, 0, 255))
+        let outcome = tm.layoutGlyphQuads(
+            spec: s, entityIndex: 7, atlas: atlas,
+            renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+        guard case .quads(let laid) = outcome else {
+            XCTFail("expected quads for '\(text)', got \(outcome)")
+            return []
+        }
+        let visibleScalars = text.unicodeScalars.filter { $0 != " " }
+        XCTAssertEqual(laid.quads.count, visibleScalars.count)
+        var out: [(char: Unicode.Scalar, quad: GlyphQuad, entry: GlyphEntry, inkTopY: Double, inkBottomY: Double, wpp: Double)] = []
+        for (scalar, quad) in zip(visibleScalars, laid.quads) {
+            let entry = try XCTUnwrap(atlas.entry(for: GlyphCacheKey(fontPath: fontPath, codepoint: scalar.value)))
+            let cellTopY = Double(quad.corners[3].y)
+            let cellBottomY = Double(quad.corners[0].y)
+            XCTAssertLessThan(cellTopY, cellBottomY)
+            let wpp = (cellBottomY - cellTopY) / Double(entry.cellH)
+            let inkTopY = cellTopY + Double(entry.padT) * wpp
+            let inkBottomY = cellBottomY - Double(entry.padB) * wpp
+            out.append((scalar, quad, entry, inkTopY, inkBottomY, wpp))
+        }
+        return out
+    }
+
+    func testAccentedCapitalSharesBaselineWithUnaccentedCapitals() throws {
+        XCTAssertTrue(TTF_Init())
+        var fontPaths = [try arialURL().path]
+        let gothicPath = "C:\\Windows\\Fonts\\GOTHIC.TTF"
+        if FileManager.default.fileExists(atPath: gothicPath) {
+            fontPaths.append(gothicPath)
+        }
+
+        for fontPath in fontPaths {
+            for sample in ["PLANTA DE CIMENTACIÓN", "OÓ"] {
+                let items = try inkBoundsByChar(text: sample, fontPath: fontPath)
+                let capItems = items.filter { $0.char == "O" || $0.char == "I" || $0.char == "N" || $0.char == "T" }
+                let oAcute = try XCTUnwrap(items.first { $0.char == "Ó" })
+                let refCap = try XCTUnwrap(items.first { $0.char == "O" } ?? items.first { $0.char == "I" })
+                for cap in capItems {
+                    XCTAssertEqual(
+                        oAcute.inkBottomY, cap.inkBottomY,
+                        accuracy: 0.05 * 2.5,
+                        "Ó baseline must align with \(cap.char) in \(fontPath) (\(sample))")
+                }
+                if let refO = items.first(where: { $0.char == "O" }) {
+                    XCTAssertEqual(
+                        oAcute.inkBottomY, refO.inkBottomY,
+                        accuracy: max(refO.wpp, 1e-6),
+                        "Ó and O ink bottoms must agree within 1 canonical px in \(fontPath)")
+                }
+                XCTAssertLessThan(
+                    oAcute.inkTopY, refCap.inkTopY - 0.05 * 2.5,
+                    "Ó acute accent must extend above \(refCap.char) cap top (smaller Y) in \(fontPath)")
+            }
+        }
+    }
+
+    func testLowercaseAndDescenderBaselineAlignment() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let items = try inkBoundsByChar(text: "HOag", fontPath: url.path)
+        let h = items[0], o = items[1], a = items[2], g = items[3]
+        // H, O, a sit on the same baseline (O has slight overshoot).
+        XCTAssertEqual(o.inkBottomY, h.inkBottomY, accuracy: 0.05 * 2.5)
+        XCTAssertEqual(a.inkBottomY, h.inkBottomY, accuracy: 0.05 * 2.5)
+        // Lowercase 'a' is x-height: its top sits lower on screen (larger Y) than 'H'.
+        XCTAssertGreaterThan(a.inkTopY, h.inkTopY + 0.1 * 2.5)
+        // Descender 'g' extends below (larger Y than) the baseline.
+        XCTAssertGreaterThan(g.inkBottomY, h.inkBottomY + 0.1 * 2.5)
+    }
+
+    func testTopAlignmentPinsCapTopAndAllowsAccentAbove() throws {
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let items = try inkBoundsByChar(text: "OÓ", fontPath: url.path, alignV: 3)
+        let o = items[0], oAcute = items[1]
+        XCTAssertEqual(o.inkTopY, 20.0, accuracy: 0.06 * 2.5)
+        XCTAssertEqual(o.inkBottomY, 22.5, accuracy: 0.06 * 2.5)
+        XCTAssertEqual(oAcute.inkBottomY, o.inkBottomY, accuracy: o.wpp)
+        XCTAssertLessThan(oAcute.inkTopY, 20.0 - 0.05 * 2.5)
+    }
 }

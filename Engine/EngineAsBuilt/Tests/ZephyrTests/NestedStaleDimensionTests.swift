@@ -269,4 +269,327 @@ final class NestedStaleDimensionTests: XCTestCase {
         XCTAssertGreaterThan(bounds.min.x, 190)
         XCTAssertLessThan(bounds.max.x, 220)
     }
+
+    /// Regression (`Vivienda Unifamiliar 2.dwg` handle `DAD79` / `*D1254`):
+    /// when a nested DIMENSION places its `*D` block via group `12/22/32`
+    /// (`clonePoint`), the importer must shift the `*D` block by
+    /// `childBase + cloneOffset` so the real `_ArchTick` inserts and
+    /// `\A1;.30\PTIPICO` MTEXT align onto the definition points verbatim
+    /// instead of triggering stale regeneration.
+    func testNestedDimensionWithClonePointPlacesBlockVerbatim() throws {
+        let mtext = """
+          0
+        MTEXT
+          8
+        0
+         10
+        1616.4539
+         20
+        1779.6583
+         30
+        0.0
+         40
+        0.1
+         41
+        0.0
+         71
+        5
+         72
+        1
+          1
+        \\A1;.30\\PTIPICO
+         11
+        1.0
+         21
+        0.0
+         31
+        0.0
+        """
+        let archTickBlock = block(
+            name: "_ArchTick",
+            entities: """
+              0
+            LWPOLYLINE
+              8
+            0
+             90
+            2
+             70
+            0
+             43
+            0.15
+             10
+            -0.5
+             20
+            -0.5
+             10
+            0.5
+             20
+            0.5
+            """)
+        let tickInsert = """
+          0
+        INSERT
+          8
+        0
+          2
+        _ArchTick
+         10
+        1616.0939
+         20
+        1779.6583
+         30
+        0.0
+         41
+        0.08
+         42
+        0.08
+         43
+        0.08
+        """
+        let dxf = """
+        \(headerAndTables())
+          0
+        SECTION
+          2
+        BLOCKS
+        \(archTickBlock)
+        \(block(name: "*D1254", entities: line(1616.0939, 1779.6583, 1616.8139, 1779.6583) + "\n" + mtext + "\n" + tickInsert))
+        \(block(name: "ZPATA_CLONE", entities: """
+          0
+        DIMENSION
+          5
+        DAD79
+        100
+        AcDbEntity
+          8
+        0
+        100
+        AcDbDimension
+          2
+        *D1254
+         10
+        -0.8550
+         20
+        0.4942
+         30
+        0.0
+         11
+        -1.2150
+         21
+        0.4942
+         31
+        0.0
+         12
+        -1617.6690
+         22
+        -1779.1641
+         32
+        0.0
+          1
+        .30\\PTIPICO
+         13
+        -1.5750
+         23
+        0.1508
+         33
+        0.0
+         14
+        -0.8550
+         24
+        0.1508
+         34
+        0.0
+         42
+        0.72
+         70
+        160
+        """))
+          0
+        ENDSEC
+          0
+        SECTION
+          2
+        ENTITIES
+          0
+        INSERT
+          8
+        0
+          2
+        ZPATA_CLONE
+         10
+        0.0
+         20
+        0.0
+         30
+        0.0
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        let doc = try importDXFString(dxf)
+        let parent = try XCTUnwrap(doc.allBlocks.first { $0.name == "ZPATA_CLONE" })
+
+        // Cleaned MTEXT must live inside ZPATA_CLONE near (-1.215, -0.494),
+        // with `\A1;` stripped and `\P` converted to a real newline.
+        let textStrings = parent.geometry.compactMap { prim -> String? in
+            if case .text(_, let value, _, _, _, _, _, _, _) = prim { return value }
+            return nil
+        }
+        XCTAssertTrue(textStrings.contains(".30\nTIPICO"), "got texts=\(textStrings)")
+
+        // Verbatim `_ArchTick` polyline keeps scaled constant width 0.15 * 0.08 = 0.012
+        // (stored in `primitiveStyles[idx]?.geomWidth` / `dxf.polylineWidth` for group 43)
+        // and is shifted onto the left dimension endpoint near (-1.575, -0.494).
+        let hasTickWidth = parent.geometry.enumerated().contains { idx, prim in
+            guard case .polyline(let path, _) = prim else { return false }
+            let styleWidth = parent.primitiveStyles[idx]?.geomWidth
+            let vertexHasWidth = path.vertices.contains { abs($0.startWidth - 0.012) < 1e-6 }
+            let matchesWidth = (styleWidth.map { abs($0 - 0.012) < 1e-6 } ?? false) || vertexHasWidth
+            let nearDimLine = path.vertices.contains { abs($0.position.x - (-1.5751)) < 0.1 && abs($0.position.y - (-0.4942)) < 0.1 }
+            return matchesWidth && nearDimLine
+        }
+        XCTAssertTrue(hasTickWidth, "verbatim _ArchTick polyline must be preserved near the dimension line")
+
+        let bounds = try XCTUnwrap(doc.renderableWorldBoundingBox())
+        XCTAssertGreaterThan(bounds.min.x, -5.0)
+        XCTAssertLessThan(bounds.max.x, 5.0)
+        XCTAssertGreaterThan(bounds.min.y, -5.0)
+        XCTAssertLessThan(bounds.max.y, 5.0)
+    }
+
+    func testRegeneratedDimensionFormatsBackslashPAndThickArchTick() {
+        var style = CADDimensionStyle.default
+        style.arrowSize = 0.10
+        style.firstArrowhead = .architecturalTick
+        style.secondArrowhead = .architecturalTick
+
+        let meta = CADDimensionMetadata(
+            styleName: "COTASINT_25",
+            type: .linearOrRotated,
+            measurement: 0.30,
+            defPoint: Vector3(x: 10, y: 5, z: 0),
+            defPoint2: Vector3(x: 0, y: 0, z: 0),
+            defPoint3: Vector3(x: 10, y: 0, z: 0),
+            textMidpoint: Vector3(x: 5, y: 5, z: 0),
+            textOverride: "\\A1;.30\\PTIPICO",
+            rotationAngle: 0)
+        let prims = DimensionPrimitives.generatePrimitives(for: meta, style: style, color: .white)
+        let texts = prims.compactMap { prim -> String? in
+            if case .text(_, let value, _, _, _, _, _, _, _) = prim { return value }
+            return nil
+        }
+        XCTAssertEqual(texts, [".30\nTIPICO"])
+
+        // `"<>\\PTIPICO"` substitutes the formatted measurement for `<>`.
+        let sub = DimensionPrimitives.formattedDimensionText(
+            override: "<>\\PTIPICO",
+            measurement: 0.30,
+            type: .linearOrRotated,
+            style: style)
+        XCTAssertEqual(sub, "0.30\nTIPICO")
+
+        // Architectural ticks emit thick constant-width polylines (0.15 * arrowSize).
+        let tickPolylines = prims.compactMap { prim -> CADPolyline? in
+            if case .polyline(let path, _) = prim { return path }
+            return nil
+        }
+        XCTAssertEqual(tickPolylines.count, 2)
+        for path in tickPolylines {
+            XCTAssertEqual(path.vertices[0].startWidth, 0.015, accuracy: 1e-9)
+            XCTAssertEqual(path.vertices[0].endWidth, 0.015, accuracy: 1e-9)
+        }
+    }
+
+    func testAnonymousDimensionBlockSkipsDefpointsPointsButKeepsRegularPoints() throws {
+        func pointEntity(layer: String, x: Double, y: Double) -> String {
+            """
+              0
+            POINT
+              8
+            \(layer)
+             10
+            \(x)
+             20
+            \(y)
+             30
+            0.0
+            """
+        }
+
+        let dimContent = [
+            line(0.0, 2.0, 4.0, 2.0),
+            pointEntity(layer: "Defpoints", x: 0.0, y: 0.0),
+            pointEntity(layer: "Defpoints", x: 4.0, y: 0.0),
+            pointEntity(layer: "Defpoints", x: 4.0, y: 2.0),
+        ].joined(separator: "\n")
+
+        let parentEntities = [
+            dimension(
+                name: "*D1254",
+                defX: 4.0, defY: 2.0,
+                p13x: 0.0, p13y: 0.0, p14x: 4.0, p14y: 0.0,
+                textX: 2.0, textY: 2.0),
+            pointEntity(layer: "0", x: 1.0, y: 1.0),
+        ].joined(separator: "\n")
+
+        let dxf = """
+        \(headerAndTables())
+          0
+        SECTION
+          2
+        BLOCKS
+        \(block(name: "*D1254", entities: dimContent))
+        \(block(name: "ZPATA_DEFPOINTS", entities: parentEntities))
+          0
+        ENDSEC
+          0
+        SECTION
+          2
+        ENTITIES
+          0
+        INSERT
+          8
+        0
+          2
+        ZPATA_DEFPOINTS
+         10
+        0.0
+         20
+        0.0
+         30
+        0.0
+        \(pointEntity(layer: "0", x: 10.0, y: 5.0))
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        let doc = try importDXFString(dxf)
+
+        let dimBlock = try XCTUnwrap(doc.allBlocks.first { $0.name == "*D1254" })
+        let dimPoints = dimBlock.geometry.filter {
+            if case .point = $0 { return true }
+            return false
+        }
+        XCTAssertEqual(dimPoints.count, 0, "AutoCAD Defpoints POINTs inside *D blocks must not render")
+
+        let parent = try XCTUnwrap(doc.allBlocks.first { $0.name == "ZPATA_DEFPOINTS" })
+        let parentPoints = parent.geometry.compactMap { prim -> Vector3? in
+            if case .point(let pos, _) = prim { return pos }
+            return nil
+        }
+        XCTAssertEqual(parentPoints.count, 1)
+        XCTAssertEqual(parentPoints[0].x, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(parentPoints[0].y, -1.0, accuracy: 1e-6)
+
+        let modelPoints = doc.allEntities.flatMap { $0.localGeometry ?? [] }.compactMap { prim -> Vector3? in
+            if case .point(let pos, _) = prim { return pos }
+            return nil
+        }
+        XCTAssertEqual(modelPoints.count, 1)
+        XCTAssertEqual(modelPoints[0].x, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(modelPoints[0].y, -5.0, accuracy: 1e-6)
+    }
 }

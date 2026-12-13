@@ -193,22 +193,26 @@ public enum DXFImporter {
         }
     }
 
-    private struct LegacyLeaderDStyleOverrides {
+    private struct DStyleOverrides {
         var arrowSize: Double?
+        var tickSize: Double?
         var textOffset: Double?
         var dimScale: Double?
+        var dimBlk: String?
+        var dimBlk1: String?
+        var dimBlk2: String?
     }
 
-    private static func legacyLeaderDStyleOverrides(
-        _ leader: DXFLeaderEntity
-    ) -> LegacyLeaderDStyleOverrides {
-        var result = LegacyLeaderDStyleOverrides()
+    private static func dstyleOverrides(
+        from extendedData: [(code: Int, value: Any)]
+    ) -> DStyleOverrides {
+        var result = DStyleOverrides()
         var isAcadData = false
         var isDStyleData = false
         var braceDepth = 0
         var pendingVariable: Int?
 
-        for entry in leader.extendedData {
+        for entry in extendedData {
             switch entry.code {
             case 1001:
                 let name = (entry.value as? String)?
@@ -220,12 +224,23 @@ public enum DXFImporter {
                 pendingVariable = nil
 
             case 1000 where isAcadData:
-                let name = (entry.value as? String)?
+                let rawValue = (entry.value as? String) ?? ""
+                let normalized = rawValue
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .uppercased()
-                isDStyleData = name == "DSTYLE"
-                braceDepth = 0
-                pendingVariable = nil
+                if braceDepth > 0, isDStyleData, let variable = pendingVariable {
+                    switch variable {
+                    case 5: result.dimBlk = rawValue
+                    case 6: result.dimBlk1 = rawValue
+                    case 7: result.dimBlk2 = rawValue
+                    default: break
+                    }
+                    pendingVariable = nil
+                } else {
+                    isDStyleData = normalized == "DSTYLE"
+                    braceDepth = 0
+                    pendingVariable = nil
+                }
 
             case 1002 where isDStyleData:
                 guard let token = entry.value as? String else { continue }
@@ -263,6 +278,8 @@ public enum DXFImporter {
                         result.dimScale = value
                     case 41:
                         result.arrowSize = value
+                    case 142:
+                        result.tickSize = value
                     case 147:
                         result.textOffset = value
                     default:
@@ -277,6 +294,22 @@ public enum DXFImporter {
         }
 
         return result
+    }
+
+    private static func legacyLeaderDStyleOverrides(
+        _ leader: DXFLeaderEntity
+    ) -> DStyleOverrides {
+        dstyleOverrides(from: leader.extendedData)
+    }
+
+    /// World/block-space offset from an anonymous `*D` dimension block's
+    /// local origin to where AutoCAD places that block (`12/22/32` clonePoint).
+    private static func dimensionCloneOffset(for dimension: DXFDimensionEntity) -> Vector3 {
+        guard dimension.clonePoint.magnitudeSquared > 1e-24 else { return .zero }
+        return cadPoint(
+            dimension.clonePoint,
+            extrusion: DXFEntityConverter.isDefaultExtrusion(dimension.extPoint)
+                ? nil : dimension.extPoint)
     }
 
     private static func leaderTextAttachment(_ rawValue: Int) -> CADLeaderTextAttachment? {
@@ -1332,6 +1365,20 @@ public enum DXFImporter {
             uniquingKeysWith: { first, _ in first })
 
         DXFProfile.mark("setup: layers/styles/leader/handle maps")
+        var dimensionBlockNamesUpper: Set<String> = []
+        for entity in reader.entities {
+            if let dim = entity as? DXFDimensionEntity, !dim.name.isEmpty {
+                dimensionBlockNamesUpper.insert(dim.name.uppercased())
+            }
+        }
+        for block in reader.blocks {
+            for entity in block.entities {
+                if let dim = entity as? DXFDimensionEntity, !dim.name.isEmpty {
+                    dimensionBlockNamesUpper.insert(dim.name.uppercased())
+                }
+            }
+        }
+
         var blockGeometryCache: [String: [StyledPrimitive]] = [:]
 
         func convertBlockGeometry(named name: String, visited: Set<String> = []) -> [StyledPrimitive] {
@@ -1341,10 +1388,22 @@ public enum DXFImporter {
             var nextVisited = visited
             nextVisited.insert(name)
             var geometry: [StyledPrimitive] = []
+            let upperBlockName = name.uppercased()
+            let isDimensionBlock = upperBlockName.hasPrefix("*D") || dimensionBlockNamesUpper.contains(upperBlockName)
 
             for entity in block.entities {
                 guard Self.shouldRenderAttributeEntity(entity) else { continue }
                 if entity.eType == .pOINT && !renderPointEntities { continue }
+                // AutoCAD synthesizes associative definition POINT nodes on
+                // layer `Defpoints` inside anonymous `*D` dimension display
+                // blocks; AutoCAD draws/plots dimensions from their lines,
+                // ticks, and text alone, so suppress those internal Defpoints
+                // markers while leaving standalone user POINT entities intact.
+                if isDimensionBlock,
+                   entity.eType == .pOINT,
+                   LayerAccess.isDefpointsLayerName(entity.layer) {
+                    continue
+                }
 
                 if let insert = entity as? DXFInsertEntity, blockByName[insert.name] != nil {
                     let child = convertBlockGeometry(named: insert.name, visited: nextVisited)
@@ -1385,16 +1444,24 @@ public enum DXFImporter {
                 if let dimension = entity as? DXFDimensionEntity,
                    blockByName[dimension.name] != nil {
                     // Cached geometry below is pre-rebased; dimension references were
-                    // historically baked verbatim, so un-shift to preserve exact output.
+                    // historically baked verbatim (with optional 12/22/32 clonePoint
+                    // offset), so apply `childBase + cloneOffset` before checking
+                    // whether the `*D` content is genuinely stale.
                     let childGeometry = convertBlockGeometry(named: dimension.name, visited: nextVisited)
                     let childBase = blockBaseByName[dimension.name] ?? .zero
+                    let totalShift = childBase + Self.dimensionCloneOffset(for: dimension)
                     let placed: [StyledPrimitive]
-                    if childBase.x == 0 && childBase.y == 0 && childBase.z == 0 {
+                    if abs(totalShift.x) <= 1e-12
+                        && abs(totalShift.y) <= 1e-12
+                        && abs(totalShift.z) <= 1e-12 {
                         placed = childGeometry
                     } else {
-                        let unrebase = Transform3D.translated(by: childBase)
+                        let shiftTransform = Transform3D.translated(by: totalShift)
                         placed = childGeometry.map {
-                            StyledPrimitive(primitive: Self.transformPrimitive($0.primitive, by: unrebase), style: $0.style, xdata: Self.transformedPrimitiveXData($0.xdata, by: unrebase))
+                            StyledPrimitive(
+                                primitive: Self.transformPrimitive($0.primitive, by: shiftTransform),
+                                style: $0.style,
+                                xdata: Self.transformedPrimitiveXData($0.xdata, by: shiftTransform))
                         }
                     }
                     // Associative dimensions regenerate their anonymous display
@@ -2062,12 +2129,18 @@ public enum DXFImporter {
                             metadata,
                             block: block,
                             dimensionStyles: dimensionStyles)
+                        let cloneOffset = Self.dimensionCloneOffset(for: dimension)
+                        let dimTransform: Transform3D = (abs(cloneOffset.x) > 1e-12
+                            || abs(cloneOffset.y) > 1e-12
+                            || abs(cloneOffset.z) > 1e-12)
+                            ? .translated(by: cloneOffset)
+                            : .identity
                         var cadEnt = CADEntity(
                             handle: UUID(),
                             layerID: layerID(for: entity),
                             blockID: blockID,
                             localGeometry: nil,
-                            transform: .identity,
+                            transform: dimTransform,
                             xdata: Self.entityStyleXData(
                                 from: entity,
                                 globalLineTypeScale: globalLineTypeScale),
@@ -3676,11 +3749,25 @@ public enum DXFImporter {
             guard gap > 25 * scale else { return nil }
         }
 
-        var style = (metadata.styleOverrides
+        var rawStyle = metadata.styleOverrides
             ?? dimensionStyles.first {
                 $0.key.caseInsensitiveCompare(metadata.styleName) == .orderedSame
             }?.value
-            ?? CADDimensionStyle.default).scaled()
+            ?? CADDimensionStyle.default
+        let dstyle = dstyleOverrides(from: dimension.extendedData)
+        if let scale = dstyle.dimScale, scale > 0 { rawStyle.overallScale = scale }
+        if let arrow = dstyle.arrowSize, arrow >= 0 { rawStyle.arrowSize = arrow }
+        if let tick = dstyle.tickSize, tick >= 0 { rawStyle.tickSize = tick }
+        if let offset = dstyle.textOffset, offset >= 0 { rawStyle.textOffset = offset }
+        if let firstBlock = dstyle.dimBlk1 ?? dstyle.dimBlk {
+            rawStyle.firstArrowBlockName = firstBlock.isEmpty ? nil : firstBlock
+            rawStyle.firstArrowhead = CADDimensionArrowhead.fromDXFBlockName(firstBlock)
+        }
+        if let secondBlock = dstyle.dimBlk2 ?? dstyle.dimBlk {
+            rawStyle.secondArrowBlockName = secondBlock.isEmpty ? nil : secondBlock
+            rawStyle.secondArrowhead = CADDimensionArrowhead.fromDXFBlockName(secondBlock)
+        }
+        var style = rawStyle.scaled()
         // Keep the file's text size/face (placement-independent), mirroring
         // preservingCachedDimensionText without adopting stale positions.
         for item in placed {

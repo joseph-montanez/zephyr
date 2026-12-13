@@ -118,14 +118,13 @@ public enum CADBoundaryDetector {
 
         var parent = Array<Int?>(repeating: nil, count: cleaned.count)
         for child in cleaned.indices {
-            let probe = interiorSamplePoint(for: cleaned[child].points)
+            let probe = DXFEntityConverter.guaranteedInteriorProbe(cleaned[child].points)
             var best: Int?
             var bestArea = Double.infinity
             for possibleParent in cleaned.indices where possibleParent != child {
                 guard cleaned[possibleParent].area > cleaned[child].area + 1e-9 else { continue }
                 let parentPoints = cleaned[possibleParent].points
-                guard pointInPolygon(probe, polygon: parentPoints)
-                    || cleaned[child].points.contains(where: { pointInPolygon($0, polygon: parentPoints) }) else { continue }
+                guard DXFEntityConverter.pointStrictlyInPolygon(probe, parentPoints) else { continue }
                 if cleaned[possibleParent].area < bestArea {
                     best = possibleParent
                     bestArea = cleaned[possibleParent].area

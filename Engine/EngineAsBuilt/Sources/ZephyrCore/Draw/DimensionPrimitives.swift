@@ -78,7 +78,31 @@ public enum DimensionPrimitives {
         case .open30:
             return triangle(width: size * 0.28, filled: false, includeBase: false)
         case .architecturalTick:
-            return [tickMark(at: tip, direction: dir, size: size * sqrt(2.0), color: color, angle: -.pi / 4.0)]
+            let span = size * sqrt(2.0)
+            let halfSpan = span * 0.5
+            let angle = -.pi / 4.0
+            let cosA = cos(angle)
+            let sinA = sin(angle)
+            let tickDir = Vector3(
+                x: dir.x * cosA - dir.y * sinA,
+                y: dir.x * sinA + dir.y * cosA,
+                z: 0)
+            let tickWidth = size * 0.15
+            let start = Vector3(
+                x: tip.x - tickDir.x * halfSpan,
+                y: tip.y - tickDir.y * halfSpan,
+                z: tip.z)
+            let end = Vector3(
+                x: tip.x + tickDir.x * halfSpan,
+                y: tip.y + tickDir.y * halfSpan,
+                z: tip.z)
+            let tickPath = CADPolyline(
+                vertices: [
+                    CADPolylineVertex(position: start, startWidth: tickWidth, endWidth: tickWidth),
+                    CADPolylineVertex(position: end, startWidth: tickWidth, endWidth: tickWidth)
+                ],
+                isClosed: false)
+            return [.polyline(path: tickPath, color: color)]
         case .oblique:
             return [tickMark(at: tip, direction: dir, size: size, color: color, angle: .pi / 3.0)]
         case .dot:
@@ -389,17 +413,31 @@ public enum DimensionPrimitives {
         metadata.textRotationAngle ?? readableTextRotation(fallback)
     }
 
+    /// Formats dimension text, substituting `<>` with the measured value and
+    /// normalizing MTEXT codes such as `\P` into line breaks.
+    public nonisolated static func formattedDimensionText(
+        override: String?,
+        measurement: Double,
+        type: CADDimensionType,
+        style: CADDimensionStyle,
+        prefix: String = ""
+    ) -> String {
+        let measured = (type == .angular || type == .angular3Point)
+            ? style.formatAngle(measurement)
+            : style.formatMeasurement(measurement, prefix: prefix)
+        guard let override else { return measured }
+        let replaced = override.replacingOccurrences(of: "<>", with: measured)
+        return DXFEntityConverter.cleanMTextFormatting(replaced)
+    }
+
     /// Re-generates all primitives for a dimension based on its metadata and style.
     public nonisolated static func generatePrimitives(for metadata: CADDimensionMetadata, style: CADDimensionStyle, color: ColorRGBA) -> [CADPrimitive] {
         var primitives: [CADPrimitive] = []
-        let valueStr: String
-        if let override = metadata.textOverride {
-            valueStr = override
-        } else if metadata.type == .angular || metadata.type == .angular3Point {
-            valueStr = style.formatAngle(metadata.measurement)
-        } else {
-            valueStr = style.formatMeasurement(metadata.measurement)
-        }
+        let valueStr = formattedDimensionText(
+            override: metadata.textOverride,
+            measurement: metadata.measurement,
+            type: metadata.type,
+            style: style)
         
         switch metadata.type {
         case .linearOrRotated:
@@ -486,7 +524,12 @@ public enum DimensionPrimitives {
             let n = Vector3(x: arcPoint.x - center.x, y: arcPoint.y - center.y, z: 0).normalized
             let textLoc = metadata.textMidpoint
             let prefix = isRadius ? "R" : "\u{2300}"
-            let valueStr = metadata.textOverride ?? style.formatMeasurement(metadata.measurement, prefix: prefix)
+            let valueStr = formattedDimensionText(
+                override: metadata.textOverride,
+                measurement: metadata.measurement,
+                type: metadata.type,
+                style: style,
+                prefix: prefix)
             
             if isRadius {
                 // Leader line from arc point to text location

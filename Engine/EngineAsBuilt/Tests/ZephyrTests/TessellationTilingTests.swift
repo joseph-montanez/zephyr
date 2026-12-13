@@ -148,4 +148,117 @@ final class TessellationTilingTests: XCTestCase {
         XCTAssertEqual(covered, result.vertices.count)
         XCTAssertEqual(globalOffset, result.vertices.count)
     }
+
+    func testModelSpaceLineWeightPixelsScalingAndThreshold() {
+        // <= 0.25 mm stays a 1 px hairline at any display scale.
+        for scale: Float in [1.0, 1.5, 2.0] {
+            XCTAssertEqual(
+                CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.0, displayScale: scale),
+                1.0, accuracy: 1e-6)
+            XCTAssertEqual(
+                CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.05, displayScale: scale),
+                1.0, accuracy: 1e-6)
+            XCTAssertEqual(
+                CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.25, displayScale: scale),
+                1.0, accuracy: 1e-6)
+        }
+
+        // > 0.25 mm scales monotonically and proportionally with displayScale.
+        let weights: [Double] = [0.30, 0.50, 0.60, 1.00, 2.11]
+        var prev: Float = 1.0
+        for lw in weights {
+            let px1 = CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: lw, displayScale: 1.0)
+            let px15 = CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: lw, displayScale: 1.5)
+            let px2 = CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: lw, displayScale: 2.0)
+            XCTAssertGreaterThan(px1, prev, "Expected monotonic increase at \(lw) mm")
+            XCTAssertEqual(px15, px1 * 1.5, accuracy: 1e-4)
+            XCTAssertEqual(px2, px1 * 2.0, accuracy: 1e-4)
+            prev = px1
+        }
+
+        // 0.60 mm matches AutoCAD TrueView's ~3.54 logical px (~7.09 physical px @ 2x).
+        XCTAssertEqual(
+            CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.60, displayScale: 1.0),
+            Float(0.60 * (150.0 / 25.4)),
+            accuracy: 1e-4)
+        XCTAssertEqual(
+            CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.60, displayScale: 2.0),
+            Float(0.60 * (150.0 / 25.4) * 2.0),
+            accuracy: 1e-4)
+    }
+
+    func testTessellatedLineWeightQuadWidthsRespectDisplayAndPixelScale() {
+        let thickLine = TessInput(
+            type: .line,
+            points: [SDL_FPoint(x: 0, y: 0), SDL_FPoint(x: 10, y: 0)],
+            rects: [], corners: [],
+            color: (191, 0, 255, 255),
+            lineWeight: 0.60,
+            geomWidth: 0.0,
+            entityIndex: 1)
+
+        // Windows HiDPI: framebuffer is physical pixels (pixelScale = 1.0), OS DPI = 2.0.
+        let winResult = CADVertexBufferBuilder.tessellate(
+            [thickLine],
+            cameraZoom: 100.0,
+            pixelScale: 1.0,
+            displayScale: 2.0,
+            antiAliasLines: false,
+            hairlineQuads: true,
+            region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            mutationGen: 1)
+        XCTAssertNotNil(winResult)
+        if let winResult {
+            let ys = winResult.vertices.map(\.y)
+            let worldHeight = (ys.max() ?? 0) - (ys.min() ?? 0)
+            let expectedPx = CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.60, displayScale: 2.0)
+            XCTAssertEqual(worldHeight, expectedPx / 100.0, accuracy: 1e-4)
+            XCTAssertEqual(winResult.displayScale, 2.0, accuracy: 1e-6)
+        }
+
+        // macOS Retina: pixelScale = 2.0, displayScale = 2.0 -> safePixelZoom = 200.
+        let macResult = CADVertexBufferBuilder.tessellate(
+            [thickLine],
+            cameraZoom: 100.0,
+            pixelScale: 2.0,
+            displayScale: 2.0,
+            antiAliasLines: false,
+            hairlineQuads: true,
+            region: (minX: -100, minY: -100, maxX: 100, maxY: 100),
+            mutationGen: 1)
+        XCTAssertNotNil(macResult)
+        if let macResult {
+            let ys = macResult.vertices.map(\.y)
+            let worldHeight = (ys.max() ?? 0) - (ys.min() ?? 0)
+            let expectedPx = CADVertexBufferBuilder.modelSpaceLineWeightPixels(lineWeightMM: 0.60, displayScale: 2.0)
+            XCTAssertEqual(worldHeight, expectedPx / 200.0, accuracy: 1e-4)
+        }
+    }
+
+    func testGeomWidthClampsToMinimumOnePhysicalPixelAtDeepZoomOut() {
+        let widePolyline = TessInput(
+            type: .lines,
+            points: [SDL_FPoint(x: 0, y: 0), SDL_FPoint(x: 1000, y: 0)],
+            rects: [], corners: [],
+            color: (255, 255, 255, 255),
+            lineWeight: 0.25,
+            geomWidth: 0.5,
+            entityIndex: 2)
+        // cameraZoom = 0.01, pixelScale = 1.0 -> 0.5 * 0.01 = 0.005 px raw, clamped to 1.0 px = 100 world units.
+        let result = CADVertexBufferBuilder.tessellate(
+            [widePolyline],
+            cameraZoom: 0.01,
+            pixelScale: 1.0,
+            displayScale: 1.0,
+            antiAliasLines: false,
+            hairlineQuads: true,
+            region: (minX: -1e6, minY: -1e6, maxX: 1e6, maxY: 1e6),
+            mutationGen: 1)
+        XCTAssertNotNil(result)
+        if let result {
+            let ys = result.vertices.map(\.y)
+            let worldHeight = (ys.max() ?? 0) - (ys.min() ?? 0)
+            XCTAssertEqual(worldHeight, 100.0, accuracy: 1e-3)
+        }
+    }
 }

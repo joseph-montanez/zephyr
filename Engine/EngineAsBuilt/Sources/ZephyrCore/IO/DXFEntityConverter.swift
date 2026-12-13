@@ -620,7 +620,7 @@ public enum DXFEntityConverter {
     private static func convertHatch(_ e: DXFEntity, color: ColorRGBA?) -> [CADPrimitive] {
         guard let h = e as? DXFHatchEntity else { return [] }
         let boundaryTransform = hatchBoundaryTransform(for: h)
-        let pathRegions = extractHatchPathRegionsWithTextboxHoles(
+        let (pathRegions, didSubtractTextbox) = extractHatchPathRegionsWithTextboxHoles(
             from: h,
             storedBoundaryTransform: boundaryTransform)
         guard !pathRegions.isEmpty else { return [] }
@@ -674,7 +674,7 @@ public enum DXFEntityConverter {
                        scale: scale, angle: angle,
                        color: color, backgroundColor: background)
         }
-        if h.hStyle != 0 {
+        if h.hStyle != 0 || didSubtractTextbox {
             primitives.append(contentsOf: hatchBoundaryCarriers(paths: allLoopPaths))
         }
         return primitives
@@ -846,9 +846,14 @@ public enum DXFEntityConverter {
         return DXFHatchGenerator.registerImportedPatternDefinition(name: fallback, lines: lines)
     }
 
-    private struct HatchPathRegion {
-        var outer: CADPolyline
-        var holes: [CADPolyline]
+    public struct HatchPathRegion: Sendable {
+        public var outer: CADPolyline
+        public var holes: [CADPolyline]
+
+        public init(outer: CADPolyline, holes: [CADPolyline] = []) {
+            self.outer = outer
+            self.holes = holes
+        }
     }
 
     private static func tessellatedRegion(_ region: HatchPathRegion) -> (outer: [Vector3], holes: [[Vector3]]) {
@@ -883,27 +888,39 @@ public enum DXFEntityConverter {
         }
     }
 
-    private static func extractHatchPathRegions(
-        from h: DXFHatchEntity,
-        storedBoundaryTransform: Transform3D
+    public static func classifyHatchPathRegions(
+        paths: [CADPolyline],
+        islandStyle: Int,
+        requireClosed: Bool = true
     ) -> [HatchPathRegion] {
-        guard !h.loops.isEmpty else { return [] }
+        classifyHatchPathRegionsWithExclusionStatus(
+            paths: paths,
+            islandStyle: islandStyle,
+            requireClosed: requireClosed
+        ).regions
+    }
+
+    internal static func classifyHatchPathRegionsWithExclusionStatus(
+        paths: [CADPolyline],
+        islandStyle: Int,
+        requireClosed: Bool = true
+    ) -> (regions: [HatchPathRegion], didSubtractTextbox: Bool) {
+        guard !paths.isEmpty else { return ([], false) }
 
         // Group 92 bit 8 marks a textbox loop: an exclusion rectangle
         // around text that the hatch must never paint over. Textbox loops
-        // are invisible to island detection; the WithTextboxHoles wrapper
-        // applies them as holes after region building.
-        let boundaryLoops = h.loops.filter { ($0.type & 8) == 0 }
+        // are invisible to island detection; `applyTextboxExclusions`
+        // applies them as holes or subtracts straddling/overlapping ones.
+        let boundaryPaths = paths.filter { (($0.hatchLoopType ?? 0) & 8) == 0 }
+        let textboxPaths = paths.filter { (($0.hatchLoopType ?? 0) & 8) != 0 }
 
-        let candidates: [(loop: DXFHatchLoop, path: CADPolyline, points: [Vector3], area: Double, closed: Bool)] = boundaryLoops.compactMap { loop in
-            guard let path = buildHatchLoopPath(
-                loop,
-                storedBoundaryTransform: storedBoundaryTransform) else { return nil }
+        let candidates: [(path: CADPolyline, points: [Vector3], area: Double, closed: Bool)] = boundaryPaths.compactMap { path in
             let points = cleanAdjacentPoints(path.tessellatedPoints())
             guard points.count >= 3 else { return nil }
-            return (loop: loop, path: path, points: points, area: abs(signedArea(points)), closed: hatchLoopIsClosed(path))
+            let closed = requireClosed ? hatchLoopIsClosed(path) : true
+            return (path: path, points: points, area: abs(signedArea(points)), closed: closed)
         }
-        guard !candidates.isEmpty else { return [] }
+        guard !candidates.isEmpty else { return ([], false) }
 
         var parent = Array<Int?>(repeating: nil, count: candidates.count)
         for child in candidates.indices {
@@ -913,8 +930,7 @@ public enum DXFEntityConverter {
             for possibleParent in candidates.indices where possibleParent != child {
                 guard candidates[possibleParent].area > candidates[child].area + 1e-9 else { continue }
                 let polygon = candidates[possibleParent].points
-                guard pointInPolygon(probe, polygon)
-                    || candidates[child].points.contains(where: { pointInPolygon($0, polygon) }) else { continue }
+                guard pointStrictlyInPolygon(probe, polygon) else { continue }
                 if candidates[possibleParent].area < bestArea {
                     bestArea = candidates[possibleParent].area
                     bestParent = possibleParent
@@ -958,21 +974,21 @@ public enum DXFEntityConverter {
                 cursor = parent[current]
             }
         }
-        guard dropped.count < candidates.count else { return [] }
+        guard dropped.count < candidates.count else { return ([], false) }
 
         let outerIndices: [Int]
-        switch h.hStyle {
+        switch islandStyle {
         case 1, 2:
             outerIndices = candidates.indices.filter { depths[$0] == 0 && !dropped.contains($0) }
         default:
             outerIndices = candidates.indices.filter { depths[$0] % 2 == 0 && !dropped.contains($0) }
         }
 
-        return outerIndices
+        let regions = outerIndices
             .sorted { candidates[$0].area > candidates[$1].area }
             .map { outerIndex in
                 let holes: [CADPolyline]
-                switch h.hStyle {
+                switch islandStyle {
                 case 2:
                     holes = []
                 default:
@@ -983,61 +999,381 @@ public enum DXFEntityConverter {
                 }
                 return HatchPathRegion(outer: candidates[outerIndex].path, holes: holes)
             }
+
+        return applyTextboxExclusions(
+            regions: regions,
+            textboxPaths: textboxPaths,
+            requireClosed: requireClosed)
     }
 
-    /// Regions from `extractHatchPathRegions` with textbox loops (group 92
-    /// bit 8) punched as holes. A textbox loop is the exclusion rectangle
-    /// AutoCAD stores around text inside a hatch: it is never filled
-    /// itself, and where it falls in a region that would paint over it,
-    /// it becomes a hole of the innermost such region. A textbox loop in
-    /// unfilled area (inside an island hole) is dropped.
+    /// Regions from `extractHatchPathRegionsWithTextboxHoles` with textbox
+    /// loops (group 92 bit 8) punched as holes or boolean-subtracted when
+    /// they straddle/touch region boundaries or overlap holes/textboxes.
     private static func extractHatchPathRegionsWithTextboxHoles(
         from h: DXFHatchEntity,
         storedBoundaryTransform: Transform3D
-    ) -> [HatchPathRegion] {
-        var regions = extractHatchPathRegions(
-            from: h,
-            storedBoundaryTransform: storedBoundaryTransform)
-        guard !regions.isEmpty else { return regions }
+    ) -> (regions: [HatchPathRegion], didSubtractTextbox: Bool) {
+        guard !h.loops.isEmpty else { return ([], false) }
+        let paths = h.loops.compactMap { loop in
+            buildHatchLoopPath(loop, storedBoundaryTransform: storedBoundaryTransform)
+        }
+        return classifyHatchPathRegionsWithExclusionStatus(
+            paths: paths,
+            islandStyle: h.hStyle,
+            requireClosed: true)
+    }
 
-        for loop in h.loops where (loop.type & 8) != 0 {
-            guard let path = buildHatchLoopPath(
-                loop,
-                storedBoundaryTransform: storedBoundaryTransform) else { continue }
-            let points = cleanAdjacentPoints(path.tessellatedPoints())
-            guard points.count >= 3 else { continue }
-            let probe = interiorProbe(points)
-            var bestRegion: Int?
-            var bestArea = Double.infinity
-            for index in regions.indices {
-                let outerPoints = cleanAdjacentPoints(regions[index].outer.tessellatedPoints())
-                guard pointInPolygon(probe, outerPoints) else { continue }
-                let insideHole = regions[index].holes.contains {
-                    pointInPolygon(probe, cleanAdjacentPoints($0.tessellatedPoints()))
-                }
-                guard !insideHole else { continue }
-                let area = abs(signedArea(outerPoints))
-                if area < bestArea {
-                    bestArea = area
-                    bestRegion = index
+    private static func applyTextboxExclusions(
+        regions: [HatchPathRegion],
+        textboxPaths: [CADPolyline],
+        requireClosed: Bool
+    ) -> (regions: [HatchPathRegion], didSubtractTextbox: Bool) {
+        guard !regions.isEmpty, !textboxPaths.isEmpty else { return (regions, false) }
+
+        struct TextboxCandidate {
+            var path: CADPolyline
+            var points: [Vector3]
+            var bounds: (minX: Double, minY: Double, maxX: Double, maxY: Double)
+        }
+
+        let textboxes: [TextboxCandidate] = textboxPaths.compactMap { path in
+            if requireClosed && !hatchLoopIsClosed(path) { return nil }
+            let pts = cleanAdjacentPoints(path.tessellatedPoints())
+            guard pts.count >= 3 else { return nil }
+            return TextboxCandidate(path: path, points: pts, bounds: hatchBounds(pts))
+        }
+        guard !textboxes.isEmpty else { return (regions, false) }
+
+        var result: [HatchPathRegion] = []
+        result.reserveCapacity(regions.count)
+        var didSubtractAny = false
+
+        for region in regions {
+            let outerPtsRaw = cleanAdjacentPoints(region.outer.tessellatedPoints())
+            guard outerPtsRaw.count >= 3 else { continue }
+
+            let regionVerts = region.outer.vertices.map(\.position)
+                + region.holes.flatMap { $0.vertices.map(\.position) }
+            let regionZMin = regionVerts.map(\.z).min() ?? 0.0
+            let regionZMax = regionVerts.map(\.z).max() ?? 0.0
+            let isTilted3D = (regionZMax - regionZMin) > RegionBuilder.planarTolerance
+
+            let frame: (origin: Vector3, u: Vector3, v: Vector3, normal: Vector3)? = isTilted3D
+                ? planeFrame(for: outerPtsRaw)
+                : nil
+
+            func project2D(_ points: [Vector3]) -> [Vector3] {
+                guard let frame else { return points }
+                return points.map { p in
+                    let d = p - frame.origin
+                    return Vector3(x: d.dot(frame.u), y: d.dot(frame.v), z: 0.0)
                 }
             }
-            if let bestRegion {
-                regions[bestRegion].holes.append(path)
+
+            func projectPolyline2D(_ path: CADPolyline) -> CADPolyline {
+                let prepared = preparePolylineForRegionBoolean(path)
+                guard let frame else { return prepared }
+                var out = prepared
+                for idx in out.vertices.indices {
+                    let d = out.vertices[idx].position - frame.origin
+                    out.vertices[idx].position = Vector3(x: d.dot(frame.u), y: d.dot(frame.v), z: 0.0)
+                }
+                return out
+            }
+
+            let outerPts = project2D(outerPtsRaw)
+            let outerBox = hatchBounds(outerPts)
+            let holePtsList = region.holes
+                .map { project2D(cleanAdjacentPoints($0.tessellatedPoints())) }
+                .filter { $0.count >= 3 }
+
+            struct LocalTextbox {
+                var sourceIndex: Int
+                var path: CADPolyline
+                var points: [Vector3]
+                var bounds: (minX: Double, minY: Double, maxX: Double, maxY: Double)
+            }
+
+            var activeTextboxes: [LocalTextbox] = []
+            for (idx, tb) in textboxes.enumerated() {
+                if let frame {
+                    let maxOffPlane = tb.points.map { abs(($0 - frame.origin).dot(frame.normal)) }.max() ?? 0.0
+                    guard maxOffPlane <= RegionBuilder.planarTolerance else { continue }
+                    let projPts = project2D(tb.points)
+                    let projBox = hatchBounds(projPts)
+                    guard boundsOverlap(projBox, outerBox, padding: 1e-6) else { continue }
+                    guard !polygonsAreDisjoint2D(projPts, outerPts) else { continue }
+                    if holePtsList.contains(where: { polygonStrictlyInside2D(projPts, container: $0) }) {
+                        continue
+                    }
+                    activeTextboxes.append(LocalTextbox(
+                        sourceIndex: idx, path: tb.path, points: projPts, bounds: projBox))
+                } else {
+                    guard boundsOverlap(tb.bounds, outerBox, padding: 1e-6) else { continue }
+                    let tbZMin = tb.points.map(\.z).min() ?? 0.0
+                    let tbZMax = tb.points.map(\.z).max() ?? 0.0
+                    guard max(regionZMax, tbZMax) - min(regionZMin, tbZMin) <= RegionBuilder.planarTolerance else {
+                        continue
+                    }
+                    guard !polygonsAreDisjoint2D(tb.points, outerPts) else { continue }
+                    if holePtsList.contains(where: { polygonStrictlyInside2D(tb.points, container: $0) }) {
+                        continue
+                    }
+                    activeTextboxes.append(LocalTextbox(
+                        sourceIndex: idx, path: tb.path, points: tb.points, bounds: tb.bounds))
+                }
+            }
+
+            guard !activeTextboxes.isEmpty else {
+                result.append(region)
+                continue
+            }
+
+            var directHoles: [CADPolyline] = []
+            var booleanCutters: [LocalTextbox] = []
+
+            for i in activeTextboxes.indices {
+                let tb = activeTextboxes[i]
+                let strictlyInOuter = polygonStrictlyInside2D(tb.points, container: outerPts)
+                let disjointFromHoles = !holePtsList.contains { !polygonsAreDisjoint2D(tb.points, $0) }
+                let disjointFromOtherTextboxes = !activeTextboxes.indices.contains { j in
+                    j != i && !polygonsAreDisjoint2D(tb.points, activeTextboxes[j].points)
+                }
+                if strictlyInOuter && disjointFromHoles && disjointFromOtherTextboxes {
+                    directHoles.append(tb.path)
+                } else {
+                    booleanCutters.append(tb)
+                }
+            }
+
+            var updatedRegion = region
+            updatedRegion.holes.append(contentsOf: directHoles)
+
+            guard !booleanCutters.isEmpty else {
+                result.append(updatedRegion)
+                continue
+            }
+
+            // Translate to local bbox center before invoking RegionBoolean so
+            // large world coordinates cannot lose precision or overflow Int64
+            // node quantization.
+            var combinedBox = outerBox
+            for tb in booleanCutters {
+                combinedBox.minX = min(combinedBox.minX, tb.bounds.minX)
+                combinedBox.minY = min(combinedBox.minY, tb.bounds.minY)
+                combinedBox.maxX = max(combinedBox.maxX, tb.bounds.maxX)
+                combinedBox.maxY = max(combinedBox.maxY, tb.bounds.maxY)
+            }
+            let localCenter = Vector3(
+                x: (combinedBox.minX + combinedBox.maxX) * 0.5,
+                y: (combinedBox.minY + combinedBox.maxY) * 0.5,
+                z: 0.0)
+            let negCenter = Vector3(x: -localCenter.x, y: -localCenter.y, z: 0.0)
+
+            let targetOuter = translatedPolyline(projectPolyline2D(updatedRegion.outer), by: negCenter)
+            let targetHoles = updatedRegion.holes.map {
+                translatedPolyline(projectPolyline2D($0), by: negCenter)
+            }
+            let dummyLayerID = UUID()
+            let targetSolid = BooleanSolid(
+                outer: targetOuter,
+                holes: targetHoles,
+                layerID: dummyLayerID)
+            let cutterSolids = booleanCutters.map { tb in
+                BooleanSolid(
+                    outer: translatedPolyline(projectPolyline2D(tb.path), by: negCenter),
+                    holes: [],
+                    layerID: dummyLayerID)
+            }
+
+            let (faces, failures) = RegionBoolean.apply(
+                .subtract,
+                targets: [targetSolid],
+                cutters: cutterSolids)
+            if failures.isEmpty {
+                didSubtractAny = true
+                for face in faces {
+                    func restorePolyline(_ path: CADPolyline) -> CADPolyline {
+                        var out = translatedPolyline(path, by: localCenter)
+                        if let frame {
+                            for idx in out.vertices.indices {
+                                let p = out.vertices[idx].position
+                                out.vertices[idx].position = frame.origin + frame.u * p.x + frame.v * p.y
+                            }
+                        }
+                        return out
+                    }
+                    result.append(HatchPathRegion(
+                        outer: restorePolyline(face.outer),
+                        holes: face.holes.map(restorePolyline)))
+                }
+            } else {
+                result.append(updatedRegion)
             }
         }
-        return regions
+
+        return (result, didSubtractAny)
+    }
+
+    private static func preparePolylineForRegionBoolean(_ path: CADPolyline) -> CADPolyline {
+        let needsTessellation = path.hatchEdges.contains { edge in
+            switch edge {
+            case .ellipticalArc, .spline: return true
+            case .line, .circularArc: return false
+            }
+        } || (!path.hasBulges && path.vertices.count < 3)
+        guard needsTessellation else { return path }
+        let points = cleanAdjacentPoints(path.tessellatedPoints())
+        return CADPolyline(points: points, isClosed: true)
+    }
+
+    private static func translatedPolyline(_ path: CADPolyline, by delta: Vector3) -> CADPolyline {
+        var out = path
+        for idx in out.vertices.indices {
+            let p = out.vertices[idx].position
+            out.vertices[idx].position = Vector3(x: p.x + delta.x, y: p.y + delta.y, z: p.z + delta.z)
+        }
+        return out
+    }
+
+    private static func planeFrame(for points: [Vector3]) -> (origin: Vector3, u: Vector3, v: Vector3, normal: Vector3)? {
+        guard points.count >= 3 else { return nil }
+        let origin = points[0]
+        var farthest = Vector3.zero
+        var farthestDistSq = 0.0
+        for point in points.dropFirst() {
+            let d = point - origin
+            let dSq = d.magnitudeSquared
+            if dSq > farthestDistSq {
+                farthestDistSq = dSq
+                farthest = d
+            }
+        }
+        guard farthestDistSq > 1e-24 else { return nil }
+
+        var bestCross = Vector3.zero
+        var bestCrossSq = 0.0
+        for point in points.dropFirst() {
+            let c = farthest.cross(point - origin)
+            let cSq = c.magnitudeSquared
+            if cSq > bestCrossSq {
+                bestCrossSq = cSq
+                bestCross = c
+            }
+        }
+        guard bestCrossSq > 1e-24 else { return nil }
+        let normal = bestCross.normalized
+        let u = farthest.normalized
+        let v = normal.cross(u).normalized
+        return (origin, u, v, normal)
+    }
+
+    private static func boundsOverlap(
+        _ lhs: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+        _ rhs: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+        padding: Double = 1e-6
+    ) -> Bool {
+        lhs.maxX >= rhs.minX - padding && rhs.maxX >= lhs.minX - padding
+            && lhs.maxY >= rhs.minY - padding && rhs.maxY >= lhs.minY - padding
+    }
+
+    private static func pointSegmentDistanceSquared2D(_ point: Vector3, _ start: Vector3, _ end: Vector3) -> Double {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let lengthSquared = dx * dx + dy * dy
+        if lengthSquared <= 1e-24 {
+            let px = point.x - start.x
+            let py = point.y - start.y
+            return px * px + py * py
+        }
+        let t = max(0.0, min(1.0, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared))
+        let projX = start.x + t * dx
+        let projY = start.y + t * dy
+        let px = point.x - projX
+        let py = point.y - projY
+        return px * px + py * py
+    }
+
+    private static func segmentIntersectsOrTouches2D(
+        _ a: Vector3, _ b: Vector3,
+        _ c: Vector3, _ d: Vector3,
+        tolerance: Double = 1e-9
+    ) -> Bool {
+        if max(a.x, b.x) < min(c.x, d.x) - tolerance
+            || max(c.x, d.x) < min(a.x, b.x) - tolerance
+            || max(a.y, b.y) < min(c.y, d.y) - tolerance
+            || max(c.y, d.y) < min(a.y, b.y) - tolerance {
+            return false
+        }
+        let tolSq = tolerance * tolerance
+        if pointSegmentDistanceSquared2D(a, c, d) <= tolSq
+            || pointSegmentDistanceSquared2D(b, c, d) <= tolSq
+            || pointSegmentDistanceSquared2D(c, a, b) <= tolSq
+            || pointSegmentDistanceSquared2D(d, a, b) <= tolSq {
+            return true
+        }
+        let ux = b.x - a.x, uy = b.y - a.y
+        let vx = d.x - c.x, vy = d.y - c.y
+        let lu = hypot(ux, uy), lv = hypot(vx, vy)
+        guard lu > 1e-12, lv > 1e-12 else { return false }
+        let denom = ux * vy - uy * vx
+        guard abs(denom) > 1e-12 * lu * lv else { return false }
+        let wx = c.x - a.x, wy = c.y - a.y
+        let t = (wx * vy - wy * vx) / denom
+        let u = (wx * uy - wy * ux) / denom
+        return t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0
+    }
+
+    private static func polygonsHaveEdgeIntersection2D(_ lhs: [Vector3], _ rhs: [Vector3]) -> Bool {
+        guard lhs.count >= 2, rhs.count >= 2 else { return false }
+        let rhsBox = hatchBounds(rhs)
+        for i in lhs.indices {
+            let a = lhs[i]
+            let b = lhs[(i + 1) % lhs.count]
+            let edgeMinX = min(a.x, b.x), edgeMaxX = max(a.x, b.x)
+            let edgeMinY = min(a.y, b.y), edgeMaxY = max(a.y, b.y)
+            guard edgeMaxX >= rhsBox.minX - 1e-6 && rhsBox.maxX >= edgeMinX - 1e-6
+                && edgeMaxY >= rhsBox.minY - 1e-6 && rhsBox.maxY >= edgeMinY - 1e-6 else {
+                continue
+            }
+            for j in rhs.indices {
+                let c = rhs[j]
+                let d = rhs[(j + 1) % rhs.count]
+                if segmentIntersectsOrTouches2D(a, b, c, d) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func polygonsAreDisjoint2D(_ lhs: [Vector3], _ rhs: [Vector3]) -> Bool {
+        if polygonsHaveEdgeIntersection2D(lhs, rhs) { return false }
+        if pointInPolygon(interiorProbe(lhs), rhs) || lhs.contains(where: { pointInPolygon($0, rhs) }) {
+            return false
+        }
+        if pointInPolygon(interiorProbe(rhs), lhs) || rhs.contains(where: { pointInPolygon($0, lhs) }) {
+            return false
+        }
+        return true
+    }
+
+    private static func polygonStrictlyInside2D(_ inner: [Vector3], container: [Vector3]) -> Bool {
+        let innerBox = hatchBounds(inner)
+        let containerBox = hatchBounds(container)
+        guard innerBox.minX >= containerBox.minX - 1e-6
+            && innerBox.maxX <= containerBox.maxX + 1e-6
+            && innerBox.minY >= containerBox.minY - 1e-6
+            && innerBox.maxY <= containerBox.maxY + 1e-6 else {
+            return false
+        }
+        if polygonsHaveEdgeIntersection2D(inner, container) { return false }
+        guard pointInPolygon(interiorProbe(inner), container) else { return false }
+        return inner.allSatisfy { pointInPolygon($0, container) }
     }
 
     private static func interiorProbe(_ points: [Vector3]) -> Vector3 {
-        guard let first = points.first else { return .zero }
-        let center = centroid(points)
-        if pointInPolygon(center, points) { return center }
-        guard points.count > 1 else { return first }
-        return Vector3(
-            x: first.x + (points[1].x - first.x) * 1e-6,
-            y: first.y + (points[1].y - first.y) * 1e-6,
-            z: first.z)
+        guaranteedInteriorProbe(points)
     }
 
     private static func buildHatchLoopPath(
@@ -1650,6 +1986,117 @@ public enum DXFEntityConverter {
         guard !points.isEmpty else { return .zero }
         let sum = points.reduce(Vector3.zero) { $0 + $1 }
         return sum / Double(points.count)
+    }
+
+    /// Returns a point guaranteed to lie strictly inside `points` (away from
+    /// all edges and vertices) for any simple polygon, falling back to the
+    /// widest scanline midpoint when the centroid falls outside a concave loop.
+    internal static func guaranteedInteriorProbe(_ points: [Vector3]) -> Vector3 {
+        guard let first = points.first else { return .zero }
+        let center = centroid(points)
+        if pointStrictlyInPolygon(center, points) { return center }
+        guard points.count >= 3 else { return center }
+
+        let bounds = hatchBounds(points)
+        let diag = hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
+        let yTol = max(diag * 1e-12, 1e-12)
+
+        let sortedY = points.map(\.y).sorted()
+        var uniqueY: [Double] = []
+        uniqueY.reserveCapacity(sortedY.count)
+        for y in sortedY {
+            if let prev = uniqueY.last, y - prev <= yTol { continue }
+            uniqueY.append(y)
+        }
+        guard uniqueY.count >= 2 else { return center }
+
+        var gaps: [(height: Double, yMid: Double)] = []
+        gaps.reserveCapacity(uniqueY.count - 1)
+        for index in 0..<(uniqueY.count - 1) {
+            let height = uniqueY[index + 1] - uniqueY[index]
+            if height > yTol {
+                gaps.append((height, 0.5 * (uniqueY[index] + uniqueY[index + 1])))
+            }
+        }
+        gaps.sort { $0.height > $1.height }
+
+        for (_, yMid) in gaps {
+            var intersections: [Double] = []
+            var j = points.count - 1
+            for i in points.indices {
+                let p1 = points[i]
+                let p2 = points[j]
+                if (p1.y > yMid) != (p2.y > yMid) {
+                    let denom = p2.y - p1.y
+                    if abs(denom) > 1e-20 {
+                        intersections.append(p1.x + (yMid - p1.y) * (p2.x - p1.x) / denom)
+                    }
+                }
+                j = i
+            }
+            guard intersections.count >= 2 else { continue }
+            intersections.sort()
+
+            var bestWidth = 0.0
+            var bestX = 0.0
+            var k = 0
+            while k + 1 < intersections.count {
+                let width = intersections[k + 1] - intersections[k]
+                if width > bestWidth {
+                    bestWidth = width
+                    bestX = 0.5 * (intersections[k] + intersections[k + 1])
+                }
+                k += 2
+            }
+            if bestWidth > yTol {
+                let candidate = Vector3(x: bestX, y: yMid, z: first.z)
+                if pointStrictlyInPolygon(candidate, points) {
+                    return candidate
+                }
+            }
+        }
+
+        return center
+    }
+
+    /// Strict 2D point-in-polygon check that rejects points lying on or within a
+    /// scale-aware tolerance of any polygon boundary edge so abutting loops
+    /// sharing edges or corner vertices never falsely classify as nested.
+    internal static func pointStrictlyInPolygon(_ point: Vector3, _ polygon: [Vector3]) -> Bool {
+        guard polygon.count >= 3 else { return false }
+        let bounds = hatchBounds(polygon)
+        let diag = hypot(bounds.maxX - bounds.minX, bounds.maxY - bounds.minY)
+        let tol = max(diag * 1e-9, 1e-10)
+        guard point.x >= bounds.minX - tol, point.x <= bounds.maxX + tol,
+              point.y >= bounds.minY - tol, point.y <= bounds.maxY + tol else {
+            return false
+        }
+
+        let tolSq = tol * tol
+        var j = polygon.count - 1
+        for i in polygon.indices {
+            let a = polygon[j]
+            let b = polygon[i]
+            let dx = b.x - a.x
+            let dy = b.y - a.y
+            let lenSq = dx * dx + dy * dy
+            let distSq: Double
+            if lenSq <= 1e-24 {
+                let px = point.x - a.x
+                let py = point.y - a.y
+                distSq = px * px + py * py
+            } else {
+                let t = max(0.0, min(1.0, ((point.x - a.x) * dx + (point.y - a.y) * dy) / lenSq))
+                let px = point.x - (a.x + dx * t)
+                let py = point.y - (a.y + dy * t)
+                distSq = px * px + py * py
+            }
+            if distSq <= tolSq {
+                return false
+            }
+            j = i
+        }
+        return pointInPolygon(point, polygon)
     }
 
     private static func pointInPolygon(_ point: Vector3, _ polygon: [Vector3]) -> Bool {

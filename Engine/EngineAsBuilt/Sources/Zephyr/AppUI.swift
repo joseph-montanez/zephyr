@@ -1260,118 +1260,22 @@ struct AppUI {
     }
 
     private static func classifyBoundaryPaths(_ paths: [CADPolyline], islandStyle: Int32 = 0) -> [HatchEditRegion] {
-        let candidates = paths.compactMap { path -> (path: CADPolyline, points: [Vector3], area: Double)? in
-            let points = normalizedLoop(path.tessellatedPoints())
-            guard points.count >= 3 else { return nil }
-            return (path, points, abs(loopArea(points)))
+        DXFEntityConverter.classifyHatchPathRegions(
+            paths: paths,
+            islandStyle: Int(islandStyle),
+            requireClosed: false
+        ).compactMap { region in
+            let outer = normalizedLoop(region.outer.tessellatedPoints())
+            guard outer.count >= 3 else { return nil }
+            let holes = region.holes
+                .map { normalizedLoop($0.tessellatedPoints()) }
+                .filter { $0.count >= 3 }
+            return HatchEditRegion(
+                outer: outer,
+                holes: holes,
+                outerPath: region.outer,
+                holePaths: region.holes)
         }
-        guard !candidates.isEmpty else { return [] }
-
-        var parent = Array<Int?>(repeating: nil, count: candidates.count)
-        for child in candidates.indices {
-            let probe = loopProbe(candidates[child].points)
-            var best: Int?
-            var bestArea = Double.infinity
-            for possibleParent in candidates.indices where possibleParent != child {
-                guard candidates[possibleParent].area > candidates[child].area + 1e-9 else { continue }
-                let parentPoints = candidates[possibleParent].points
-                guard pointInLoop(probe, parentPoints)
-                    || candidates[child].points.contains(where: { pointInLoop($0, parentPoints) }) else { continue }
-                if candidates[possibleParent].area < bestArea {
-                    best = possibleParent
-                    bestArea = candidates[possibleParent].area
-                }
-            }
-            parent[child] = best
-        }
-
-        func depth(_ index: Int) -> Int {
-            var count = 0
-            var cursor = parent[index]
-            var visited = Set<Int>()
-            while let current = cursor, visited.insert(current).inserted {
-                count += 1
-                cursor = parent[current]
-            }
-            return count
-        }
-
-        let depths = candidates.indices.map(depth)
-        var children = Array(repeating: [Int](), count: candidates.count)
-        for index in candidates.indices {
-            if let p = parent[index] { children[p].append(index) }
-        }
-
-        if islandStyle == 2 {
-            // Ignore: Only top-level outer boundaries (depth 0), with NO holes.
-            return candidates.indices
-                .filter { depths[$0] == 0 }
-                .sorted { candidates[$0].area > candidates[$1].area }
-                .map { outerIndex in
-                    HatchEditRegion(
-                        outer: candidates[outerIndex].points,
-                        holes: [],
-                        outerPath: candidates[outerIndex].path,
-                        holePaths: [])
-                }
-        } else if islandStyle == 1 {
-            // Outer: Only top-level outer boundaries (depth 0), with only immediate depth 1 holes.
-            return candidates.indices
-                .filter { depths[$0] == 0 }
-                .sorted { candidates[$0].area > candidates[$1].area }
-                .map { outerIndex in
-                    let holeIndices = children[outerIndex]
-                        .filter { depths[$0] == 1 }
-                        .sorted { candidates[$0].area > candidates[$1].area }
-                    return HatchEditRegion(
-                        outer: candidates[outerIndex].points,
-                        holes: holeIndices.map { candidates[$0].points },
-                        outerPath: candidates[outerIndex].path,
-                        holePaths: holeIndices.map { candidates[$0].path })
-                }
-        } else {
-            // Normal (default): Alternating island nesting (depth % 2 == 0 are hatched, depth % 2 == 1 are holes)
-            return candidates.indices
-                .filter { depths[$0] % 2 == 0 }
-                .sorted { candidates[$0].area > candidates[$1].area }
-                .map { outerIndex in
-                    let holeIndices = children[outerIndex]
-                        .filter { depths[$0] == depths[outerIndex] + 1 }
-                        .sorted { candidates[$0].area > candidates[$1].area }
-                    return HatchEditRegion(
-                        outer: candidates[outerIndex].points,
-                        holes: holeIndices.map { candidates[$0].points },
-                        outerPath: candidates[outerIndex].path,
-                        holePaths: holeIndices.map { candidates[$0].path })
-                }
-        }
-    }
-
-    private static func loopProbe(_ points: [Vector3]) -> Vector3 {
-        guard let first = points.first else { return .zero }
-        let center = points.reduce(Vector3.zero, +) / Double(points.count)
-        if pointInLoop(center, points) { return center }
-        guard points.count > 1 else { return first }
-        return Vector3(
-            x: first.x + (points[1].x - first.x) * 1e-6,
-            y: first.y + (points[1].y - first.y) * 1e-6,
-            z: first.z)
-    }
-
-    private static func pointInLoop(_ point: Vector3, _ polygon: [Vector3]) -> Bool {
-        guard polygon.count >= 3 else { return false }
-        var inside = false
-        var j = polygon.count - 1
-        for i in polygon.indices {
-            let a = polygon[i]
-            let b = polygon[j]
-            if ((a.y > point.y) != (b.y > point.y))
-                && point.x < (b.x - a.x) * (point.y - a.y) / ((b.y - a.y) == 0 ? 1e-20 : (b.y - a.y)) + a.x {
-                inside.toggle()
-            }
-            j = i
-        }
-        return inside
     }
 
 

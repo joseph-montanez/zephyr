@@ -74,6 +74,27 @@ public enum SelectionCyclingResolver: Sendable {
             && shouldOpenList(
                 hitCount: hitCount, mode: mode, hasActiveCycle: hasActiveCycle)
     }
+
+    /// True while the Selection list popup is open or armed to open on the
+    /// next frame; global Enter/Space command-repeat and object-selection
+    /// confirmation must defer to the popup while open.
+    public static func isPopupOpen(hitCount: Int, popupNeedsOpen: Bool) -> Bool {
+        hitCount > 0 || popupNeedsOpen
+    }
+
+    /// Returns the row index to pick when pressing Enter inside the Selection
+    /// list, if the user has not already picked another row since opening.
+    /// Never launches an edit mode — only selects the row before closing.
+    public static func popupRowIndexToAcceptOnEnter(
+        keyboardIndex: Int,
+        hitCount: Int,
+        selectionMatchesInitial: Bool
+    ) -> Int? {
+        guard selectionMatchesInitial,
+              keyboardIndex >= 0,
+              keyboardIndex < hitCount else { return nil }
+        return keyboardIndex
+    }
 }
 
 /// Row labels and swatch colors for the Selection list. Same-module access

@@ -693,10 +693,10 @@ enum PDFPrimitives {
                 for hole in holes { subpath(hole, close: true, to: cb) }
                 cb.raw("f*\n")
             } else {
-                let patternPolygon = holes.isEmpty ? boundary : DXFHatchGenerator.connectHoles(outer: boundary, holes: holes)
-                let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: patternPolygon)
+                let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: boundary)
                 let hatchLines = DXFHatchGenerator.generatePatternHatch(
-                    polygon: patternPolygon,
+                    outer: boundary,
+                    holes: holes,
                     patternName: pat,
                     scale: hatchScale,
                     angleDegrees: hatchAngle * 180.0 / .pi,

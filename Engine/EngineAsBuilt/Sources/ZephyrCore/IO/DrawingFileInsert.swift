@@ -40,35 +40,34 @@ public enum DrawingFileInsert {
         return name.isEmpty ? "Inserted" : name
     }
 
-    /// Read a DXF/DWG file into a `DXFImportResult` (DWG via ODA temp
-    /// conversion). The single file-reading entry point shared by
-    /// file-insert and the xref loader.
+    /// Read a DXF/DWG file into a `DXFImportResult` (DWG via the
+    /// configured DWGBackend). The single file-reading entry point
+    /// shared by file-insert and the xref loader.
     public static func loadImportedFile(fromFile path: String) throws -> DXFImportResult {
         let ext = (path as NSString).pathExtension.lowercased()
         guard ext == "dxf" || ext == "dwg" else { throw InsertError.unsupportedFile(path) }
         guard FileManager.default.fileExists(atPath: path) else {
             throw InsertError.fileNotFound(path)
         }
-        let dxfPath: String
         if ext == "dwg" {
-            guard ODADWGConverter.isAvailable else {
-                throw InsertError.importFailed(
-                    "ODA File Converter is not installed; cannot read DWG file \(path)")
-            }
-            let tmpDXF = FileManager.default.temporaryDirectory
-                .appendingPathComponent("zephyr-insert-\(UUID().uuidString).dxf")
             do {
-                try ODADWGConverter.convertSync(
-                    input: URL(fileURLWithPath: path), output: tmpDXF, toFormat: "DXF")
+                return try DWGFileIO.syncReadImportFile(path: path)
+            } catch let error as ODADWGConvertError {
+                switch error {
+                case .converterNotFound:
+                    throw InsertError.importFailed(
+                        "ODA File Converter is not installed; cannot read DWG file \(path)")
+                default:
+                    throw InsertError.importFailed("DWG conversion failed for \(path): \(error)")
+                }
+            } catch let error as NativeDWGError {
+                throw InsertError.importFailed("DWG read failed for \(path): \(error.localizedDescription)")
             } catch {
-                throw InsertError.importFailed("DWG conversion failed for \(path): \(error)")
+                throw InsertError.importFailed("DWG read failed for \(path): \(error)")
             }
-            dxfPath = tmpDXF.path
-        } else {
-            dxfPath = path
         }
         do {
-            return try DXFImporter.importDXFViews(filePath: dxfPath)
+            return try DXFImporter.importDXFViews(filePath: path)
         } catch {
             throw InsertError.importFailed("DXF import failed: \(error)")
         }

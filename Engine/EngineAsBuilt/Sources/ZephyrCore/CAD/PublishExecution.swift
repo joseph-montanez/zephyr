@@ -217,14 +217,12 @@ public enum PublishRunner {
                     hostFolder: hostFolder,
                     sourceName: url.lastPathComponent))
         case "dwg":
-            guard ODADWGConverter.isAvailable else {
+            let imported: DXFImportResult
+            do {
+                imported = try DWGFileIO.syncReadImport(url: url)
+            } catch ODADWGConvertError.converterNotFound {
                 throw DXFPlotSettingsImport.ImportError.noConverter("no ODA converter found")
             }
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("publish-run-\(UUID().uuidString).dxf")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            try ODADWGConverter.convertSync(input: url, output: tmp, toFormat: "DXF")
-            let imported = try DXFImporter.importDXFViews(filePath: tmp.path)
             let views = DrawingViewFactory.makeDrawingViews(
                 from: imported, sourceFileName: url.lastPathComponent)
             return PublishLoadedFile(

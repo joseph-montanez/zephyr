@@ -132,6 +132,36 @@ enum Cases {
         return hash
     }
 
+    /// Canonical digest of a DWG file read through the configured DWGBackend.
+    /// Differential-test hook: run the same file under each backend and diff.
+    /// Styles/views/xrefs are not yet in the digest (same blind spot as the
+    /// DXF gate); extend `canonicalDocumentLines` coverage before treating a
+    /// MATCH as full parity.
+    static func dwgDigestBody(path: String) throws -> String {
+        guard FileManager.default.fileExists(atPath: path) else {
+            print("skipped: no such file \(path)")
+            return ""
+        }
+        let imported = try DWGFileIO.syncReadImport(url: URL(fileURLWithPath: path))
+        var lines: [String] = []
+        lines.append("file: \((path as NSString).lastPathComponent)")
+        lines.append(contentsOf: canonicalDocumentLines(
+            layers: imported.layers,
+            blocks: imported.blocks,
+            entities: imported.entities))
+        return lines.joined(separator: "\n")
+    }
+
+    static func dwgDigest(path: String, printDigest: Bool = true) throws -> String {
+        let body = try dwgDigestBody(path: path)
+        let hash = Self.fnv(body)
+        if printDigest {
+            print(body)
+            print("DIGEST: \(hash)")
+        }
+        return hash
+    }
+
     /// Case name of a `CADPrimitive` ("line", "polyline", …) without its payload.
     static func primitiveCaseName(_ primitive: CADPrimitive) -> String {
         let description = String(describing: primitive)
@@ -526,7 +556,7 @@ struct ZephyrBench {
         print("")
 
         guard !arguments.isEmpty else {
-            print("usage: ZephyrBench [canary] [kernel] [dxf <file>] [shx <file>] [nurbs] [gather [count]] [spline-tess] [dxf-digest <file>] [dxf-compare <file>] [dxf-goldens <dir>] [dxf-goldens-write <dir>] [eab-scalars] [eab-roundtrip] [lisp [--eval EXPR]... [file.lsp]...] [all <dxf> <shx>]")
+            print("usage: ZephyrBench [canary] [kernel] [dxf <file>] [shx <file>] [nurbs] [gather [count]] [spline-tess] [dxf-digest <file>] [dxf-compare <file>] [dxf-goldens <dir>] [dxf-goldens-write <dir>] [dwg-digest <file>] [dwg-backend [oda|native]] [eab-scalars] [eab-roundtrip] [lisp [--eval EXPR]... [file.lsp]...] [all <dxf> <shx>]")
             return
         }
 
@@ -596,6 +626,17 @@ struct ZephyrBench {
                 index += 1
                 let path = index < arguments.count ? arguments[index] : ""
                 run("dxf-compare") { try Cases.dxfCompareTokenizers(path: path) }
+            case "dwg-digest":
+                index += 1
+                let path = index < arguments.count ? arguments[index] : ""
+                run("dwg-digest") { _ = try Cases.dwgDigest(path: path) }
+            case "dwg-backend":
+                if index + 1 < arguments.count,
+                   let backend = DWGBackend(rawValue: arguments[index + 1]) {
+                    index += 1
+                    DWGBackend.current = backend
+                }
+                run("dwg-backend") { print("dwg-backend: \(DWGBackend.current.rawValue)") }
             case "dxf-goldens":
                 index += 1
                 let directory = index < arguments.count ? arguments[index] : "Tools/bench/golden"

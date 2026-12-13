@@ -337,6 +337,14 @@ public final class EngineRenderer {
 
 
 
+    internal var lineWidthDisplayScale: Float {
+
+        max(lineWidthPixelScale, engine.currentDpiScale)
+
+    }
+
+
+
     internal var currentLineWidthZoom: Double {
 
         engine.camera.zoom * Double(lineWidthPixelScale)
@@ -606,6 +614,8 @@ public final class EngineRenderer {
 
         pixelScale: Float,
 
+        displayScale: Float = 1.0,
+
         geometry: GeometryManager,
 
         paletteGen: Int,
@@ -674,6 +684,8 @@ public final class EngineRenderer {
             cameraZoom: camera.zoom,
 
             pixelScale: pixelScale,
+
+            displayScale: displayScale,
 
             antiAliasLines: antiAliasLines,
 
@@ -1188,6 +1200,8 @@ public final class EngineRenderer {
 
         pixelScale: Float,
 
+        displayScale: Float = 1.0,
+
         background: SDL_FColor,
 
         useLightDisplayPalette: Bool,
@@ -1227,6 +1241,8 @@ public final class EngineRenderer {
 
             && ctx.cachedPaletteGen == engine.ui.displayPaletteGeneration
 
+            && abs(ctx.cachedDisplayScale - displayScale) < 1e-4
+
 
 
         // Sync for cold-start, async for pan/zoom. applyPendingVertexBuildIfReady
@@ -1250,7 +1266,7 @@ public final class EngineRenderer {
 
                 viewportWidth: viewportWidth, viewportHeight: viewportHeight,
 
-                pixelScale: pixelScale, geometry: ctx.geometry,
+                pixelScale: pixelScale, displayScale: displayScale, geometry: ctx.geometry,
 
                 paletteGen: engine.ui.displayPaletteGeneration,
 
@@ -1270,7 +1286,7 @@ public final class EngineRenderer {
 
                 viewportWidth: viewportWidth, viewportHeight: viewportHeight,
 
-                pixelScale: pixelScale, geometry: ctx.geometry,
+                pixelScale: pixelScale, displayScale: displayScale, geometry: ctx.geometry,
 
                 paletteGen: engine.ui.displayPaletteGeneration,
 
@@ -1554,7 +1570,7 @@ public final class EngineRenderer {
 
                 viewportWidth: engine.windowWidth, viewportHeight: engine.windowHeight,
 
-                pixelScale: lineWidthPixelScale,
+                pixelScale: lineWidthPixelScale, displayScale: lineWidthDisplayScale,
 
                 background: engine.ui.backgroundColor,
 
@@ -2144,7 +2160,7 @@ public final class EngineRenderer {
 
             viewportWidth: primaryW, viewportHeight: primaryH,
 
-            pixelScale: lineWidthPixelScale,
+            pixelScale: lineWidthPixelScale, displayScale: lineWidthDisplayScale,
 
             background: engine.ui.backgroundColor,
 
@@ -2287,7 +2303,7 @@ public final class EngineRenderer {
 
                 viewportWidth: Int32(leaf.rect.w), viewportHeight: Int32(leaf.rect.h),
 
-                pixelScale: lineWidthPixelScale,
+                pixelScale: lineWidthPixelScale, displayScale: lineWidthDisplayScale,
 
                 background: bg, useLightDisplayPalette: EngineUIManager.isLightBackground(bg),
 
@@ -4706,13 +4722,23 @@ public final class EngineRenderer {
 
                 background: bg, isPrimary: false)
 
+            let secondaryPixelScale = max(1.0, max(dims.sx, dims.sy))
+
+            let secondaryDisplayScale = max(
+
+                secondaryPixelScale,
+
+                target.isMain ? engine.currentDpiScale : target.dpiScale)
+
             routeContextVertexBuild(
 
                 ctx: c, camera: c.camera,
 
                 viewportWidth: dims.w, viewportHeight: dims.h,
 
-                pixelScale: max(1.0, max(dims.sx, dims.sy)),
+                pixelScale: secondaryPixelScale,
+
+                displayScale: secondaryDisplayScale,
 
                 background: bg, useLightDisplayPalette: isLight,
 
@@ -9228,6 +9254,20 @@ public final class EngineRenderer {
                 if ImGuiIsKeyPressed(ImGuiKey_Enter, false)
 
                     || ImGuiIsKeyPressed(ImGuiKey_KeypadEnter, false) {
+
+                    if let pending = interaction.pendingPickContext,
+
+                       let rowIdx = SelectionCyclingResolver.popupRowIndexToAcceptOnEnter(
+
+                           keyboardIndex: interaction.popupKeyboardIndex,
+
+                           hitCount: interaction.popupHitList.count,
+
+                           selectionMatchesInitial: engine.cadSelection.selectedHandles == pending.initialSelection) {
+
+                        activatePickerRow(interaction.popupHitList[rowIdx])
+
+                    }
 
                     ImGuiCloseCurrentPopup()
 

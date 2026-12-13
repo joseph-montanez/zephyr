@@ -807,16 +807,15 @@ public enum DXFPlotSettingsImport {
             }
         }
         if ext == "dwg" {
-            guard ODADWGConverter.isAvailable else {
+            do {
+                return try DWGFileIO.withSyncDXF(fromDWG: url) { tmp in
+                    let reader = try DXFReader().readFile(at: tmp.path)
+                    return reader.plotSettingsEntries.map {
+                        CADNamedPageSetup(name: $0.name, settings: $0.settings, isModelType: $0.isModelType)
+                    }
+                }
+            } catch ODADWGConvertError.converterNotFound {
                 throw ImportError.noConverter("no ODA converter found")
-            }
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("psetupin-\(UUID().uuidString).dxf")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            try ODADWGConverter.convertSync(input: url, output: tmp, toFormat: "DXF")
-            let reader = try DXFReader().readFile(at: tmp.path)
-            return reader.plotSettingsEntries.map {
-                CADNamedPageSetup(name: $0.name, settings: $0.settings, isModelType: $0.isModelType)
             }
         }
         throw ImportError.unsupportedFormat(ext.isEmpty ? "(none)" : ".\(ext)")

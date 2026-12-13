@@ -93,6 +93,7 @@ public final class WindowRenderContext {
     public var bufferedZoom: Double = -1.0
     public var cachedMutationGen: Int = -1
     public var cachedPaletteGen: Int = -1
+    public var cachedDisplayScale: Float = -1.0
     public var cachedUsingGrid: Bool = false
     public var lastCameraZoom: Double = -1.0
     public var lastCameraMoveTicks: UInt64 = 0
@@ -239,6 +240,7 @@ public final class WindowRenderContext {
         lastCameraZoom = -1.0
         cachedMutationGen = -1
         cachedPaletteGen = -1
+        cachedDisplayScale = -1.0
         gatherCache.invalidate()
     }
 }

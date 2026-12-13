@@ -15,11 +15,11 @@ import SwiftSDL
 
 /// One SDF glyph quad in renderOrigin-local coordinates, produced by the
 /// Step 3 main-actor pre-pass. Corners are in text-local order: `c0`/`c1`
-/// on the bearing (ink-top) edge — the larger local Y, which renders at
-/// the visual bottom in this Y-down world — and `c2`/`c3` on the opposite
-/// edge. `uv` is the normalized atlas cell rect (v grows through cell
-/// rows from glyph top). The
-/// tessellator emits two triangles per quad with mode=1 and applies the
+/// on the cell-bottom edge (larger local Y, rendering at the visual
+/// bottom in this Y-down world) and `c2`/`c3` on the cell-top/bearing
+/// edge (smaller local Y, rendering at the visual top). `uv` is the
+/// normalized atlas cell rect (v grows through cell rows from glyph top).
+/// The tessellator emits two triangles per quad with mode=1 and applies the
 /// zoom fade to `color` before emission. `color` is the RAW entity color;
 /// display adjustment happens at merge time (see `mergeImageInputs`),
 /// mirroring the sprite path.
@@ -180,6 +180,10 @@ public struct VertexBuildResult: Sendable {
     /// Step 3 packs glyphs.
     public let atlasGeneration: Int
 
+    /// Effective display scale (max of pixelScale and OS DPI scale) baked into
+    /// lineweight quads for this build.
+    public let displayScale: Float
+
     public init(
         vertices: [CADVertex],
         batches: [CADDrawBatch],
@@ -193,7 +197,8 @@ public struct VertexBuildResult: Sendable {
         regionMaxY: Double,
         builtZoom: Double,
         mutationGen: Int,
-        atlasGeneration: Int = 0
+        atlasGeneration: Int = 0,
+        displayScale: Float = 1.0
     ) {
         self.vertices = vertices
         self.batches = batches
@@ -208,6 +213,7 @@ public struct VertexBuildResult: Sendable {
         self.builtZoom = builtZoom
         self.mutationGen = mutationGen
         self.atlasGeneration = atlasGeneration
+        self.displayScale = displayScale
     }
 }
 
@@ -382,10 +388,25 @@ public final class CADVertexBufferBuilder {
         }
     }
 
+    /// Converts a CAD lineweight (mm) into physical screen pixels for Model
+    /// Space display, matching AutoCAD TrueView's Model-Space scale
+    /// (<= 0.25 mm stays a 1 px hairline; > 0.25 mm scales at ~150 px/in
+    /// multiplied by the display DPI scale).
+    public nonisolated static func modelSpaceLineWeightPixels(
+        lineWeightMM: Double,
+        displayScale: Float = 1.0
+    ) -> Float {
+        guard lineWeightMM > 0.25 else { return 1.0 }
+        let scale = max(displayScale, 1.0)
+        let logicalPixels = max(1.5, Float(lineWeightMM) * (150.0 / 25.4))
+        return logicalPixels * scale
+    }
+
     public nonisolated static func tessellate(
         _ inputs: [TessInput],
         cameraZoom: Double,
         pixelScale: Float,
+        displayScale: Float = 1.0,
         antiAliasLines: Bool,
         hairlineQuads: Bool,
         region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
@@ -444,6 +465,7 @@ public final class CADVertexBufferBuilder {
         var hatchVerts = 0
         let safeZoom = max(Float(cameraZoom), 0.000001)
         let safePixelScale = max(pixelScale, 0.000001)
+        let safeDisplayScale = max(max(safePixelScale, displayScale), 1.0)
         let safePixelZoom = max(safeZoom * safePixelScale, 0.000001)
 
         struct LineRasterMetrics {
@@ -455,11 +477,11 @@ public final class CADVertexBufferBuilder {
         func lineRasterMetrics(lineWeight: Double, geomWidth: Double = 0.0) -> LineRasterMetrics {
             let corePixels: Float
             if geomWidth > 0.0 {
-                corePixels = max(Float(geomWidth) * safePixelZoom, 0.000001)
-            } else if lineWeight > 0.25 {
-                corePixels = max(1.0, Float(lineWeight) * (96.0 / 25.4))
+                corePixels = max(Float(geomWidth) * safePixelZoom, 1.0)
             } else {
-                corePixels = 1.0
+                corePixels = Self.modelSpaceLineWeightPixels(
+                    lineWeightMM: lineWeight,
+                    displayScale: safeDisplayScale)
             }
 
             let coreHalfPixels = corePixels * 0.5
@@ -922,13 +944,14 @@ public final class CADVertexBufferBuilder {
                     let u0 = quad.uv.x, v0 = quad.uv.y
                     let u1 = quad.uv.x + quad.uv.w, v1 = quad.uv.y + quad.uv.h
                     // World is Y-down (camera maps +Y down-screen), so the
-                    // quad's bearing edge c0/c1 (larger local Y) renders at
-                    // the visual bottom while c2/c3 (smaller Y) render at
-                    // the top. The atlas cell's first rows (v0, glyph top)
-                    // therefore pair with the min-Y edge c2/c3 — the same
-                    // min-Y→v0 pairing the sprite renderer uses — NOT the
-                    // image index convention (image c0 is the insertion
-                    // corner, a different geometric corner than glyph c0).
+                    // quad's cell-bottom edge c0/c1 (larger local Y) renders
+                    // at the visual bottom while the cell-top/bearing edge
+                    // c2/c3 (smaller local Y) renders at the visual top. The
+                    // atlas cell's first rows (v0, glyph top) therefore pair
+                    // with the min-Y edge c2/c3 — the same min-Y→v0 pairing
+                    // the sprite renderer uses — NOT the image index
+                    // convention (image c0 is the insertion corner, a
+                    // different geometric corner than glyph c0).
                     // c0→(u0,v1), c1→(u1,v1), c2→(u1,v0), c3→(u0,v0).
                     vertices.append(CADVertex(x: c[0].x, y: c[0].y, r: qr, g: qg, b: qb, a: qa, u: u0, v: v1))
                     vertices.append(CADVertex(x: c[1].x, y: c[1].y, r: qr, g: qg, b: qb, a: qa, u: u1, v: v1))
@@ -1281,7 +1304,8 @@ public final class CADVertexBufferBuilder {
             regionMaxY: region.maxY,
             builtZoom: Double(safePixelZoom),
             mutationGen: mutationGen,
-            atlasGeneration: atlasGeneration
+            atlasGeneration: atlasGeneration,
+            displayScale: safeDisplayScale
         )
     }
 
@@ -1294,6 +1318,7 @@ public final class CADVertexBufferBuilder {
         token: Int,
         cameraZoom: Double,
         pixelScale: Float,
+        displayScale: Float = 1.0,
         antiAliasLines: Bool,
         hairlineQuads: Bool,
         region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
@@ -1301,9 +1326,9 @@ public final class CADVertexBufferBuilder {
         atlasGeneration: Int = 0
     ) async {
         guard let result = Self.tessellate(
-            inputs, cameraZoom: cameraZoom, pixelScale: pixelScale, antiAliasLines: antiAliasLines,
-            hairlineQuads: hairlineQuads, region: region, mutationGen: mutationGen,
-            atlasGeneration: atlasGeneration)
+            inputs, cameraZoom: cameraZoom, pixelScale: pixelScale, displayScale: displayScale,
+            antiAliasLines: antiAliasLines, hairlineQuads: hairlineQuads, region: region,
+            mutationGen: mutationGen, atlasGeneration: atlasGeneration)
         else {
             // Cancelled mid-loop — don't stash anything.
             return
