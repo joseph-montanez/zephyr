@@ -243,6 +243,7 @@
               (zr-item "SCRIPT" "Run Script..." nil)))
           (zr-sep)
           (zr-item "INSTALLODA" "Install DWG Converter" nil)
+          (zr-item "CHECKUPDATE" "Check for Updates" nil)
           (zr-sep)
           (zr-sub "Ribbon"
             (list

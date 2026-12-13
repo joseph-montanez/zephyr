@@ -4,6 +4,12 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 
 ## December 2026
 
+### New Features
+- **Auto-update from GitHub Releases** - Zephyr checks GitHub Releases in the background on launch and offers stable and nightly channels. Downloads are verified (size + SHA-256) before install; Windows installed and portable copies quit, install, and relaunch automatically, while Flatpak/Snap/AppImage show the package-manager command.
+
+### New Commands
+- **CHECKUPDATE / -CHECKUPDATE** - manual update check (`CHECKFORUPDATES`, `UPDATECHECK` aliases); `-CHECKUPDATE` reports to the command line only. Also in the ribbon menu next to Install DWG Converter.
+
 ### DXF & File Formats
 - **Native DWG lineweights and polyline widths** - direct DWG import now preserves `LWPOLYLINE` constant widths, 2D polyline default start/end widths, and per-entity lineweight overrides, and defaults older R13/R14 drawings without a stored lineweight to `ByLayer` instead of `0.00 mm`.
 - **Native DWG hatch loop flags and island styles** - direct DWG import now reads each hatch's island-detection style and boundary loop flags (including textbox exclusion loops), matching DXF import behavior.
@@ -18,6 +24,9 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Tapered polyline segments and arrowheads** - polyline segments whose start and end widths differ (such as arrowheads tapering to zero width) now render as filled triangles and trapezoids instead of uniform-width bars.
 - **Selection Cycling Enter key** - pressing Enter while the overlapping-objects popup is open now selects the highlighted item and closes the picker instead of repeating the previous command.
 - **Hidden dimension definition points** - AutoCAD's internal associative `POINT` markers on layer `Defpoints` inside anonymous `*D` dimension blocks are no longer rendered as visible dots or listed as selectable entities in the Block Editor (across both DXF and native DWG import), while standalone user `POINT` entities and dimension grips remain intact.
+
+### Maintenance
+- **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.
 
 ## November 2026
 

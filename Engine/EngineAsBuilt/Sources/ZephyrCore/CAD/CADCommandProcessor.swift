@@ -57,6 +57,64 @@ public struct FeatureCommandTextOption: Sendable, Hashable {
     }
 }
 
+// MARK: - Feature-option row layout policy
+
+/// Row/column layout shared by the option-list renderers
+/// (`CommandLineUI.renderFeatureOptions`, `DynamicPromptMenuUI`).
+///
+/// The description column used to sit at a fixed 260pt offset, so any label
+/// wider than that (THEME's `MACCHIATO [catppuccin-macchiato]` is the
+/// canary) drew its description back over the label — visibly, as
+/// "…rk theme" — and the command-line popup itself was a fixed 1000pt wide,
+/// running off the screen on smaller displays. These helpers measure the
+/// widest label of the current list and fit the description into whatever
+/// remains, so neither overrun can recur.
+public enum FeatureOptionLayoutPolicy {
+    /// Widest the centered command-line popup ever gets.
+    public static let maxCommandLineWidth: Float = 1000
+    /// Narrowest command-line popup (matches the passive feature prompt).
+    public static let minCommandLineWidth: Float = 320
+    /// Clear space kept from each screen edge (40pt total).
+    public static let commandLineEdgeMargin: Float = 20
+
+    /// Gap between the widest label and the start of the description column.
+    public static let descriptionColumnGap: Float = 24
+    /// Smallest remaining width worth drawing a description into.
+    public static let minDescriptionWidth: Float = 40
+
+    /// Width of the centered command-line popup for a display `displayWidth`
+    /// points wide: capped at `maxCommandLineWidth`, shrunk to keep the edge
+    /// margins, floored at `minCommandLineWidth`.
+    public static func commandLineWidth(displayWidth: Float) -> Float {
+        min(maxCommandLineWidth, max(minCommandLineWidth, displayWidth - commandLineEdgeMargin * 2))
+    }
+
+    /// Horizontal position of the description column relative to the row
+    /// start: past the marker, the widest label in the list, and one gap.
+    public static func descriptionColumnX(
+        widestLabelWidth: Float, markerWidth: Float, padX: Float
+    ) -> Float {
+        padX + markerWidth + widestLabelWidth + descriptionColumnGap
+    }
+
+    /// Fits `text` into `maxWidth` points, truncating the tail with "..."
+    /// (the codebase's ellipsis spelling) when it does not fit. Returns ""
+    /// when nothing — not even the ellipsis — fits.
+    public static func fitted(
+        _ text: String, maxWidth: Float, measure: (String) -> Float
+    ) -> String {
+        guard maxWidth > 0, !text.isEmpty else { return "" }
+        guard measure(text) > maxWidth else { return text }
+        let ellipsis = "..."
+        guard measure(ellipsis) < maxWidth else { return "" }
+        var kept = text
+        while !kept.isEmpty, measure(kept + ellipsis) > maxWidth {
+            kept.removeLast()
+        }
+        return kept.isEmpty ? "" : kept + ellipsis
+    }
+}
+
 public enum CommandResult {
     /// Command is still active, waiting for more input.
     /// The event was NOT consumed — the engine should fall through to its default behavior.
@@ -516,6 +574,8 @@ public struct CommandDescriptor: Sendable {
 
         // --- System ---
         CommandDescriptor(canonicalName: "INSTALLODA",  aliases: ["ODAINSTALL"],   category: .settings, syntax: "", description: "Download and install ODA FileConverter for DWG support"),
+        CommandDescriptor(canonicalName: "CHECKUPDATE", aliases: ["CHECKFORUPDATES", "UPDATECHECK"], category: .settings, syntax: "", description: "Check GitHub Releases for a newer Zephyr build"),
+        CommandDescriptor(canonicalName: "-CHECKUPDATE", aliases: [], category: .settings, syntax: "", description: "Check for updates and report to the command line only"),
     ]
 }
 
@@ -2054,6 +2114,18 @@ public final class CADCommandProcessor {
             guard let eng = engine else { clearCommand(); return }
             eng.ui.hasCompletedSetup = false
             eng.ui.setupDismissedThisSession = false
+            clearCommand()
+        // Manual update check — forwards to the Zephyr-target UpdateStore
+        // via a notification so ZephyrCore stays UI-agnostic. The store is
+        // nil in tests/headless contexts, where the command is a no-op.
+        case "CHECKUPDATE", "CHECKFORUPDATES", "UPDATECHECK":
+            guard let _ = engine else { clearCommand(); return }
+            NotificationCenter.default.post(name: Notification.Name("Zephyr.CheckUpdate.Manual"), object: nil)
+            print("[CAD] Checking GitHub Releases for updates…")
+            clearCommand()
+        case "-CHECKUPDATE":
+            guard let _ = engine else { clearCommand(); return }
+            NotificationCenter.default.post(name: Notification.Name("Zephyr.CheckUpdate.Console"), object: nil)
             clearCommand()
         case "LANGUAGE", "LANG", "UILANGUAGE", "FONTLANG":
             if !_inPendingCompletion {
