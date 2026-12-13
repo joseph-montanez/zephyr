@@ -254,12 +254,29 @@ jobs:
           echo "Standalone check OK - all libraries resolve."
           ldd "$BIN_DIR/Zephyr" | grep -E "libSDL3|libz-ng" || true
 
+          # Resolve the Swift runtime library directory that Zephyr actually linked against
+          # (fallback to dereferenced `swift` binary path if needed) and export for packaging steps.
+          SWIFT_CORE_PATH="$(ldd "$BIN_DIR/Zephyr" | awk '/libswiftCore\.so/ { print $3; exit }')"
+          if [ -n "$SWIFT_CORE_PATH" ] && [ -e "$SWIFT_CORE_PATH" ]; then
+            SWIFT_LIB_DIR="$(dirname "$(readlink -f "$SWIFT_CORE_PATH")")"
+          else
+            SWIFT_ROOT="$(dirname "$(dirname "$(readlink -f "$(command -v swift)")")")"
+            SWIFT_LIB_DIR="$(find "$SWIFT_ROOT" -name "libswiftCore.so" \( -type f -o -type l \) -exec dirname {} \; | head -n 1)"
+          fi
+          if [ -z "$SWIFT_LIB_DIR" ] || [ ! -f "$SWIFT_LIB_DIR/libswiftCore.so" ]; then
+            echo "ERROR: Could not locate libswiftCore.so in Swift toolchain."
+            exit 1
+          fi
+          echo "SWIFT_LIB_DIR=$SWIFT_LIB_DIR" >> "$GITHUB_ENV"
+          echo "Found Swift runtime at: $SWIFT_LIB_DIR"
+
       # ------------------------------------------------------------------
       # 10. Package for distribution
       # ------------------------------------------------------------------
       - name: Package Build
         run: |
           cd Engine/EngineAsBuilt
+          DEV_ROOT_EXPANDED="${DEV_ROOT/#\~/$HOME}"
           BIN_DIR="$(swift build -c "${{ inputs.configuration || 'release' }}" --show-bin-path)"
           ZIP_NAME="${{ matrix.zip_name }}"
           STAGE_DIR="$RUNNER_TEMP/pkg-linux-${{ matrix.arch }}"
@@ -267,11 +284,21 @@ jobs:
           mkdir -p "$STAGE_DIR"
 
           echo "Staging from: $BIN_DIR"
-          cp "$BIN_DIR/Zephyr" "$STAGE_DIR/"
-          cp "$BIN_DIR"/libSDL3*.so* "$STAGE_DIR/"
-          cp "$BIN_DIR"/libz-ng.so* "$STAGE_DIR/"
-          cp "$BIN_DIR"/libpdfium.so "$STAGE_DIR/" 2>/dev/null || echo "(no libpdfium.so)"
+          cp -L "$BIN_DIR/Zephyr" "$STAGE_DIR/"
+          cp -L "$BIN_DIR"/libSDL3*.so* "$STAGE_DIR/"
+          cp -L "$BIN_DIR"/libz-ng.so* "$STAGE_DIR/"
+          cp -L "$BIN_DIR"/libpdfium.so "$STAGE_DIR/" 2>/dev/null || echo "(no libpdfium.so)"
           cp "$BIN_DIR"/*.spv "$STAGE_DIR/"
+
+          # Bundle Swift runtime libraries so the portable ZIP runs without a host Swift install
+          [ -n "$SWIFT_LIB_DIR" ] && [ -f "$SWIFT_LIB_DIR/libswiftCore.so" ] \
+            || { echo "ERROR: SWIFT_LIB_DIR missing or invalid: $SWIFT_LIB_DIR"; exit 1; }
+          for pattern in "libswift*.so*" "libFoundation*.so*" "libdispatch.so*" "libBlocksRuntime.so*" "lib_FoundationICU.so*"; do
+            for lib in "$SWIFT_LIB_DIR"/$pattern; do
+              [ -e "$lib" ] || continue
+              cp -L "$lib" "$STAGE_DIR/"
+            done
+          done
           for asset in "Fonts" "Plot Styles" "Patterns" "lisp"; do
             if [ -d "$BIN_DIR/$asset" ]; then
               cp -R "$BIN_DIR/$asset" "$STAGE_DIR/"
@@ -312,6 +339,21 @@ jobs:
           echo "--- Staged files ---"
           find "$STAGE_DIR" -maxdepth 1 | sort
 
+          # Verify portable ZIP staging is self-contained (LD_LIBRARY_PATH precedes DT_RUNPATH)
+          [ -f "$STAGE_DIR/libswiftCore.so" ] || { echo "ERROR: libswiftCore.so missing from $STAGE_DIR"; exit 1; }
+          STAGE_LDD="$(LD_LIBRARY_PATH="$STAGE_DIR" ldd "$STAGE_DIR/Zephyr")"
+          if echo "$STAGE_LDD" | grep -q "not found"; then
+            echo "ERROR: Unresolved shared libraries in portable ZIP staging:"
+            echo "$STAGE_LDD" | grep "not found"
+            exit 1
+          fi
+          LEAKED="$(echo "$STAGE_LDD" | grep -F -e "$SWIFT_LIB_DIR" -e "$DEV_ROOT_EXPANDED" -e "hostedtoolcache" || true)"
+          if [ -n "$LEAKED" ]; then
+            echo "ERROR: Portable ZIP binary still resolves libraries from build host:"
+            echo "$LEAKED"
+            exit 1
+          fi
+
           (cd "$STAGE_DIR" && zip -r "$RUNNER_TEMP/$ZIP_NAME" .)
           ls -lh "$RUNNER_TEMP/$ZIP_NAME"
 
@@ -321,6 +363,7 @@ jobs:
       - name: Package AppImage
         run: |
           cd Engine/EngineAsBuilt
+          DEV_ROOT_EXPANDED="${DEV_ROOT/#\~/$HOME}"
           BIN_DIR="$(swift build -c "${{ inputs.configuration || 'release' }}" --show-bin-path)"
           APPDIR="$RUNNER_TEMP/Zephyr.AppDir"
           rm -rf "$APPDIR"
@@ -363,15 +406,16 @@ jobs:
           done
 
           # 2. Bundle Swift runtime libraries and ICU dependencies
-          SWIFT_ROOT="$(dirname "$(dirname "$(which swift)")")"
-          SWIFT_LIB_DIR="$(find "$SWIFT_ROOT" -name "libswiftCore.so" -type f -exec dirname {} \; | head -n 1)"
-          echo "Found Swift runtime at: $SWIFT_LIB_DIR"
-          if [ -n "$SWIFT_LIB_DIR" ]; then
-            for lib in libswift*.so* libFoundation*.so* libdispatch.so* libBlocksRuntime.so* lib_FoundationICU.so*; do
-              cp -L "$SWIFT_LIB_DIR"/$lib "$APPDIR/usr/lib/" 2>/dev/null || true
-              cp -L "$SWIFT_LIB_DIR"/$lib "$APPDIR/usr/bin/" 2>/dev/null || true
+          [ -n "$SWIFT_LIB_DIR" ] && [ -f "$SWIFT_LIB_DIR/libswiftCore.so" ] \
+            || { echo "ERROR: SWIFT_LIB_DIR missing or invalid: $SWIFT_LIB_DIR"; exit 1; }
+          echo "Bundling Swift runtime from: $SWIFT_LIB_DIR"
+          for pattern in "libswift*.so*" "libFoundation*.so*" "libdispatch.so*" "libBlocksRuntime.so*" "lib_FoundationICU.so*"; do
+            for lib in "$SWIFT_LIB_DIR"/$pattern; do
+              [ -e "$lib" ] || continue
+              cp -L "$lib" "$APPDIR/usr/lib/"
+              cp -L "$lib" "$APPDIR/usr/bin/"
             done
-          fi
+          done
           # Also bundle system ICU libraries for maximum distro compatibility
           cp -L /usr/lib/*-linux-gnu/libicu*.so* "$APPDIR/usr/lib/" 2>/dev/null || true
           cp -L /usr/lib/*-linux-gnu/libicu*.so* "$APPDIR/usr/bin/" 2>/dev/null || true
@@ -411,12 +455,37 @@ jobs:
           ARCH="$APPIMAGE_ARCH" "$RUNNER_TEMP/squashfs-root/AppRun" "$APPDIR" "$RUNNER_TEMP/${{ matrix.appimage_name }}"
           ls -lh "$RUNNER_TEMP/${{ matrix.appimage_name }}"
 
+          # 5. Verify built AppImage is self-contained
+          VERIFY_DIR="$RUNNER_TEMP/verify-appimage-${{ matrix.arch }}"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          (cd "$VERIFY_DIR" && "$RUNNER_TEMP/${{ matrix.appimage_name }}" --appimage-extract >/dev/null)
+          bash -n "$VERIFY_DIR/squashfs-root/AppRun"
+          [ -f "$VERIFY_DIR/squashfs-root/usr/lib/libswiftCore.so" ] \
+            || { echo "ERROR: libswiftCore.so missing from AppImage usr/lib"; exit 1; }
+          [ -f "$VERIFY_DIR/squashfs-root/usr/bin/libswiftCore.so" ] \
+            || { echo "ERROR: libswiftCore.so missing from AppImage usr/bin"; exit 1; }
+          APPIMAGE_LDD="$(LD_LIBRARY_PATH="$VERIFY_DIR/squashfs-root/usr/lib:$VERIFY_DIR/squashfs-root/usr/bin" ldd "$VERIFY_DIR/squashfs-root/usr/bin/Zephyr")"
+          if echo "$APPIMAGE_LDD" | grep -q "not found"; then
+            echo "ERROR: Unresolved shared libraries in AppImage:"
+            echo "$APPIMAGE_LDD" | grep "not found"
+            exit 1
+          fi
+          LEAKED="$(echo "$APPIMAGE_LDD" | grep -F -e "$SWIFT_LIB_DIR" -e "$DEV_ROOT_EXPANDED" -e "hostedtoolcache" || true)"
+          if [ -n "$LEAKED" ]; then
+            echo "ERROR: AppImage binary still resolves libraries from build host:"
+            echo "$LEAKED"
+            exit 1
+          fi
+          rm -rf "$VERIFY_DIR"
+
       # ------------------------------------------------------------------
       # 10c. Prepare & Upload Staged Payload for Flatpak
       # ------------------------------------------------------------------
       - name: Stage Payload for Flatpak
         run: |
           cd Engine/EngineAsBuilt
+          DEV_ROOT_EXPANDED="${DEV_ROOT/#\~/$HOME}"
           BIN_DIR="$(swift build -c "${{ inputs.configuration || 'release' }}" --show-bin-path)"
           STAGE_PAYLOAD="$RUNNER_TEMP/staged-payload-${{ matrix.arch }}"
           rm -rf "$STAGE_PAYLOAD"
@@ -451,12 +520,28 @@ jobs:
           done
 
           # Swift runtime libs
-          SWIFT_ROOT="$(dirname "$(dirname "$(which swift)")")"
-          SWIFT_LIB_DIR="$(find "$SWIFT_ROOT" -name "libswiftCore.so" -type f -exec dirname {} \; | head -n 1)"
-          if [ -n "$SWIFT_LIB_DIR" ]; then
-            for lib in libswift*.so* libFoundation*.so* libdispatch.so* libBlocksRuntime.so* lib_FoundationICU.so*; do
-              cp -L "$SWIFT_LIB_DIR"/$lib "$STAGE_PAYLOAD/" 2>/dev/null || true
+          [ -n "$SWIFT_LIB_DIR" ] && [ -f "$SWIFT_LIB_DIR/libswiftCore.so" ] \
+            || { echo "ERROR: SWIFT_LIB_DIR missing or invalid: $SWIFT_LIB_DIR"; exit 1; }
+          for pattern in "libswift*.so*" "libFoundation*.so*" "libdispatch.so*" "libBlocksRuntime.so*" "lib_FoundationICU.so*"; do
+            for lib in "$SWIFT_LIB_DIR"/$pattern; do
+              [ -e "$lib" ] || continue
+              cp -L "$lib" "$STAGE_PAYLOAD/"
             done
+          done
+
+          # Verify Flatpak payload is self-contained
+          [ -f "$STAGE_PAYLOAD/libswiftCore.so" ] || { echo "ERROR: libswiftCore.so missing from $STAGE_PAYLOAD"; exit 1; }
+          PAYLOAD_LDD="$(LD_LIBRARY_PATH="$STAGE_PAYLOAD" ldd "$STAGE_PAYLOAD/Zephyr")"
+          if echo "$PAYLOAD_LDD" | grep -q "not found"; then
+            echo "ERROR: Unresolved shared libraries in Flatpak payload:"
+            echo "$PAYLOAD_LDD" | grep "not found"
+            exit 1
+          fi
+          LEAKED="$(echo "$PAYLOAD_LDD" | grep -F -e "$SWIFT_LIB_DIR" -e "$DEV_ROOT_EXPANDED" -e "hostedtoolcache" || true)"
+          if [ -n "$LEAKED" ]; then
+            echo "ERROR: Flatpak payload binary still resolves libraries from build host:"
+            echo "$LEAKED"
+            exit 1
           fi
 
           # Desktop files and icons

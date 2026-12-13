@@ -29,6 +29,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 ### Maintenance
 - **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.
 - **SDL3 3.4.22** - bumped the SDL3 dependency from `3.4.18` to `3.4.22` across GitHub Actions workflows (Windows, macOS, Linux), Snap packaging, and dev setup scripts.
+- **Linux Swift runtime bundling & packaging checks** - bundle `libswiftCore.so` and the remaining Swift runtime libraries into the portable Linux ZIPs (`Zephyr-Linux-*.zip`), embed `$ORIGIN:$ORIGIN/../lib` in `compile-linux.sh`, fix the stray colon in `AppRun`'s `LD_LIBRARY_PATH`, update local AppImage docs, and verify self-contained linking for ZIP, AppImage, and Flatpak artifacts in Linux CI.
 
 ## November 2026
 

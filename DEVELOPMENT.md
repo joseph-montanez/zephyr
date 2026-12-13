@@ -229,6 +229,15 @@ cp snap/gui/zephyr.png Zephyr.AppDir/usr/share/icons/hicolor/256x256/apps/com.ze
 cp snap/gui/zephyr.svg Zephyr.AppDir/usr/share/icons/hicolor/scalable/apps/com.zephyr.cad.svg
 cp packaging/shared/com.zephyr.cad.metainfo.xml Zephyr.AppDir/usr/share/metainfo/
 # Copy build outputs from Engine/EngineAsBuilt/.build/... to Zephyr.AppDir/usr/bin/ and .so to Zephyr.AppDir/usr/lib/
+# Also bundle the Swift runtime libraries (libswiftCore.so, libFoundation*, libdispatch, libBlocksRuntime, lib_FoundationICU):
+SWIFT_LIB_DIR="$(dirname "$(readlink -f "$(ldd Engine/EngineAsBuilt/.build/release/Zephyr | awk '/libswiftCore\.so/ { print $3; exit }')")")"
+for pattern in "libswift*.so*" "libFoundation*.so*" "libdispatch.so*" "libBlocksRuntime.so*" "lib_FoundationICU.so*"; do
+  for lib in "$SWIFT_LIB_DIR"/$pattern; do
+    [ -e "$lib" ] || continue
+    cp -L "$lib" Zephyr.AppDir/usr/lib/
+    cp -L "$lib" Zephyr.AppDir/usr/bin/
+  done
+done
 
 # 3. Create the AppImage
 ARCH="$TOOL_ARCH" ./appimagetool --appimage-extract-and-run Zephyr.AppDir "Zephyr-Linux-${ARCH}.AppImage"

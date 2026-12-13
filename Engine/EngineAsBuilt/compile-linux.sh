@@ -62,13 +62,14 @@ for candidate in "$DEV_ROOT/pdfium/lib/libpdfium.so" "$DEV_ROOT/pdfium/libpdfium
 done
 [ -n "$PDFIUM_SO" ] || echo "WARNING: libpdfium.so not found under $DEV_ROOT/pdfium. PDF import will be unavailable."
 
-# -rpath $ORIGIN lets the binary find the staged .so files next to it.
+# -rpath $ORIGIN:$ORIGIN/../lib lets the binary find staged .so files next to it
+# or in ../lib (AppImage / FHS layout) without requiring LD_LIBRARY_PATH.
 # shellcheck disable=SC2086
 (
     cd "$SWIFT_DIR" && swift build -c "$CONFIG" \
         -Xcc "-I$SDL3_INCLUDE" \
         -Xcc "-I$ZLIB_NG_INCLUDE" \
-        -Xlinker -rpath -Xlinker '$ORIGIN'
+        -Xlinker -rpath -Xlinker '$ORIGIN:$ORIGIN/../lib'
 )
 echo "Swift build succeeded."
 
