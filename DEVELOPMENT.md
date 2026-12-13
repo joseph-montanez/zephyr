@@ -115,7 +115,7 @@ swiftly install 6.4.1
 ### 2. Run the automated setup script
 
 From the repo root (mirrors `setup-dev.ps1` on Windows). This installs system
-packages, verifies Swift, and builds SDL3 3.4.18, SDL3_image 3.4.8,
+packages, verifies Swift, and builds SDL3 3.4.22, SDL3_image 3.4.8,
 SDL3_ttf 3.2.2, and zlib-ng 2.3.3 from their release tarballs into a dev root
 (default `$HOME/dev`), plus PDFium and DXC:
 

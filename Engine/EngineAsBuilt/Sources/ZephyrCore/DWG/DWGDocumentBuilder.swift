@@ -444,9 +444,13 @@ public enum DWGDocumentBuilder {
             let data = leader.data
             let annotation = annotationTextByHandle[data.annotationHandle]
             let vertices = data.vertices.map(yflip)
+            let arrowSize = data.dimasz > 1e-9
+                ? data.dimasz
+                : (data.textHeight > 1e-9 ? data.textHeight : 0.18)
             let style = CADLeaderStyle(
                 name: dimStyleNameByHandle[data.dimstyleHandle] ?? "Standard",
                 arrowEnabled: data.arrowheadOn,
+                arrowSize: arrowSize,
                 textHeight: data.textHeight > 0 ? data.textHeight : 2.5)
             let leaderData = CADLeaderData(
                 styleName: style.name,
@@ -462,6 +466,27 @@ public enum DWGDocumentBuilder {
                 blockResolver: { name in
                     blocks.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
                 })
+            let mode = leader.common.entityMode
+            let owner = leader.common.ownerHandle
+            let isBlockOwned = mode == 0
+                && owner != modelHandle
+                && !paperHandles.contains(owner)
+                && blockHeaderHandles.contains(owner)
+            if isBlockOwned,
+               let ownerUUID = blockUUIDByHandle[owner],
+               let ownerIndex = blocks.firstIndex(where: { $0.handle == ownerUUID }) {
+                let ownerBase = blockBaseByHandle[owner] ?? .zero
+                let layerID = layerUUIDByHandle[leader.common.layerHandle] ?? layer0.handle
+                let layerColor = layers.first(where: { $0.handle == layerID })?.color
+                let shifted = geometry.map { prim in
+                    let recolored = recolor(prim, entityColor: leader.common.color, layerColor: layerColor)
+                    return translatePrim(recolored, byNegating: ownerBase)
+                }
+                blocks[ownerIndex].geometry.append(contentsOf: shifted)
+                blocks[ownerIndex].updateBoundingBox()
+                report.decodedEntities += 1
+                continue
+            }
             place(geometry, common: leader.common) { layerID, colored in
                 CADEntity(
                     layerID: layerID, localGeometry: colored,

@@ -201,6 +201,10 @@ public enum DXFImporter {
         var dimBlk: String?
         var dimBlk1: String?
         var dimBlk2: String?
+        var dimLdrBlk: String?
+        var dimLdrBlkHandle: UInt32?
+        var dimBlkHandle: UInt32?
+        var dimClrd: Int?
     }
 
     private static func dstyleOverrides(
@@ -233,6 +237,7 @@ public enum DXFImporter {
                     case 5: result.dimBlk = rawValue
                     case 6: result.dimBlk1 = rawValue
                     case 7: result.dimBlk2 = rawValue
+                    case 341: result.dimLdrBlk = rawValue
                     default: break
                     }
                     pendingVariable = nil
@@ -251,11 +256,38 @@ public enum DXFImporter {
                     pendingVariable = nil
                 }
 
+            case 1005 where isDStyleData && braceDepth > 0:
+                if let variable = pendingVariable {
+                    let trimmed = ((entry.value as? String) ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let parsedHandle = UInt32(trimmed, radix: 16) ?? 0
+                    switch variable {
+                    case 341: result.dimLdrBlkHandle = parsedHandle
+                    case 342: result.dimBlkHandle = parsedHandle
+                    default: break
+                    }
+                    pendingVariable = nil
+                }
+
             case 1070 where isDStyleData && braceDepth > 0:
+                let intValue: Int?
                 if let value = entry.value as? Int {
-                    pendingVariable = value
+                    intValue = value
                 } else if let value = entry.value as? Int32 {
-                    pendingVariable = Int(value)
+                    intValue = Int(value)
+                } else {
+                    intValue = nil
+                }
+                if let variable = pendingVariable {
+                    if let intValue {
+                        switch variable {
+                        case 176: result.dimClrd = intValue
+                        default: break
+                        }
+                    }
+                    pendingVariable = nil
+                } else {
+                    pendingVariable = intValue
                 }
 
             case 1040 where isDStyleData && braceDepth > 0,
@@ -289,7 +321,9 @@ public enum DXFImporter {
                 pendingVariable = nil
 
             default:
-                break
+                if isDStyleData && braceDepth > 0 && pendingVariable != nil {
+                    pendingVariable = nil
+                }
             }
         }
 
@@ -1379,6 +1413,105 @@ public enum DXFImporter {
             }
         }
 
+        func resolveLegacyLeaderStyleInfo(for leader: DXFLeaderEntity) -> (
+            styleName: String,
+            dimensionStyle: CADDimensionStyle,
+            leaderScale: Double,
+            effectiveArrowSize: Double,
+            effectiveTextOffset: Double,
+            arrowBlockName: String?,
+            arrowhead: CADLeaderArrowhead,
+            dimClrd: Int?,
+            dimClrdColor: ColorRGBA?
+        ) {
+            let styleName = leader.style.isEmpty ? "Standard" : leader.style
+            let sourceDimensionStyle = reader.dimstyles.first {
+                $0.name.caseInsensitiveCompare(styleName) == .orderedSame
+            }
+            let dimensionStyle = dimensionStyles[styleName]
+                ?? dimensionStyles.first {
+                    $0.key.caseInsensitiveCompare(styleName) == .orderedSame
+                }?.value
+                ?? .default
+            let dstyle = Self.legacyLeaderDStyleOverrides(leader)
+            // DIMSTYLE stores raw DIMASZ/DIMGAP with DIMSCALE kept separate:
+            // fold it in here, honoring a per-leader DSTYLE DIMSCALE (40)
+            // override. Mirrors CADDimensionStyle.scaled() used by dimensions.
+            let leaderDimScale = dstyle.dimScale ?? dimensionStyle.overallScale
+            let leaderScale = leaderDimScale == 0 ? 1.0 : abs(leaderDimScale)
+            let effectiveArrowSize = max(
+                (dstyle.arrowSize ?? dimensionStyle.arrowSize) * leaderScale,
+                0)
+            let effectiveTextOffset = max(
+                (dstyle.textOffset ?? dimensionStyle.textOffset) * leaderScale,
+                0)
+            let arrowBlockName: String?
+            if let handleOverride = dstyle.dimLdrBlkHandle {
+                arrowBlockName = handleOverride == 0 ? nil : blockNameByHandle[handleOverride]
+            } else if let nameOverride = dstyle.dimLdrBlk {
+                arrowBlockName = nameOverride.isEmpty ? nil : nameOverride
+            } else if let blkHandleOverride = dstyle.dimBlkHandle {
+                arrowBlockName = blkHandleOverride == 0 ? nil : blockNameByHandle[blkHandleOverride]
+            } else if let blkNameOverride = dstyle.dimBlk {
+                arrowBlockName = blkNameOverride.isEmpty ? nil : blkNameOverride
+            } else {
+                arrowBlockName = sourceDimensionStyle.flatMap { source -> String? in
+                    if source.dimldrblkHandle != 0,
+                       let name = blockNameByHandle[source.dimldrblkHandle] {
+                        return name
+                    }
+                    if !source.dimldrblk.isEmpty { return source.dimldrblk }
+                    if source.dimblkHandle != 0,
+                       let name = blockNameByHandle[source.dimblkHandle] {
+                        return name
+                    }
+                    return source.dimblk.isEmpty ? nil : source.dimblk
+                }
+            }
+            let arrowhead = Self.leaderArrowhead(blockName: arrowBlockName)
+            let rawDimClrd = dstyle.dimClrd ?? sourceDimensionStyle?.dimclrd ?? 0
+            let dimClrdColor: ColorRGBA? = (1...255).contains(rawDimClrd)
+                ? DXFColorTable.aciToRGBA(Int32(rawDimClrd), color24: -1)
+                : nil
+            return (
+                styleName: styleName,
+                dimensionStyle: dimensionStyle,
+                leaderScale: leaderScale,
+                effectiveArrowSize: effectiveArrowSize,
+                effectiveTextOffset: effectiveTextOffset,
+                arrowBlockName: arrowBlockName,
+                arrowhead: arrowhead,
+                dimClrd: dimClrdColor != nil ? rawDimClrd : nil,
+                dimClrdColor: dimClrdColor)
+        }
+
+        func legacyLeaderHookDirection(
+            for leader: DXFLeaderEntity,
+            branchVertices: [Vector3],
+            contentPosition: Vector3
+        ) -> Vector3? {
+            guard leader.hookFlag != 0, branchVertices.count >= 2 else { return nil }
+            let last = branchVertices[branchVertices.count - 1]
+            let previous = branchVertices[branchVertices.count - 2]
+            let segmentDirection = (last - previous).normalized
+            if segmentDirection.magnitudeSquared > 1e-18 {
+                return segmentDirection
+            }
+            var horizontal = Vector3(
+                x: leader.horizDir.x,
+                y: -leader.horizDir.y,
+                z: leader.horizDir.z).normalized
+            if horizontal.magnitudeSquared <= 1e-18 {
+                horizontal = Vector3(
+                    x: contentPosition.x >= last.x ? 1 : -1,
+                    y: 0,
+                    z: 0)
+            } else if leader.hookLine == 0 {
+                horizontal = horizontal * -1
+            }
+            return horizontal
+        }
+
         var blockGeometryCache: [String: [StyledPrimitive]] = [:]
 
         func convertBlockGeometry(named name: String, visited: Set<String> = []) -> [StyledPrimitive] {
@@ -1478,6 +1611,84 @@ public enum DXFImporter {
                         geometry.append(contentsOf: repaired)
                     } else {
                         geometry.append(contentsOf: placed)
+                    }
+                    continue
+                }
+
+                if let leader = entity as? DXFLeaderEntity, leader.vertices.count >= 2 {
+                    let info = resolveLegacyLeaderStyleInfo(for: leader)
+                    let branchVertices = leader.vertices.map {
+                        Vector3(x: $0.x, y: -$0.y, z: $0.z)
+                    }
+                    let contentPosition = branchVertices.last ?? .zero
+                    let hookDirection = legacyLeaderHookDirection(
+                        for: leader,
+                        branchVertices: branchVertices,
+                        contentPosition: contentPosition)
+                    let hookLength = hookDirection == nil
+                        ? 0
+                        : max(leader.textWidth + info.effectiveTextOffset, 0)
+                    let leaderStyleConfig = CADLeaderStyle(
+                        name: info.styleName,
+                        pathType: leader.leaderType == 1 ? .spline : .straight,
+                        arrowEnabled: leader.arrow != 0
+                            && info.effectiveArrowSize > 1e-9
+                            && info.arrowhead != .none,
+                        arrowSize: info.effectiveArrowSize,
+                        arrowhead: info.arrowhead,
+                        arrowBlockName: info.arrowhead == .custom ? info.arrowBlockName : nil,
+                        landingEnabled: hookLength > 1e-9,
+                        doglegEnabled: hookLength > 1e-9,
+                        doglegLength: hookLength,
+                        contentGap: info.effectiveTextOffset,
+                        textHeight: max(info.dimensionStyle.textHeight * info.leaderScale, 0.0001),
+                        textStyleName: info.dimensionStyle.textStyle ?? "Standard")
+                    // Content inside a block definition (MTEXT/TEXT) is converted
+                    // as its own sibling entity, so keep contentType = .none here
+                    // to avoid duplicating text while preserving leader stroke/arrow.
+                    let leaderData = CADLeaderData(
+                        styleName: leaderStyleConfig.name,
+                        branches: [CADLeaderBranch(
+                            vertices: branchVertices,
+                            doglegDirection: hookDirection,
+                            doglegLength: hookLength > 1e-9 ? hookLength : nil)],
+                        contentType: .none,
+                        text: "",
+                        contentPosition: contentPosition,
+                        isLegacyLeader: true,
+                        styleOverrides: leaderStyleConfig)
+                    let resolvedGeometry = CADLeaderGeometry.build(
+                        data: leaderData,
+                        style: leaderStyleConfig,
+                        blockResolver: { targetName in
+                            let matchName = blockByName.keys.first {
+                                $0.caseInsensitiveCompare(targetName) == .orderedSame
+                            } ?? blockByName.keys.first {
+                                Self.normalizedLeaderBlockKey($0) == Self.normalizedLeaderBlockKey(targetName)
+                            }
+                            guard let matchName, !nextVisited.contains(matchName) else { return nil }
+                            let child = convertBlockGeometry(named: matchName, visited: nextVisited)
+                            return CADBlock(name: matchName, geometry: child.map(\.primitive))
+                        })
+                    var primStyle = Self.primitiveStyle(from: leader)
+                    var primXData = Self.entityStyleXData(
+                        from: leader,
+                        globalLineTypeScale: globalLineTypeScale)
+                    if let clrdColor = info.dimClrdColor, let clrdIndex = info.dimClrd {
+                        primStyle.color = clrdColor
+                        primStyle.isColorByBlock = false
+                        primXData["dxf.color"] = .string(String(
+                            format: "#%02X%02X%02X", clrdColor.r, clrdColor.g, clrdColor.b))
+                        primXData["dxf.colorIndex"] = .int(clrdIndex)
+                    }
+                    for prim in resolvedGeometry {
+                        let recolored = info.dimClrdColor.map {
+                            Self.withReplacedPrimitiveColor(prim, $0)
+                        } ?? prim
+                        geometry.append(StyledPrimitive(
+                            primitive: recolored,
+                            style: primStyle,
+                            xdata: primXData))
                     }
                     continue
                 }
@@ -1659,41 +1870,7 @@ public enum DXFImporter {
                     let textEntity = associated as? DXFTextEntity
                     let mtextEntity = textEntity as? DXFMTextEntity
                     let insertEntity = associated as? DXFInsertEntity
-                    let styleName = leader.style.isEmpty ? "Standard" : leader.style
-                    let sourceDimensionStyle = reader.dimstyles.first {
-                        $0.name.caseInsensitiveCompare(styleName) == .orderedSame
-                    }
-                    let dimensionStyle = dimensionStyles[styleName]
-                        ?? dimensionStyles.first {
-                            $0.key.caseInsensitiveCompare(styleName) == .orderedSame
-                        }?.value
-                        ?? .default
-                    let dstyleOverrides = Self.legacyLeaderDStyleOverrides(leader)
-                    // DIMSTYLE stores raw DIMASZ/DIMGAP with DIMSCALE kept
-                    // separate: fold it in here, honoring a per-leader
-                    // DSTYLE DIMSCALE (40) override. Mirrors
-                    // CADDimensionStyle.scaled() used by dimensions.
-                    let leaderDimScale = dstyleOverrides.dimScale ?? dimensionStyle.overallScale
-                    let leaderScale = leaderDimScale == 0 ? 1.0 : abs(leaderDimScale)
-                    let effectiveArrowSize = max(
-                        (dstyleOverrides.arrowSize ?? dimensionStyle.arrowSize) * leaderScale,
-                        0)
-                    let effectiveTextOffset = max(
-                        (dstyleOverrides.textOffset ?? dimensionStyle.textOffset) * leaderScale,
-                        0)
-                    let arrowBlockName = sourceDimensionStyle.flatMap { source -> String? in
-                        if source.dimldrblkHandle != 0,
-                           let name = blockNameByHandle[source.dimldrblkHandle] {
-                            return name
-                        }
-                        if !source.dimldrblk.isEmpty { return source.dimldrblk }
-                        if source.dimblkHandle != 0,
-                           let name = blockNameByHandle[source.dimblkHandle] {
-                            return name
-                        }
-                        return source.dimblk.isEmpty ? nil : source.dimblk
-                    }
-                    let arrowhead = Self.leaderArrowhead(blockName: arrowBlockName)
+                    let leaderInfo = resolveLegacyLeaderStyleInfo(for: leader)
                     let contentPosition = textEntity.map { Vector3(x: $0.basePoint.x, y: -$0.basePoint.y, z: $0.basePoint.z) }
                         ?? insertEntity.map { Vector3(x: $0.basePoint.x, y: -$0.basePoint.y, z: $0.basePoint.z) }
                         ?? leader.vertices.last.map { Vector3(x: $0.x, y: -$0.y, z: $0.z) }
@@ -1717,50 +1894,30 @@ public enum DXFImporter {
                     let branchVertices = leader.vertices.map {
                         Vector3(x: $0.x, y: -$0.y, z: $0.z)
                     }
-                    let legacyHookDirection: Vector3? = {
-                        guard leader.hookFlag != 0, branchVertices.count >= 2 else {
-                            return nil
-                        }
-                        let last = branchVertices[branchVertices.count - 1]
-                        let previous = branchVertices[branchVertices.count - 2]
-                        let segmentDirection = (last - previous).normalized
-                        if segmentDirection.magnitudeSquared > 1e-18 {
-                            return segmentDirection
-                        }
-                        var horizontal = Vector3(
-                            x: leader.horizDir.x,
-                            y: -leader.horizDir.y,
-                            z: leader.horizDir.z).normalized
-                        if horizontal.magnitudeSquared <= 1e-18 {
-                            horizontal = Vector3(
-                                x: contentPosition.x >= last.x ? 1 : -1,
-                                y: 0,
-                                z: 0)
-                        } else if leader.hookLine == 0 {
-                            horizontal = horizontal * -1
-                        }
-                        return horizontal
-                    }()
+                    let legacyHookDirection = legacyLeaderHookDirection(
+                        for: leader,
+                        branchVertices: branchVertices,
+                        contentPosition: contentPosition)
                     let legacyHookLength = legacyHookDirection == nil
                         ? 0
-                        : max(leader.textWidth + effectiveTextOffset, 0)
+                        : max(leader.textWidth + leaderInfo.effectiveTextOffset, 0)
                     let style = CADLeaderStyle(
-                        name: styleName,
+                        name: leaderInfo.styleName,
                         pathType: leader.leaderType == 1 ? .spline : .straight,
                         arrowEnabled: leader.arrow != 0
-                            && effectiveArrowSize > 1e-9
-                            && arrowhead != .none,
-                        arrowSize: effectiveArrowSize,
-                        arrowhead: arrowhead,
-                        arrowBlockName: arrowhead == .custom ? arrowBlockName : nil,
+                            && leaderInfo.effectiveArrowSize > 1e-9
+                            && leaderInfo.arrowhead != .none,
+                        arrowSize: leaderInfo.effectiveArrowSize,
+                        arrowhead: leaderInfo.arrowhead,
+                        arrowBlockName: leaderInfo.arrowhead == .custom ? leaderInfo.arrowBlockName : nil,
                         landingEnabled: legacyHookLength > 1e-9,
                         doglegEnabled: legacyHookLength > 1e-9,
                         doglegLength: legacyHookLength,
-                        contentGap: effectiveTextOffset,
+                        contentGap: leaderInfo.effectiveTextOffset,
                         textHeight: textEntity.flatMap { $0.height > 1e-9 ? $0.height : nil }
-                            ?? max(dimensionStyle.textHeight * leaderScale, 0.0001),
+                            ?? max(leaderInfo.dimensionStyle.textHeight * leaderInfo.leaderScale, 0.0001),
                         textStyleName: textEntity?.style
-                            ?? dimensionStyle.textStyle
+                            ?? leaderInfo.dimensionStyle.textStyle
                             ?? "Standard",
                         blockScale: max(insertEntity?.xScale ?? 1, 0.0001),
                         blockRotation: insertEntity?.angle ?? 0)
@@ -1788,17 +1945,29 @@ public enum DXFImporter {
                         textAttachmentPoint: textAttachmentPoint,
                         isLegacyLeader: true,
                         styleOverrides: style)
-                    let geometry = CADLeaderGeometry.build(
+                    var geometry = CADLeaderGeometry.build(
                         data: data,
                         style: style,
                         blockResolver: { resolveLeaderBlock(named: $0) })
+                    var leaderXData = Self.entityStyleXData(from: entity, globalLineTypeScale: globalLineTypeScale)
+                    if let clrdColor = leaderInfo.dimClrdColor {
+                        geometry = geometry.map { prim in
+                            if case .text = prim { return prim }
+                            return Self.withReplacedPrimitiveColor(prim, clrdColor)
+                        }
+                        if contentType == .none, let clrdIndex = leaderInfo.dimClrd {
+                            leaderXData["dxf.color"] = .string(String(
+                                format: "#%02X%02X%02X", clrdColor.r, clrdColor.g, clrdColor.b))
+                            leaderXData["dxf.colorIndex"] = .int(clrdIndex)
+                        }
+                    }
                     var cadEnt = CADEntity(
                         handle: UUID(),
                         layerID: layerID(for: entity),
                         localGeometry: geometry,
                         leaderData: CADLeaderDataBox(data),
                         transform: .identity,
-                        xdata: Self.entityStyleXData(from: entity, globalLineTypeScale: globalLineTypeScale),
+                        xdata: leaderXData,
                         drawOrder: drawOrder)
                     cadEnt.drawOrder = drawOrder
                     converted.append(cadEnt)

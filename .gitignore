@@ -49,3 +49,4 @@ swift-6.3-cpp-interop.md
 *.dwl2
 *.dwt
 trajectory*.json
+/build-pxx

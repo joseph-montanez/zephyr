@@ -4149,6 +4149,208 @@ final class DXFImportTests: XCTestCase {
                        "arrowhead base must start at the leader tip")
     }
 
+    func testBlockNestedLegacyLeaderHonorsDStyleArrowSizeAndDimclrdColor() throws {
+        // Mirrors ZPATA / DAD64: LEADER nested in a block on yellow layer `cotas`,
+        // referencing DIMSTYLE `acero` (DIMSCALE=0, DIMASZ=0.08, DIMCLRD=8 gray,
+        // DIMBLK=_ArchTick), with per-entity DSTYLE overrides DIMASZ=0.15,
+        // DIMLDRBLK=0 (handle 0 -> closed filled), DIMSCALE=1.0.
+        let dxf = """
+        0
+        SECTION
+          2
+        TABLES
+          0
+        TABLE
+          2
+        LAYER
+         70
+             2
+          0
+        LAYER
+          2
+        0
+         70
+             0
+         62
+             7
+          6
+        CONTINUOUS
+          0
+        LAYER
+          2
+        cotas
+         70
+             0
+         62
+            50
+          6
+        CONTINUOUS
+          0
+        ENDTAB
+          0
+        TABLE
+          2
+        DIMSTYLE
+         70
+             1
+          0
+        DIMSTYLE
+          2
+        acero
+         70
+             0
+          5
+        _ArchTick
+         40
+        0.0
+         41
+        0.08
+        176
+             8
+          0
+        ENDTAB
+          0
+        ENDSEC
+          0
+        SECTION
+          2
+        BLOCKS
+          0
+        BLOCK
+          8
+        0
+          2
+        ZPATA_LEADER
+         70
+             0
+         10
+        0.0
+         20
+        0.0
+         30
+        0.0
+          3
+        ZPATA_LEADER
+          0
+        LEADER
+          8
+        cotas
+          3
+        acero
+         71
+        1
+         72
+        0
+         73
+        3
+         76
+        3
+         10
+        -0.15
+         20
+        1.65
+         30
+        0.0
+         10
+        2.33
+         20
+        2.53
+         30
+        0.0
+         10
+        3.99
+         20
+        2.53
+         30
+        0.0
+        1001
+        ACAD
+        1000
+        DSTYLE
+        1002
+        {
+        1070
+        41
+        1040
+        0.15
+        1070
+        341
+        1005
+        0
+        1070
+        40
+        1040
+        1.0
+        1070
+        77
+        1070
+        0
+        1002
+        }
+          0
+        ENDBLK
+          0
+        ENDSEC
+          0
+        SECTION
+          2
+        ENTITIES
+          0
+        INSERT
+          8
+        0
+          2
+        ZPATA_LEADER
+         10
+        0.0
+         20
+        0.0
+         30
+        0.0
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_block_leader_\(UUID().uuidString).dxf")
+        try dxf.write(to: tmpFile, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+
+        let result = try DXFImporter.importDXF(filePath: tmpFile.path)
+        let block = try XCTUnwrap(result.blocks.first { $0.name == "ZPATA_LEADER" })
+
+        var arrowIndices: [Int] = []
+        var arrowPoints: [Vector3] = []
+        var arrowColor: ColorRGBA?
+        for (idx, prim) in block.geometry.enumerated() {
+            if case .fillPolygon(let points, let color) = prim {
+                arrowIndices.append(idx)
+                arrowPoints = points
+                arrowColor = color
+            }
+        }
+        XCTAssertEqual(arrowIndices.count, 1)
+        XCTAssertEqual(arrowPoints.count, 3)
+
+        let tip = Vector3(x: -0.15, y: -1.65, z: 0.0)
+        let next = Vector3(x: 2.33, y: -2.53, z: 0.0)
+        let dir = (next - tip).normalized
+        let perp = Vector3(x: -dir.y, y: dir.x, z: 0.0)
+        let along = arrowPoints.map { ($0 - tip).dot(dir) }
+        let across = arrowPoints.map { ($0 - tip).dot(perp) }
+
+        XCTAssertEqual(along.min() ?? -1, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(along.max() ?? -1, 0.15, accuracy: 1e-6)
+        XCTAssertEqual((across.max() ?? 0) - (across.min() ?? 0), 0.15 * 0.375, accuracy: 1e-6)
+
+        let expectedGray = DXFColorTable.aciToRGBA(8, color24: -1)
+        XCTAssertEqual(arrowColor, expectedGray)
+        if let idx = arrowIndices.first {
+            XCTAssertEqual(block.primitiveStyles[idx]?.color, expectedGray)
+        }
+    }
+
     func testDumpLosAngelesLayers() throws {
         let filePath = findTestFile("los-angeles.dxf")
         guard FileManager.default.fileExists(atPath: filePath) else {

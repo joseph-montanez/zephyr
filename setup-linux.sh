@@ -9,7 +9,7 @@
 # Dependency versions can be overridden via SDL3_VERSION etc. environment vars.
 set -e
 
-SDL3_VERSION="${SDL3_VERSION:-3.4.18}"
+SDL3_VERSION="${SDL3_VERSION:-3.4.22}"
 SDL3_IMAGE_VERSION="${SDL3_IMAGE_VERSION:-3.4.8}"
 SDL3_TTF_VERSION="${SDL3_TTF_VERSION:-3.2.2}"
 ZLIB_NG_VERSION="${ZLIB_NG_VERSION:-2.3.3}"

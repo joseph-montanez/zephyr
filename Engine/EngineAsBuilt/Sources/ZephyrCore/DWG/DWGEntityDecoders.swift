@@ -770,6 +770,7 @@ extension DWGEntityDecoders {
         public var textWidth: Double = 0
         public var hooklineOnXDir = false
         public var arrowheadOn = true
+        public var dimasz: Double = 0
         public var annotationHandle: UInt64 = 0
         public var dimstyleHandle: UInt64 = 0
     }
@@ -803,7 +804,7 @@ extension DWGEntityDecoders {
         data.arrowheadOn = r.readBit()
         _ = r.readBitShort() // arrowhead type (R13-14) / unknown short
         if r13_14Only {
-            _ = r.readBitDouble() // dimasz
+            data.dimasz = r.readBitDouble()
             _ = r.readBit(); _ = r.readBit()
             _ = r.readBitShort()
             _ = r.readBitShort() // byblock color

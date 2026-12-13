@@ -24,9 +24,11 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Tapered polyline segments and arrowheads** - polyline segments whose start and end widths differ (such as arrowheads tapering to zero width) now render as filled triangles and trapezoids instead of uniform-width bars.
 - **Selection Cycling Enter key** - pressing Enter while the overlapping-objects popup is open now selects the highlighted item and closes the picker instead of repeating the previous command.
 - **Hidden dimension definition points** - AutoCAD's internal associative `POINT` markers on layer `Defpoints` inside anonymous `*D` dimension blocks are no longer rendered as visible dots or listed as selectable entities in the Block Editor (across both DXF and native DWG import), while standalone user `POINT` entities and dimension grips remain intact.
+- **Leader arrowheads inside blocks and `DIMCLRD` colors** - `LEADER` entities nested inside blocks now use their `DIMSTYLE` and per-entity `DSTYLE` overrides (`DIMASZ`, `DIMSCALE`, `DIMLDRBLK`, and `DIMCLRD`) instead of falling back to an oversized default arrowhead and layer color; `DIMCLRD` line/arrowhead colors also apply to Model-Space leaders, and native DWG import now preserves block-owned leaders and `DIMASZ`.
 
 ### Maintenance
 - **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.
+- **SDL3 3.4.22** - bumped the SDL3 dependency from `3.4.18` to `3.4.22` across GitHub Actions workflows (Windows, macOS, Linux), Snap packaging, and dev setup scripts.
 
 ## November 2026
 

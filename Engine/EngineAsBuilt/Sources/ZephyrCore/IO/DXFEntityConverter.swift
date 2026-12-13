@@ -2425,7 +2425,7 @@ public enum DXFEntityConverter {
         if ld.arrow != 0 {
             let v0 = pts[0]; let v1 = pts[1]
             let dir = (v1 - v0).normalized; let len = min(arrowSize, v0.distance(to: v1) * 0.5)
-            let perp = Vector3(x: -dir.y, y: dir.x, z: 0); let wing = len * 0.25
+            let perp = Vector3(x: -dir.y, y: dir.x, z: 0); let wing = len * 0.1875
             let tip = v0 + dir * len
             prims.append(.fillPolygon(points: [v0, tip + perp * wing, tip - perp * wing], color: color))
             prims.append(.line(start: tip, end: v1, color: color))
