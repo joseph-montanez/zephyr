@@ -2210,7 +2210,7 @@ public final class TabManager {
         guard paperWidth > 1e-9, paperHeight > 1e-9, viewHeight > 1e-9 else { return nil }
         guard let modelView = tab.drawingViews.first(where: { $0.kind == .model }) else { return nil }
         var viewports = sheetViewports(for: view.document)
-        let nextID = (viewports.map(\.id).max() ?? 1) + 1
+        let nextID = max(1, viewports.map(\.id).max() ?? 1) + 1
         // Viewport frames live on a reserved non-plotting layer
         // (AutoCAD `Defpoints` convention) so the frame never prints.
         let frameLayerName = ensureViewportFrameLayer(in: view.document)

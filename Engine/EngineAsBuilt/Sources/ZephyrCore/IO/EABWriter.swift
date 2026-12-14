@@ -1488,7 +1488,8 @@ public enum EABWriter {
             w.writeFloat64(def.twistAngle)
             w.writeString(def.layerName)
             w.writeString(def.stableID)
-            w.writeUInt8(def.isLocked ? 1 : 0)
+            let flags: UInt8 = (def.isLocked ? 1 : 0) | (def.hasNonRectangularClip ? 2 : 0)
+            w.writeUInt8(flags)
         }
         return w.build()
     }

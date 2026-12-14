@@ -389,6 +389,8 @@ public enum DXFImporter {
         /// AutoCAD "Display Locked": pan/zoom inside this viewport is
         /// disabled; wheel input instead zooms the sheet.
         public let isLocked: Bool
+        /// True when DXF group 340 (clip entity) or 90 bit 0x10000 is set.
+        public let hasNonRectangularClip: Bool
 
         init(
             paperCenterX: Double, paperCenterY: Double,
@@ -399,7 +401,8 @@ public enum DXFImporter {
             viewHeight: Double, twistAngle: Double,
             layerName: String,
             stableID: String = UUID().uuidString,
-            isLocked: Bool = false
+            isLocked: Bool = false,
+            hasNonRectangularClip: Bool = false
         ) {
             self.paperCenterX = paperCenterX
             self.paperCenterY = paperCenterY
@@ -416,15 +419,17 @@ public enum DXFImporter {
             self.layerName = layerName
             self.stableID = stableID
             self.isLocked = isLocked
+            self.hasNonRectangularClip = hasNonRectangularClip
         }
 
-        init(_ source: DXFViewportEntity) {
+        init(_ source: DXFViewportEntity, normalizedID: Int? = nil) {
+            let resolvedID = normalizedID ?? source.vpID
             paperCenterX = source.basePoint.x
             paperCenterY = source.basePoint.y
             paperWidth = source.psWidth
             paperHeight = source.psHeight
             status = source.vpStatus
-            id = source.vpID
+            id = resolvedID
             viewCenterX = source.centerPX
             viewCenterY = source.centerPY
             viewTargetX = source.viewTarget.x
@@ -433,9 +438,11 @@ public enum DXFImporter {
             twistAngle = source.twistAngle * .pi / 180.0
             layerName = source.layer
             stableID = source.stableID.isEmpty
-                ? ViewportIdentity.fallbackKey(viewportNumber: source.vpID)
+                ? ViewportIdentity.fallbackKey(viewportNumber: resolvedID)
                 : source.stableID
             isLocked = source.displayLocked
+            hasNonRectangularClip = source.clipEntityHandle != 0
+                || (source.vpStatusFlags & 0x10000) != 0
         }
 
         var isUsable: Bool {
@@ -516,7 +523,8 @@ public enum DXFImporter {
                 twistAngle: twistAngle ?? self.twistAngle,
                 layerName: layerName ?? self.layerName,
                 stableID: stableID,
-                isLocked: isLocked ?? self.isLocked)
+                isLocked: isLocked ?? self.isLocked,
+                hasNonRectangularClip: hasNonRectangularClip)
         }
 
         func withStatus(_ newStatus: Int) -> SheetViewport {
@@ -538,7 +546,8 @@ public enum DXFImporter {
                 viewHeight: viewHeight, twistAngle: twistAngle,
                 layerName: layerName,
                 stableID: stableID,
-                isLocked: isLocked)
+                isLocked: isLocked,
+                hasNonRectangularClip: hasNonRectangularClip)
         }
 
         func withTwistDegrees(_ degrees: Double) -> SheetViewport {
@@ -595,6 +604,9 @@ public enum DXFImporter {
             result["dxf.viewport.layer"] = .string(layerName)
             result["dxf.viewport.stableID"] = .string(stableID)
             result["dxf.viewport.locked"] = .bool(isLocked)
+            if hasNonRectangularClip {
+                result["dxf.viewport.nonRectClip"] = .bool(true)
+            }
             return result
         }
 
@@ -746,7 +758,8 @@ public enum DXFImporter {
             viewCenterX: vp.viewCenterX + dx, viewCenterY: vp.viewCenterY - dy,
             viewTargetX: vp.viewTargetX, viewTargetY: vp.viewTargetY,
             viewHeight: vp.viewHeight, twistAngle: vp.twistAngle,
-            layerName: vp.layerName, stableID: vp.stableID, isLocked: vp.isLocked)]
+            layerName: vp.layerName, stableID: vp.stableID, isLocked: vp.isLocked,
+            hasNonRectangularClip: vp.hasNonRectangularClip)]
     }
 
     private static func defaultLayoutProjection(
@@ -910,6 +923,8 @@ public enum DXFImporter {
         if case .string(let value)? = xdata["dxf.viewport.stableID"], !value.isEmpty { stableID = value }
         var isLocked = false
         if case .bool(let value)? = xdata["dxf.viewport.locked"] { isLocked = value }
+        var hasNonRectangularClip = false
+        if case .bool(let value)? = xdata["dxf.viewport.nonRectClip"] { hasNonRectangularClip = value }
         return SheetViewport(
             paperCenterX: paperCenterX, paperCenterY: paperCenterY,
             paperWidth: paperWidth, paperHeight: paperHeight,
@@ -920,7 +935,40 @@ public enum DXFImporter {
             twistAngle: twistDegrees * .pi / 180.0,
             layerName: layerName,
             stableID: stableID,
-            isLocked: isLocked)
+            isLocked: isLocked,
+            hasNonRectangularClip: hasNonRectangularClip)
+    }
+
+    /// Normalize floating VIEWPORT entities in a layout so every viewport
+    /// gets a distinct positive ID (>= 2) and unique fallback `stableID`.
+    /// AutoCAD sets group 69 (`vpID`) to `-1` on inactive layouts while
+    /// keeping display-stack order in group 68 (`vpStatus`).
+    static func normalizedFloatingViewports(
+        from entities: [DXFEntity]
+    ) -> [(source: DXFViewportEntity, viewport: SheetViewport)] {
+        let rawFloating = entities.compactMap { $0 as? DXFViewportEntity }.filter {
+            !($0.vpID > 0 ? $0.vpID == 1 : $0.vpStatus == 1)
+        }
+        var usedIDs: Set<Int> = [1]
+        var assignedIDs = Array<Int?>(repeating: nil, count: rawFloating.count)
+        for (i, entity) in rawFloating.enumerated() where entity.vpID > 1 && !usedIDs.contains(entity.vpID) {
+            assignedIDs[i] = entity.vpID
+            usedIDs.insert(entity.vpID)
+        }
+        var nextCandidate = 2
+        for (i, entity) in rawFloating.enumerated() where assignedIDs[i] == nil {
+            if entity.vpStatus > 1 && !usedIDs.contains(entity.vpStatus) {
+                assignedIDs[i] = entity.vpStatus
+                usedIDs.insert(entity.vpStatus)
+            } else {
+                while usedIDs.contains(nextCandidate) { nextCandidate += 1 }
+                assignedIDs[i] = nextCandidate
+                usedIDs.insert(nextCandidate)
+            }
+        }
+        return zip(rawFloating, assignedIDs).map {
+            (source: $0.0, viewport: SheetViewport($0.0, normalizedID: $0.1!))
+        }
     }
 
     /// Recover a sheet's viewport definitions from its projected entities.
@@ -2554,9 +2602,8 @@ public enum DXFImporter {
                 }
 
                 var projectedEntities: [CADEntity] = []
-                let usableViewports = paperSource.compactMap { $0 as? DXFViewportEntity }
-                    .map(SheetViewport.init)
-                    .filter(\.isUsable)
+                let floatingPairs = Self.normalizedFloatingViewports(from: paperSource)
+                let usableFloating = floatingPairs.map(\.viewport).filter(\.isUsable)
                 // The overall paper-space viewport (ID 1) describes the
                 // sheet itself, not a floating model view. Projecting model
                 // space through it overlays a duplicate copy of any sheet
@@ -2568,18 +2615,16 @@ public enum DXFImporter {
                 // gate the repair; effective settings agree on configured
                 // sheets and normalize unconfigured ones to Layout (no fire).
                 let viewports = Self.recenteredLegacyFloatingViewports(
-                    usableViewports.filter { !$0.isSystemViewport },
+                    usableFloating,
                     settings: CADPlotSettings(layout: layout),
                     modelEntities: modelEntities,
                     sheetName: layout.name)
                 // Full definitions (including OFF viewports) persist even
                 // though OFF viewports project no geometry; usable ones keep
                 // the recentered view above.
-                let storedSheetViewports = paperSource
-                    .compactMap { $0 as? DXFViewportEntity }
-                    .map(SheetViewport.init)
-                    .filter { !$0.isSystemViewport }
-                    .map { def in viewports.first(where: { $0.id == def.id }) ?? def }
+                let storedSheetViewports = floatingPairs.map { pair in
+                    viewports.first(where: { $0.id == pair.viewport.id }) ?? pair.viewport
+                }
                 // Phase 3: per-viewport layer deltas from VIEWPORT 331
                 // (frozen layers) and ZEPHYR_VP records (style overrides).
                 // Only projecting (usable, non-system) viewports contribute.
@@ -2600,13 +2645,8 @@ public enum DXFImporter {
                               let id = layerNameToID[trimmed.uppercased()] else { return nil }
                         return ViewportIdentity.layerKey(id)
                     }
-                    for entity in paperSource.compactMap({ $0 as? DXFViewportEntity }) {
-                        guard entity.vpStatus != 0,
-                              entity.psWidth > 1e-9, entity.psHeight > 1e-9, entity.viewHeight > 1e-9,
-                              !(entity.vpID > 0 ? entity.vpID == 1 : entity.vpStatus == 1) else { continue }
-                        let key = entity.stableID.isEmpty
-                            ? ViewportIdentity.fallbackKey(viewportNumber: entity.vpID)
-                            : entity.stableID
+                    for (entity, viewport) in floatingPairs where viewport.isUsable {
+                        let key = viewport.stableID
                         var deltas = map[key] ?? [:]
                         for handle in entity.frozenLayerHandles {
                             guard handle != 0,

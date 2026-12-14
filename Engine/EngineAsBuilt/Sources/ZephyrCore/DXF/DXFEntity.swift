@@ -1434,6 +1434,8 @@ public class DXFMLeaderEntity: DXFEntity {
 public class DXFViewportEntity: DXFPointEntity {
     public var vpStatus: Int          // 68
     public var vpID: Int              // 69
+    public var vpStatusFlags: Int = 0       // 90 (bit 0x10000 = non-rectangular clipping)
+    public var clipEntityHandle: UInt32 = 0 // 340 (clip boundary entity handle)
     public var psWidth: Double        // 40
     public var psHeight: Double       // 41
     public var centerPX: Double       // 12

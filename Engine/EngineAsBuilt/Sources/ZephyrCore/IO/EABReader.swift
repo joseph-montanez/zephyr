@@ -564,7 +564,9 @@ public enum EABReader {
             let twistAngle = r.readFloat64()
             let layerName = r.readString()
             let stableID = r.readString()
-            let isLocked = r.readUInt8() != 0
+            let flags = r.readUInt8()
+            let isLocked = (flags & 1) != 0
+            let hasNonRectangularClip = (flags & 2) != 0
             defs.append(DXFImporter.SheetViewport(
                 paperCenterX: paperCenterX, paperCenterY: paperCenterY,
                 paperWidth: paperWidth, paperHeight: paperHeight,
@@ -572,7 +574,8 @@ public enum EABReader {
                 viewCenterX: viewCenterX, viewCenterY: viewCenterY,
                 viewTargetX: viewTargetX, viewTargetY: viewTargetY,
                 viewHeight: viewHeight, twistAngle: twistAngle,
-                layerName: layerName, stableID: stableID, isLocked: isLocked))
+                layerName: layerName, stableID: stableID, isLocked: isLocked,
+                hasNonRectangularClip: hasNonRectangularClip))
         }
         return defs
     }

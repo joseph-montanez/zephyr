@@ -5899,4 +5899,215 @@ final class DXFImportTests: XCTestCase {
         XCTAssertEqual(cIslandRegions[0].holes.count, 1)
         XCTAssertEqual(cIslandRegions[1].holes.count, 0)
     }
+
+    // MARK: - Inactive layout VIEWPORTs with group 69 = -1
+
+    private func multiViewportMinusOneDXF(includeOffDuplicates: Bool = false) -> String {
+        var rows: [String] = [
+            "0", "SECTION", "2", "TABLES",
+            "0", "TABLE", "2", "LAYER", "70", "3",
+            "0", "LAYER", "5", "31", "2", "0", "70", "0", "62", "7", "6", "Continuous",
+            "0", "LAYER", "5", "32", "2", "FROZEN_A", "70", "0", "62", "1", "6", "Continuous",
+            "0", "LAYER", "5", "33", "2", "FROZEN_B", "70", "0", "62", "3", "6", "Continuous",
+            "0", "ENDTAB",
+            "0", "TABLE", "2", "BLOCK_RECORD", "70", "2",
+            "0", "BLOCK_RECORD", "5", "1", "2", "*MODEL_SPACE",
+            "0", "BLOCK_RECORD", "5", "2", "2", "*Paper_Space",
+            "0", "ENDTAB",
+            "0", "ENDSEC",
+            "0", "SECTION", "2", "BLOCKS",
+            "0", "BLOCK", "5", "10", "2", "*MODEL_SPACE", "70", "0", "10", "0.0", "20", "0.0", "30", "0.0",
+            "0", "ENDBLK",
+            "0", "BLOCK", "5", "20", "2", "*Paper_Space", "70", "0", "10", "0.0", "20", "0.0", "30", "0.0",
+            "0", "ENDBLK",
+            "0", "ENDSEC",
+            "0", "SECTION", "2", "ENTITIES",
+            // Model line inside VP 1 (near (15, 10))
+            "0", "LINE", "5", "B0", "330", "1", "100", "AcDbEntity", "8", "FROZEN_A", "100", "AcDbLine",
+            "10", "12.0", "20", "10.0", "30", "0.0", "11", "18.0", "21", "10.0", "31", "0.0",
+            // Model line inside VP 2 (near (105, 100))
+            "0", "LINE", "5", "B1", "330", "1", "100", "AcDbEntity", "8", "FROZEN_B", "100", "AcDbLine",
+            "10", "102.0", "20", "100.0", "30", "0.0", "11", "108.0", "21", "100.0", "31", "0.0",
+            // System paper-space viewport (68=1, 69=-1)
+            "0", "VIEWPORT", "5", "A0C6", "330", "2", "100", "AcDbEntity", "67", "1", "8", "0",
+            "100", "AcDbViewport",
+            "10", "20.0", "20", "10.0", "30", "0.0", "40", "40.0", "41", "20.0",
+            "68", "1", "69", "-1",
+            "12", "20.0", "22", "10.0", "17", "0.0", "27", "0.0", "37", "0.0",
+            "45", "20.0", "51", "0.0", "90", "32864",
+            // Floating VP 1 (68=2, 69=-1, rectangular, freezes FROZEN_A=32)
+            "0", "VIEWPORT", "5", "A0CA", "330", "2", "100", "AcDbEntity", "67", "1", "8", "0",
+            "100", "AcDbViewport",
+            "10", "10.0", "20", "10.0", "30", "0.0", "40", "10.0", "41", "10.0",
+            "68", "2", "69", "-1",
+            "12", "15.0", "22", "10.0", "17", "0.0", "27", "0.0", "37", "0.0",
+            "45", "10.0", "51", "0.0", "90", "49216", "331", "32",
+            // Floating VP 2 (68=3, 69=-1, non-rectangular clip 90=114752 + 340=A4F1, freezes FROZEN_B=33)
+            "0", "VIEWPORT", "5", "A4FA", "330", "2", "100", "AcDbEntity", "67", "1", "8", "0",
+            "100", "AcDbViewport",
+            "10", "30.0", "20", "10.0", "30", "0.0", "40", "10.0", "41", "10.0",
+            "68", "3", "69", "-1",
+            "12", "105.0", "22", "100.0", "17", "0.0", "27", "0.0", "37", "0.0",
+            "45", "10.0", "51", "0.0", "90", "114752", "331", "33", "340", "A4F1",
+        ]
+        if includeOffDuplicates {
+            rows += [
+                "0", "VIEWPORT", "5", "A500", "330", "2", "100", "AcDbEntity", "67", "1", "8", "0",
+                "100", "AcDbViewport",
+                "10", "5.0", "20", "5.0", "30", "0.0", "40", "4.0", "41", "4.0",
+                "68", "0", "69", "-1",
+                "12", "0.0", "22", "0.0", "17", "0.0", "27", "0.0", "37", "0.0",
+                "45", "4.0", "51", "0.0", "90", "32832",
+                "0", "VIEWPORT", "5", "A501", "330", "2", "100", "AcDbEntity", "67", "1", "8", "0",
+                "100", "AcDbViewport",
+                "10", "15.0", "20", "5.0", "30", "0.0", "40", "4.0", "41", "4.0",
+                "68", "0", "69", "-1",
+                "12", "0.0", "22", "0.0", "17", "0.0", "27", "0.0", "37", "0.0",
+                "45", "4.0", "51", "0.0", "90", "32832",
+            ]
+        }
+        rows += [
+            "0", "ENDSEC",
+            "0", "SECTION", "2", "OBJECTS",
+            "0", "LAYOUT", "5", "50", "330", "0", "100", "AcDbLayout",
+            "1", "Model", "70", "1", "71", "0", "10", "0.0", "20", "0.0", "11", "12.0", "21", "9.0", "330", "1",
+            "0", "LAYOUT", "5", "51", "330", "0", "100", "AcDbLayout",
+            "1", "Assembly", "70", "1", "71", "1", "10", "0.0", "20", "0.0", "11", "12.0", "21", "9.0", "330", "2",
+            "0", "ENDSEC",
+            "0", "EOF",
+        ]
+        return rows.joined(separator: "\n")
+    }
+
+    func testMultiViewportInactiveLayoutWithMinusOneIDsPreservesAllAndClipMetadata() throws {
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vp_minus_one_\(UUID().uuidString).dxf")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        try multiViewportMinusOneDXF().write(to: tmpFile, atomically: true, encoding: .utf8)
+
+        let imported = try DXFImporter.importDXFViews(filePath: tmpFile.path)
+        let view = try XCTUnwrap(imported.views.first(where: { $0.name == "Assembly" }))
+        XCTAssertEqual(view.storedViewportDefinitions.map(\.id), [2, 3])
+        XCTAssertEqual(view.storedViewportDefinitions.map(\.stableID), ["VPID-2", "VPID-3"])
+        XCTAssertFalse(view.storedViewportDefinitions[0].hasNonRectangularClip)
+        XCTAssertTrue(view.storedViewportDefinitions[1].hasNonRectangularClip)
+
+        let frozenAID = try XCTUnwrap(imported.layers.first(where: { $0.name == "FROZEN_A" })?.handle)
+        let frozenBID = try XCTUnwrap(imported.layers.first(where: { $0.name == "FROZEN_B" })?.handle)
+        XCTAssertEqual(view.viewportOverrides["VPID-2"]?[ViewportIdentity.layerKey(frozenAID)]?.frozen, true)
+        XCTAssertNil(view.viewportOverrides["VPID-2"]?[ViewportIdentity.layerKey(frozenBID)])
+        XCTAssertEqual(view.viewportOverrides["VPID-3"]?[ViewportIdentity.layerKey(frozenBID)]?.frozen, true)
+        XCTAssertNil(view.viewportOverrides["VPID-3"]?[ViewportIdentity.layerKey(frozenAID)])
+
+        let vp2Projected = view.entities.filter { $0.xdata["dxf.viewport.id"] == .int(2) }
+        let vp3Projected = view.entities.filter { $0.xdata["dxf.viewport.id"] == .int(3) }
+        XCTAssertEqual(vp2Projected.count, 1)
+        XCTAssertEqual(vp3Projected.count, 1)
+        XCTAssertNil(vp2Projected[0].xdata["dxf.viewport.nonRectClip"])
+        XCTAssertEqual(vp3Projected[0].xdata["dxf.viewport.nonRectClip"], .bool(true))
+    }
+
+    @MainActor
+    func testTabManagerSwitchToViewPreservesMultiViewportMinusOneIDsAndEditsIndependently() throws {
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vp_minus_one_tab_\(UUID().uuidString).dxf")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        try multiViewportMinusOneDXF().write(to: tmpFile, atomically: true, encoding: .utf8)
+
+        let imported = try DXFImporter.importDXFViews(filePath: tmpFile.path)
+        let views = DrawingViewFactory.makeDrawingViews(from: imported, sourceFileName: tmpFile.lastPathComponent)
+        let modelDoc = try XCTUnwrap(views.first(where: { $0.kind == .model })?.document)
+        let manager = TabManager()
+        manager.addTab(DocumentTab(document: modelDoc, displayName: "MinusOne", drawingViews: views))
+        let sheetIdx = try XCTUnwrap(views.firstIndex(where: { $0.name == "Assembly" }))
+        XCTAssertTrue(manager.switchToView(at: sheetIdx))
+
+        let sheetDoc = views[sheetIdx].document
+        let vp2AfterSwitch = sheetDoc.entitiesView.filter { $0.xdata["dxf.viewport.id"] == .int(2) }
+        let vp3AfterSwitch = sheetDoc.entitiesView.filter { $0.xdata["dxf.viewport.id"] == .int(3) }
+        XCTAssertEqual(vp2AfterSwitch.count, 1)
+        XCTAssertEqual(vp3AfterSwitch.count, 1)
+
+        let scale2Before = try XCTUnwrap(manager.activeSheetViewports().first(where: { $0.id == 2 })?.scale)
+        XCTAssertTrue(manager.updateActiveSheetViewport(id: 3, scale: 0.5))
+        let vp2AfterEdit = try XCTUnwrap(manager.activeSheetViewports().first(where: { $0.id == 2 }))
+        let vp3AfterEdit = try XCTUnwrap(manager.activeSheetViewports().first(where: { $0.id == 3 }))
+        XCTAssertEqual(vp2AfterEdit.scale, scale2Before, accuracy: 1e-9)
+        XCTAssertEqual(vp3AfterEdit.scale, 0.5, accuracy: 1e-9)
+
+        let createdID = try XCTUnwrap(manager.createSheetViewport(
+            paperX1: 1, paperY1: 1, paperX2: 5, paperY2: 5))
+        XCTAssertEqual(createdID, 4)
+    }
+
+    func testMultipleOffViewportsWithMinusOneIDAndZeroStatusReceiveDistinctIDs() throws {
+        let tmpFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vp_off_dups_\(UUID().uuidString).dxf")
+        defer { try? FileManager.default.removeItem(at: tmpFile) }
+        try multiViewportMinusOneDXF(includeOffDuplicates: true)
+            .write(to: tmpFile, atomically: true, encoding: .utf8)
+
+        let imported = try DXFImporter.importDXFViews(filePath: tmpFile.path)
+        let view = try XCTUnwrap(imported.views.first(where: { $0.name == "Assembly" }))
+        let ids = view.storedViewportDefinitions.map(\.id)
+        let stableIDs = view.storedViewportDefinitions.map(\.stableID)
+        XCTAssertEqual(ids.count, 4)
+        XCTAssertEqual(Set(ids).count, 4)
+        XCTAssertTrue(ids.allSatisfy { $0 >= 2 })
+        XCTAssertEqual(Set(stableIDs).count, 4)
+    }
+
+    func testEABRoundtripPreservesNonRectangularClipAndKeepsRectangularBytesUnchanged() throws {
+        let rectLocked = DXFImporter.SheetViewport(
+            paperCenterX: 10, paperCenterY: 10, paperWidth: 20, paperHeight: 10,
+            status: 2, id: 2, viewCenterX: 0, viewCenterY: 0,
+            viewTargetX: 0, viewTargetY: 0, viewHeight: 10, twistAngle: 0,
+            layerName: "VIEWPORT", stableID: "VPID-2",
+            isLocked: true, hasNonRectangularClip: false)
+        let docRect = CADDocument()
+        docRect.storedViewportDefinitions = [rectLocked]
+        let rectURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eab_vp_rect_\(UUID().uuidString).eab")
+        defer { try? FileManager.default.removeItem(at: rectURL) }
+        try EABWriter.write(
+            views: [DrawingView(name: "Layout1", kind: .sheet, document: docRect)],
+            to: rectURL)
+        let rectData = try Data(contentsOf: rectURL)
+        let rectViews = try EABReader.readViews(from: rectData)
+        let rectRead = try XCTUnwrap(rectViews.first?.document.storedViewportDefinitions)
+        XCTAssertEqual(rectRead.count, 1)
+        XCTAssertTrue(rectRead[0].isLocked)
+        XCTAssertFalse(rectRead[0].hasNonRectangularClip)
+
+        let nonRect = DXFImporter.SheetViewport(
+            paperCenterX: 30, paperCenterY: 10, paperWidth: 10, paperHeight: 10,
+            status: 3, id: 3, viewCenterX: 50, viewCenterY: 50,
+            viewTargetX: 0, viewTargetY: 0, viewHeight: 20, twistAngle: 0,
+            layerName: "VIEWPORT", stableID: "VPID-3",
+            isLocked: false, hasNonRectangularClip: true)
+        let bothFlags = DXFImporter.SheetViewport(
+            paperCenterX: 40, paperCenterY: 10, paperWidth: 10, paperHeight: 10,
+            status: 4, id: 4, viewCenterX: 60, viewCenterY: 60,
+            viewTargetX: 0, viewTargetY: 0, viewHeight: 20, twistAngle: 0,
+            layerName: "VIEWPORT", stableID: "VPID-4",
+            isLocked: true, hasNonRectangularClip: true)
+        let docClip = CADDocument()
+        docClip.storedViewportDefinitions = [rectLocked, nonRect, bothFlags]
+        let clipURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eab_vp_clip_\(UUID().uuidString).eab")
+        defer { try? FileManager.default.removeItem(at: clipURL) }
+        try EABWriter.write(
+            views: [DrawingView(name: "Layout1", kind: .sheet, document: docClip)],
+            to: clipURL)
+        let clipData = try Data(contentsOf: clipURL)
+        let clipViews = try EABReader.readViews(from: clipData)
+        let clipRead = try XCTUnwrap(clipViews.first?.document.storedViewportDefinitions)
+        XCTAssertEqual(clipRead.count, 3)
+        XCTAssertTrue(clipRead[0].isLocked)
+        XCTAssertFalse(clipRead[0].hasNonRectangularClip)
+        XCTAssertFalse(clipRead[1].isLocked)
+        XCTAssertTrue(clipRead[1].hasNonRectangularClip)
+        XCTAssertTrue(clipRead[2].isLocked)
+        XCTAssertTrue(clipRead[2].hasNonRectangularClip)
+    }
 }

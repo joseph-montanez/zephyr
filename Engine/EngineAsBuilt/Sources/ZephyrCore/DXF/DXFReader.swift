@@ -2216,7 +2216,9 @@ extension DXFReader {
             case 51: e.twistAngle = d(v)
             case 68: e.vpStatus = i(v)
             case 69: e.vpID = i(v)
+            case 90: e.vpStatusFlags = i(v)
             case 331: e.frozenLayerHandles.append(parseHandle(v))
+            case 340: e.clipEntityHandle = parseHandle(v)
             case 1001:
                 activeVPXData = decode(v).trimmingCharacters(in: .whitespacesAndNewlines)
             case 1000:
