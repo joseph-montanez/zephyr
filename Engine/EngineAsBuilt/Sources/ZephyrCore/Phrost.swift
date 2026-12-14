@@ -335,6 +335,7 @@ public final class RenderPrimitive: @unchecked Sendable {
     public var segmentLineWeights: [Double] = []
     public var isHatchLine: Bool = false
     public var hatchSpacing: Double = 0.0
+    public var isDimensionDefpoint: Bool = false
     public var gradientData: GradientData?
     /// Uses the live CAD viewport clear color verbatim. Background masks must
     /// bypass display-palette contrast adjustment or they become visible.
@@ -459,6 +460,7 @@ public final class RenderPrimitive: @unchecked Sendable {
             gradientData: gradientData,
             pointStyle: pointStyle,
             pointSize: pointSize,
+            isDimensionDefpoint: isDimensionDefpoint,
             sortZ: z
         )
     }

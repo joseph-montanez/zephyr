@@ -137,6 +137,8 @@ enum PDFPrimitives {
         var tables: [(Int, CADPrimitive)] = []
         for (index, prim) in geometry.enumerated() {
             guard CADPrimitiveVisibility.isVisible(
+                style: primStyles[index], layersByName: layersByName),
+                  CADPrimitiveVisibility.isPlottable(
                 style: primStyles[index], layersByName: layersByName) else { continue }
             switch prim {
             case .fillPolygon, .fillComplexPolygon, .gradient, .hatch, .hatchPath, .fillRect, .image:

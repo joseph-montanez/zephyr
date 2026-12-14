@@ -102,6 +102,7 @@ import SwiftSDL
         let gradientData: RenderPrimitive.GradientData?
         let usesViewportBackground: Bool
         let isTrueColor: Bool
+        let isDimensionDefpoint: Bool
 
         init(
             type: PrimitiveType,
@@ -117,7 +118,8 @@ import SwiftSDL
             hatchSpacing: Double = 0.0,
             gradientData: RenderPrimitive.GradientData? = nil,
             usesViewportBackground: Bool = false,
-            isTrueColor: Bool = false
+            isTrueColor: Bool = false,
+            isDimensionDefpoint: Bool = false
         ) {
             self.type = type
             self.points = points
@@ -133,6 +135,7 @@ import SwiftSDL
             self.gradientData = gradientData
             self.usesViewportBackground = usesViewportBackground
             self.isTrueColor = isTrueColor || gradientData != nil
+            self.isDimensionDefpoint = isDimensionDefpoint
         }
 
         /// Create RenderPrimitive from spec and add to GeometryManager. Returns the new ID.
@@ -203,6 +206,7 @@ import SwiftSDL
                 prim.hatchSpacing = hatchSpacing
                 prim.usesViewportBackgroundColor = usesViewportBackground
                 prim.isTrueColor = isTrueColor
+                prim.isDimensionDefpoint = isDimensionDefpoint
             }
             return id
         }
@@ -361,7 +365,8 @@ public enum CADPrimitiveGenerator {
         textMirrorY: Bool = false,
         textVertical: Bool = false,
         textLineSpacing: Double = 1.0,
-        splineDecompositionCache: SplineDecompositionCache? = nil
+        splineDecompositionCache: SplineDecompositionCache? = nil,
+        isDimensionDefpoint: Bool = false
     ) -> [PrimitiveSpec] {
         var discarded = CurveTessellationDiagnostics()
         return computePrimitiveSpecs(
@@ -385,7 +390,8 @@ public enum CADPrimitiveGenerator {
             textMirrorY: textMirrorY,
             textVertical: textVertical,
             textLineSpacing: textLineSpacing,
-            splineDecompositionCache: splineDecompositionCache)
+            splineDecompositionCache: splineDecompositionCache,
+            isDimensionDefpoint: isDimensionDefpoint)
     }
 
     static func computePrimitiveSpecs(
@@ -412,7 +418,8 @@ public enum CADPrimitiveGenerator {
         textMirrorY: Bool = false,
         textVertical: Bool = false,
         textLineSpacing: Double = 1.0,
-        splineDecompositionCache: SplineDecompositionCache? = nil
+        splineDecompositionCache: SplineDecompositionCache? = nil,
+        isDimensionDefpoint: Bool = false
     ) -> [PrimitiveSpec] {
         // Extract primitive color override if present
         let primColor: ColorRGBA?
@@ -701,7 +708,8 @@ public enum CADPrimitiveGenerator {
                     type: .point,
                     points: [renderPoint(wp)],
                     rects: [], corners: [], z: z, color: finalColor,
-                    isTrueColor: effectiveIsTrueColor))
+                    isTrueColor: effectiveIsTrueColor,
+                    isDimensionDefpoint: isDimensionDefpoint))
 
         case .line(let start, let end, _):
             let ws = transform.transformPoint(start)

@@ -188,7 +188,9 @@ public enum CADRenderClipper {
             isHatchLine: spec.isHatchLine,
             hatchSpacing: spec.hatchSpacing,
             gradientData: spec.gradientData,
-            usesViewportBackground: spec.usesViewportBackground)
+            usesViewportBackground: spec.usesViewportBackground,
+            isTrueColor: spec.isTrueColor,
+            isDimensionDefpoint: spec.isDimensionDefpoint)
     }
 
     private static func sourceTriangles(_ spec: PrimitiveSpec) -> [[SDL_FPoint]] {

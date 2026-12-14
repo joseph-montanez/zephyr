@@ -409,6 +409,8 @@ final class DWGDocumentBuilderTests: XCTestCase {
         XCTAssertEqual(decoded.definition.y, 5.0, accuracy: 1e-6)
     }
 
+    /// Verify detection of dimension-block `Defpoints` `POINT` entities so
+    /// DWG import tags them with `dxf.dimensionDefpoint` rather than dropping them.
     func testDWGDimensionDefpointsPointFilter() {
         let dimBlocks: Set<UInt64> = [0x100]
         let defpointsLayers: Set<UInt64> = [0x200]

@@ -64,6 +64,7 @@ public struct TessInput: Sendable {
     /// < 0 → -PDSIZE percent of region height.
     public let pointStyle: Int
     public let pointSize: Double
+    public let isDimensionDefpoint: Bool
     /// Draw-order sort key (primitive z). The gather emits inputs in render
     /// order, but merged streams (vectors + images) are stably re-sorted by
     /// this key so textured quads interleave with vectors correctly.
@@ -94,6 +95,7 @@ public struct TessInput: Sendable {
         gradientData: RenderPrimitive.GradientData? = nil,
         pointStyle: Int = 0,
         pointSize: Double = 0,
+        isDimensionDefpoint: Bool = false,
         sortZ: Double = 0,
         imageName: String? = nil,
         glyphs: [GlyphQuad] = []
@@ -112,6 +114,7 @@ public struct TessInput: Sendable {
         self.gradientData = gradientData
         self.pointStyle = pointStyle
         self.pointSize = pointSize
+        self.isDimensionDefpoint = isDimensionDefpoint
         self.sortZ = sortZ
         self.imageName = imageName
         self.glyphs = glyphs
@@ -963,6 +966,29 @@ public final class CADVertexBufferBuilder {
             } else {
                 switch input.type {
                 case .point, .points:
+                if input.isDimensionDefpoint {
+                    // AutoCAD displays dimension Defpoints markers as tiny dots
+                    // on screen regardless of PDMODE / PDSIZE (even PDMODE == 1
+                    // or PDMODE == 35). Use 1 logical pixel (min 1.5 physical px
+                    // so sub-pixel centers never drop out).
+                    let dotPixels: Float = max(1.5, safeDisplayScale)
+                    let halfW: Float = (dotPixels * 0.5) / safePixelZoom
+                    for p in input.points {
+                        let x0 = p.x - halfW
+                        let x1 = p.x + halfW
+                        let y0 = p.y - halfW
+                        let y1 = p.y + halfW
+
+                        vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                        vertices.append(CADVertex(x: x1, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                        vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+
+                        vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                        vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                        vertices.append(CADVertex(x: x0, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                    }
+                    break
+                }
                 let base = input.pointStyle % 32
                 if input.pointStyle == 1 {
                     break  // PDMODE 1 = none: emit nothing.

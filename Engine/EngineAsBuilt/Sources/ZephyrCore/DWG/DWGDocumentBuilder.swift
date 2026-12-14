@@ -246,6 +246,8 @@ public enum DWGDocumentBuilder {
         var modelEntities: [CADEntity] = []
         var paperEntities: [CADEntity] = []
         var blockPrims: [UInt64: [CADPrimitive]] = [:]
+        var blockPrimStyles: [UInt64: [Int: CADPrimitiveStyle]] = [:]
+        var blockPrimXData: [UInt64: [Int: [String: XDataValue]]] = [:]
         var blockUUIDByHandle: [UInt64: UUID] = [:]
         for header in blockHeaders { blockUUIDByHandle[header.handle] = UUID() }
 
@@ -253,6 +255,7 @@ public enum DWGDocumentBuilder {
             _ prims: [CADPrimitive],
             common: DWGEntityCommon,
             polylineWidth: Double? = nil,
+            isDimensionDefpoint: Bool = false,
             makeEntity: (UUID, [CADPrimitive]) -> CADEntity
         ) {
             let layerID = layerUUIDByHandle[common.layerHandle] ?? layer0.handle
@@ -278,7 +281,23 @@ public enum DWGDocumentBuilder {
                     modelEntities.append(entity)
                 }
             } else {
+                let startIndex = blockPrims[owner, default: []].count
                 blockPrims[owner, default: []].append(contentsOf: colored)
+                if isDimensionDefpoint {
+                    let defpointsLayerName = layerDataByHandle[common.layerHandle]?.name ?? "Defpoints"
+                    let isByBlock: Bool = {
+                        if case .byBlock = common.color { return true }
+                        return false
+                    }()
+                    for offset in 0..<colored.count {
+                        blockPrimStyles[owner, default: [:]][startIndex + offset] = CADPrimitiveStyle(
+                            layerName: defpointsLayerName,
+                            isColorByBlock: isByBlock)
+                        blockPrimXData[owner, default: [:]][startIndex + offset] = [
+                            "dxf.dimensionDefpoint": .int(1)
+                        ]
+                    }
+                }
             }
         }
 
@@ -305,16 +324,19 @@ public enum DWGDocumentBuilder {
                 if case .point = $0 { return true }
                 return false
             }
-            if Self.isDimensionDefpointsPoint(
+            let isDimDefpoint = Self.isDimensionDefpointsPoint(
                 isPointBody: isPointBody,
                 entityMode: entity.common.entityMode,
                 ownerHandle: entity.common.ownerHandle,
                 layerHandle: entity.common.layerHandle,
                 dimensionBlockHandles: dimensionBlockHandles,
-                defpointsLayerHandles: defpointsLayerHandles) {
-                continue
-            }
-            place(prims, common: entity.common, polylineWidth: entity.body.polylineWidth) { layerID, colored in
+                defpointsLayerHandles: defpointsLayerHandles)
+            place(
+                prims,
+                common: entity.common,
+                polylineWidth: entity.body.polylineWidth,
+                isDimensionDefpoint: isDimDefpoint
+            ) { layerID, colored in
                 CADEntity(layerID: layerID, localGeometry: colored)
             }
         }
@@ -371,7 +393,10 @@ public enum DWGDocumentBuilder {
             let geometry = (blockPrims[header.handle] ?? []).map { translatePrim($0, byNegating: base) }
             blocks.append(CADBlock(
                 handle: blockUUIDByHandle[header.handle] ?? UUID(),
-                name: name, geometry: geometry))
+                name: name,
+                geometry: geometry,
+                primitiveStyles: blockPrimStyles[header.handle] ?? [:],
+                primitiveXData: blockPrimXData[header.handle] ?? [:]))
         }
 
         for insert in inserts {
@@ -419,7 +444,14 @@ public enum DWGDocumentBuilder {
                     let recolored = recolor(prim, entityColor: dimension.common.color, layerColor: layerColor)
                     return translatePrim(recolored, byNegating: Vector3(x: -netShift.x, y: -netShift.y, z: -netShift.z))
                 }
+                let baseIndex = blocks[ownerIndex].geometry.count
                 blocks[ownerIndex].geometry.append(contentsOf: shifted)
+                for (idx, style) in dimBlock.primitiveStyles {
+                    blocks[ownerIndex].primitiveStyles[baseIndex + idx] = style
+                }
+                for (idx, xd) in dimBlock.primitiveXData {
+                    blocks[ownerIndex].primitiveXData[baseIndex + idx] = xd
+                }
                 blocks[ownerIndex].updateBoundingBox()
                 continue
             }

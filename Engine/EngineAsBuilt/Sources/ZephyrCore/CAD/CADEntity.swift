@@ -900,6 +900,16 @@ public enum CADPrimitiveVisibility {
               let layer = layersByName[name] else { return true }
         return LayerAccess.isDrawn(layer)
     }
+
+    /// Plottability for one styled primitive: reserved `DEFPOINTS` never
+    /// plots even when absent from `layersByName`; other layers honor
+    /// `LayerAccess.isPlottable` with unknown layers defaulting to plottable.
+    public static func isPlottable(style: CADPrimitiveStyle?, layersByName: [String: Layer]) -> Bool {
+        guard let name = style?.effectiveLayerUppercased else { return true }
+        if LayerAccess.isDefpointsLayerName(name) { return false }
+        guard let layer = layersByName[name] else { return true }
+        return LayerAccess.isPlottable(layer)
+    }
 }
 
 // =========================================================================

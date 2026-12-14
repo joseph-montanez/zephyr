@@ -555,7 +555,8 @@ public final class CADRendererBridge {
                 curveTessellation: planContext,
                 diagnostics: &diagnostics,
                 isTrueColor: item.isTrueColor,
-                splineDecompositionCache: cache)
+                splineDecompositionCache: cache,
+                isDimensionDefpoint: item.isDimensionDefpoint)
             specs.append(contentsOf: generated)
         }
         if let clipWorld = plan.clipPolygonWorld, clipWorld.count >= 3 {
@@ -653,9 +654,42 @@ public final class CADRendererBridge {
         let textObliqueAngle: Double
         let opacityMultiplier: Double
         let isTrueColor: Bool
+        let isDimensionDefpoint: Bool
         let brush: PenStrokeBrushSettings?
         let stabilization: PenStrokeStabilizationSettings?
         let z: Double
+
+        init(
+            primitive: CADPrimitive,
+            color: (UInt8, UInt8, UInt8, UInt8),
+            lineType: String,
+            lineWeight: Double,
+            lineTypeScale: Double,
+            geomWidth: Double,
+            textWidthFactor: Double,
+            textObliqueAngle: Double,
+            opacityMultiplier: Double,
+            isTrueColor: Bool,
+            isDimensionDefpoint: Bool = false,
+            brush: PenStrokeBrushSettings?,
+            stabilization: PenStrokeStabilizationSettings?,
+            z: Double
+        ) {
+            self.primitive = primitive
+            self.color = color
+            self.lineType = lineType
+            self.lineWeight = lineWeight
+            self.lineTypeScale = lineTypeScale
+            self.geomWidth = geomWidth
+            self.textWidthFactor = textWidthFactor
+            self.textObliqueAngle = textObliqueAngle
+            self.opacityMultiplier = opacityMultiplier
+            self.isTrueColor = isTrueColor
+            self.isDimensionDefpoint = isDimensionDefpoint
+            self.brush = brush
+            self.stabilization = stabilization
+            self.z = z
+        }
     }
 
     struct CurveLODEntityPlan: Sendable {
@@ -1952,6 +1986,15 @@ public final class CADRendererBridge {
                                     }
                                 }
 
+                                let isDimensionDefpoint: Bool
+                                if case .point = primitiveForRender,
+                                   case .int(let flag) = primitiveXData["dxf.dimensionDefpoint"],
+                                   flag != 0 {
+                                    isDimensionDefpoint = true
+                                } else {
+                                    isDimensionDefpoint = false
+                                }
+
                                 if curveBudgetContext != nil,
                                    CADPrimitiveGenerator.isCurveBearing(primitiveForRender) {
                                     lodHasCurve = true
@@ -1969,6 +2012,7 @@ public final class CADRendererBridge {
                                         textObliqueAngle: primitiveTextObliqueAngle,
                                         opacityMultiplier: drawStyle.opacityMultiplier,
                                         isTrueColor: drawStyle.isTrueColor,
+                                        isDimensionDefpoint: isDimensionDefpoint,
                                         brush: v.penStrokeBrushSettings,
                                         stabilization: v.penStrokeStabilizationSettings,
                                         z: primZ))
@@ -2000,7 +2044,8 @@ public final class CADRendererBridge {
                                     textMirrorY: primitiveMirrorY,
                                     textVertical: primitiveVertical,
                                     textLineSpacing: primitiveLineSpacing,
-                                    splineDecompositionCache: splineDecompositionCache)
+                                    splineDecompositionCache: splineDecompositionCache,
+                                    isDimensionDefpoint: isDimensionDefpoint)
                                 if s.count > 10000 {
                                     let typeStr: String
                                     switch primitive {

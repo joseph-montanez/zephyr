@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import SwiftSDL
 @testable import ZephyrCore
 
 /// Stale anonymous dimension content nested in block definitions
@@ -502,13 +503,15 @@ final class NestedStaleDimensionTests: XCTestCase {
         }
     }
 
-    func testAnonymousDimensionBlockSkipsDefpointsPointsButKeepsRegularPoints() throws {
-        func pointEntity(layer: String, x: Double, y: Double) -> String {
+    func testAnonymousDimensionBlockPreservesAndTagsDefpointsPoints() throws {
+        func pointEntity(layer: String, x: Double, y: Double, color: Int = 256) -> String {
             """
               0
             POINT
               8
             \(layer)
+             62
+            \(color)
              10
             \(x)
              20
@@ -520,9 +523,9 @@ final class NestedStaleDimensionTests: XCTestCase {
 
         let dimContent = [
             line(0.0, 2.0, 4.0, 2.0),
-            pointEntity(layer: "Defpoints", x: 0.0, y: 0.0),
-            pointEntity(layer: "Defpoints", x: 4.0, y: 0.0),
-            pointEntity(layer: "Defpoints", x: 4.0, y: 2.0),
+            pointEntity(layer: "Defpoints", x: 0.0, y: 0.0, color: 0),
+            pointEntity(layer: "Defpoints", x: 4.0, y: 0.0, color: 0),
+            pointEntity(layer: "Defpoints", x: 4.0, y: 2.0, color: 0),
         ].joined(separator: "\n")
 
         let parentEntities = [
@@ -569,27 +572,285 @@ final class NestedStaleDimensionTests: XCTestCase {
         let doc = try importDXFString(dxf)
 
         let dimBlock = try XCTUnwrap(doc.allBlocks.first { $0.name == "*D1254" })
-        let dimPoints = dimBlock.geometry.filter {
-            if case .point = $0 { return true }
+        let dimPointIndices = dimBlock.geometry.indices.filter {
+            if case .point = dimBlock.geometry[$0] { return true }
             return false
         }
-        XCTAssertEqual(dimPoints.count, 0, "AutoCAD Defpoints POINTs inside *D blocks must not render")
+        XCTAssertEqual(dimPointIndices.count, 3, "AutoCAD Defpoints POINTs inside *D blocks must be preserved")
+        for idx in dimPointIndices {
+            XCTAssertEqual(dimBlock.primitiveStyles[idx]?.layerName, "Defpoints")
+            XCTAssertEqual(dimBlock.primitiveStyles[idx]?.isColorByBlock, true)
+            XCTAssertEqual(dimBlock.primitiveXData[idx]?["dxf.dimensionDefpoint"], .int(1))
+        }
 
         let parent = try XCTUnwrap(doc.allBlocks.first { $0.name == "ZPATA_DEFPOINTS" })
-        let parentPoints = parent.geometry.compactMap { prim -> Vector3? in
-            if case .point(let pos, _) = prim { return pos }
+        let parentPoints = parent.geometry.enumerated().compactMap { idx, prim -> (Int, Vector3)? in
+            if case .point(let pos, _) = prim { return (idx, pos) }
             return nil
         }
-        XCTAssertEqual(parentPoints.count, 1)
-        XCTAssertEqual(parentPoints[0].x, 1.0, accuracy: 1e-6)
-        XCTAssertEqual(parentPoints[0].y, -1.0, accuracy: 1e-6)
+        let regularParentPoints = parentPoints.filter {
+            parent.primitiveXData[$0.0]?["dxf.dimensionDefpoint"] == nil
+        }
+        XCTAssertEqual(regularParentPoints.count, 1)
+        XCTAssertEqual(regularParentPoints[0].1.x, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(regularParentPoints[0].1.y, -1.0, accuracy: 1e-6)
 
-        let modelPoints = doc.allEntities.flatMap { $0.localGeometry ?? [] }.compactMap { prim -> Vector3? in
-            if case .point(let pos, _) = prim { return pos }
-            return nil
+        let modelEntitiesWithPoints = doc.allEntities.filter { ent in
+            (ent.localGeometry ?? []).contains {
+                if case .point = $0 { return true }
+                return false
+            }
         }
-        XCTAssertEqual(modelPoints.count, 1)
-        XCTAssertEqual(modelPoints[0].x, 10.0, accuracy: 1e-6)
-        XCTAssertEqual(modelPoints[0].y, -5.0, accuracy: 1e-6)
+        XCTAssertEqual(modelEntitiesWithPoints.count, 1)
+        XCTAssertNil(modelEntitiesWithPoints[0].xdata["dxf.dimensionDefpoint"])
+        if case .point(let pos, _) = modelEntitiesWithPoints[0].localGeometry?.first {
+            XCTAssertEqual(pos.x, 10.0, accuracy: 1e-6)
+            XCTAssertEqual(pos.y, -5.0, accuracy: 1e-6)
+        } else {
+            XCTFail("Expected standalone model point")
+        }
+    }
+
+    func testDimensionDefpointsPreservedAcrossPDMode1And35() throws {
+        func headerWithPDMode(_ pdmode: Int) -> String {
+            """
+            0
+            SECTION
+              2
+            HEADER
+              9
+            $ACADVER
+              1
+            AC1024
+              9
+            $PDMODE
+             70
+            \(pdmode)
+              0
+            ENDSEC
+              0
+            SECTION
+              2
+            TABLES
+              0
+            TABLE
+              2
+            LAYER
+             70
+                 1
+              0
+            LAYER
+              2
+            0
+             70
+                 0
+             62
+                 7
+              6
+            CONTINUOUS
+              0
+            ENDTAB
+              0
+            ENDSEC
+            """
+        }
+
+        func pointEntity(layer: String, x: Double, y: Double) -> String {
+            """
+              0
+            POINT
+              8
+            \(layer)
+              10
+            \(x)
+              20
+            \(y)
+              30
+            0.0
+            """
+        }
+
+        let dimContent = [
+            line(0.0, 2.0, 4.0, 2.0),
+            pointEntity(layer: "Defpoints", x: 0.0, y: 0.0),
+            pointEntity(layer: "Defpoints", x: 4.0, y: 0.0),
+        ].joined(separator: "\n")
+
+        for pdmode in [1, 35] {
+            let dxf = """
+            \(headerWithPDMode(pdmode))
+              0
+            SECTION
+              2
+            BLOCKS
+            \(block(name: "*D10", entities: dimContent))
+              0
+            ENDSEC
+              0
+            SECTION
+              2
+            ENTITIES
+            \(dimension(
+                name: "*D10",
+                defX: 4.0, defY: 2.0,
+                p13x: 0.0, p13y: 0.0, p14x: 4.0, p14y: 0.0,
+                textX: 2.0, textY: 2.0))
+            \(pointEntity(layer: "0", x: 5.0, y: 5.0))
+              0
+            ENDSEC
+              0
+            EOF
+            """
+            let doc = try importDXFString(dxf)
+            let dimBlock = try XCTUnwrap(doc.allBlocks.first { $0.name == "*D10" })
+            let dimPointIndices = dimBlock.geometry.indices.filter {
+                if case .point = dimBlock.geometry[$0] { return true }
+                return false
+            }
+            XCTAssertEqual(dimPointIndices.count, 2, "PDMODE=\(pdmode) must preserve *D Defpoints points")
+            for idx in dimPointIndices {
+                XCTAssertEqual(dimBlock.primitiveXData[idx]?["dxf.dimensionDefpoint"], .int(1))
+            }
+
+            let standalonePoints = doc.allEntities.filter { ent in
+                (ent.localGeometry ?? []).contains {
+                    if case .point = $0 { return true }
+                    return false
+                }
+            }
+            XCTAssertEqual(
+                standalonePoints.count,
+                pdmode == 1 ? 0 : 1,
+                "PDMODE=\(pdmode) should \(pdmode == 1 ? "suppress" : "keep") standalone user POINT")
+        }
+    }
+
+    func testDimensionDefpointTessellatesAsCompactDotIgnoringPDMode() throws {
+        let p = SDL_FPoint(x: 10, y: 20)
+        let region = (minX: 0.0, minY: 0.0, maxX: 100.0, maxY: 100.0)
+        let cameraZoom = 2.0
+        let pixelScale: Float = 1.0
+        let displayScale: Float = 2.0
+        let safePixelZoom = Float(cameraZoom) * pixelScale
+        let expectedWidth = max(1.5, displayScale) / safePixelZoom
+
+        for pdmode in [0, 1, 35] {
+            let defpointInput = TessInput(
+                type: .point,
+                points: [p],
+                rects: [],
+                corners: [],
+                color: (255, 223, 128, 255),
+                lineWeight: 0.0,
+                geomWidth: 0.0,
+                entityIndex: 1,
+                pointStyle: pdmode,
+                pointSize: 5.0,
+                isDimensionDefpoint: true)
+            let result = try XCTUnwrap(CADVertexBufferBuilder.tessellate(
+                [defpointInput],
+                cameraZoom: cameraZoom,
+                pixelScale: pixelScale,
+                displayScale: displayScale,
+                antiAliasLines: false,
+                hairlineQuads: false,
+                region: region,
+                mutationGen: 1))
+            XCTAssertEqual(result.vertices.count, 6, "PDMODE=\(pdmode) defpoint must emit a single 6-vertex dot quad")
+            let xs = result.vertices.map(\.x)
+            let ys = result.vertices.map(\.y)
+            let width = try XCTUnwrap(xs.max()) - XCTUnwrap(xs.min())
+            let height = try XCTUnwrap(ys.max()) - XCTUnwrap(ys.min())
+            XCTAssertEqual(width, expectedWidth, accuracy: 1e-5)
+            XCTAssertEqual(height, expectedWidth, accuracy: 1e-5)
+        }
+
+        // Control: non-defpoint POINT still obeys PDMODE 0 / 1 / 35.
+        let makeRegular: (Int) -> TessInput = { mode in
+            TessInput(
+                type: .point,
+                points: [p],
+                rects: [],
+                corners: [],
+                color: (255, 255, 255, 255),
+                lineWeight: 0.0,
+                geomWidth: 0.0,
+                entityIndex: 2,
+                pointStyle: mode,
+                pointSize: 5.0,
+                isDimensionDefpoint: false)
+        }
+
+        let res0 = try XCTUnwrap(CADVertexBufferBuilder.tessellate(
+            [makeRegular(0)], cameraZoom: cameraZoom, pixelScale: pixelScale,
+            displayScale: displayScale, antiAliasLines: false, hairlineQuads: false,
+            region: region, mutationGen: 1))
+        XCTAssertEqual(res0.vertices.count, 6)
+        let w0 = try XCTUnwrap(res0.vertices.map(\.x).max()) - XCTUnwrap(res0.vertices.map(\.x).min())
+        XCTAssertEqual(w0, 4.0 / safePixelZoom, accuracy: 1e-5)
+
+        let res1 = try XCTUnwrap(CADVertexBufferBuilder.tessellate(
+            [makeRegular(1)], cameraZoom: cameraZoom, pixelScale: pixelScale,
+            displayScale: displayScale, antiAliasLines: false, hairlineQuads: false,
+            region: region, mutationGen: 1))
+        XCTAssertEqual(res1.vertices.count, 0)
+
+        let res35 = try XCTUnwrap(CADVertexBufferBuilder.tessellate(
+            [makeRegular(35)], cameraZoom: cameraZoom, pixelScale: pixelScale,
+            displayScale: displayScale, antiAliasLines: false, hairlineQuads: false,
+            region: region, mutationGen: 1))
+        XCTAssertGreaterThan(res35.vertices.count, 6)
+    }
+
+    func testDefpointsAndNoPlotBlockPrimitivesDoNotPlotToPDF() {
+        let layer0 = Layer(name: "0", color: .black, isPlottable: true)
+        let defpoints = Layer(name: "Defpoints", color: .white, isPlottable: true)
+        let noPlot = Layer(name: "NoPlot", color: .white, isPlottable: false)
+        let layersByName = CADPrimitiveVisibility.layersByUppercasedName([layer0, defpoints, noPlot])
+
+        XCTAssertFalse(CADPrimitiveVisibility.isPlottable(
+            style: CADPrimitiveStyle(layerName: "Defpoints"),
+            layersByName: [:]))
+        XCTAssertFalse(CADPrimitiveVisibility.isPlottable(
+            style: CADPrimitiveStyle(layerName: "DEFPOINTS"),
+            layersByName: layersByName))
+        XCTAssertFalse(CADPrimitiveVisibility.isPlottable(
+            style: CADPrimitiveStyle(layerName: "NoPlot"),
+            layersByName: layersByName))
+        XCTAssertTrue(CADPrimitiveVisibility.isPlottable(
+            style: CADPrimitiveStyle(layerName: "0"),
+            layersByName: layersByName))
+
+        let doc = CADDocument()
+        doc.addLayer(layer0)
+        doc.addLayer(defpoints)
+        let dimBlock = CADBlock(
+            name: "*D10",
+            geometry: [
+                .line(start: Vector3(x: 0, y: 0, z: 0), end: Vector3(x: 10, y: 0, z: 0)),
+                .point(position: Vector3(x: 0, y: 5, z: 0)),
+            ],
+            primitiveStyles: [
+                0: CADPrimitiveStyle(layerName: "0", isColorByBlock: true),
+                1: CADPrimitiveStyle(layerName: "Defpoints", isColorByBlock: true),
+            ],
+            primitiveXData: [
+                1: ["dxf.dimensionDefpoint": .int(1)],
+            ])
+        doc.addBlock(dimBlock)
+        let entity = CADEntity(layerID: layer0.handle, blockID: dimBlock.handle)
+        doc.addEntities([entity])
+
+        let cb = PDFContentBuilder()
+        PDFPrimitives.writeEntity(
+            entity,
+            in: doc,
+            entityColor: .black,
+            lineWeightMM: 0.25,
+            pageScale: 1.0,
+            to: cb)
+        let output = String(decoding: cb.build(), as: UTF8.self)
+        XCTAssertTrue(output.contains("l S"), "Dimension line should still plot to PDF")
+        XCTAssertFalse(output.contains("re f"), "Defpoints POINT inside *D block must not plot to PDF")
     }
 }

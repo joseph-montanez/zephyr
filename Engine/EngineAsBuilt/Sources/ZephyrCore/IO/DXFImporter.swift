@@ -1526,17 +1526,10 @@ public enum DXFImporter {
 
             for entity in block.entities {
                 guard Self.shouldRenderAttributeEntity(entity) else { continue }
-                if entity.eType == .pOINT && !renderPointEntities { continue }
-                // AutoCAD synthesizes associative definition POINT nodes on
-                // layer `Defpoints` inside anonymous `*D` dimension display
-                // blocks; AutoCAD draws/plots dimensions from their lines,
-                // ticks, and text alone, so suppress those internal Defpoints
-                // markers while leaving standalone user POINT entities intact.
-                if isDimensionBlock,
-                   entity.eType == .pOINT,
-                   LayerAccess.isDefpointsLayerName(entity.layer) {
-                    continue
-                }
+                let isDimensionDefpoint = isDimensionBlock
+                    && entity.eType == .pOINT
+                    && LayerAccess.isDefpointsLayerName(entity.layer)
+                if entity.eType == .pOINT && !renderPointEntities && !isDimensionDefpoint { continue }
 
                 if let insert = entity as? DXFInsertEntity, blockByName[insert.name] != nil {
                     let child = convertBlockGeometry(named: insert.name, visited: nextVisited)
@@ -1694,9 +1687,12 @@ public enum DXFImporter {
                 }
 
                 let style = Self.primitiveStyle(from: entity)
-                let xdata = Self.entityStyleXData(
+                var xdata = Self.entityStyleXData(
                     from: entity,
                     globalLineTypeScale: globalLineTypeScale)
+                if isDimensionDefpoint {
+                    xdata["dxf.dimensionDefpoint"] = .int(1)
+                }
                 let __pt611 = DXFProfile.tic()
                 let primitives = DXFEntityConverter.convertEntityToPrimitives(
                     entity,
