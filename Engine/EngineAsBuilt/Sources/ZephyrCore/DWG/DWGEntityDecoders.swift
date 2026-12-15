@@ -1557,4 +1557,91 @@ public enum DWGTableDecoders {
             xrefPath: xrefPath, entityHandles: entityHandles,
             layoutHandle: layoutHandle, units: units)
     }
+
+    /// AcDbDictionary entries: BL count, R2000+ BS duplicate
+    /// cloning + RC hard-owner flag, then (TV name, H handle) pairs.
+    public static func readDictionary(
+        _ r: DWGMergedReader, r2000Plus: Bool
+    ) -> [(name: String, handle: UInt64)] {
+        let count = Int(r.checkedCount(Int64(r.readBitLong())))
+        if r2000Plus {
+            _ = r.readBitShort() // duplicate cloning
+            _ = r.readByte() // hard owner
+        }
+        var entries: [(name: String, handle: UInt64)] = []
+        entries.reserveCapacity(count)
+        for _ in 0..<count {
+            let name = r.readVariableText()
+            let handle = r.readHandle()
+            entries.append((name, handle))
+            if r.hasError { break }
+        }
+        return entries
+    }
+
+    /// Extract the concatenated string payload of an AcDbXrecord
+    /// (type 79). Body: BL data-byte count, then a byte-oriented
+    /// resbuf blob in the main stream: RS group code + value items
+    /// (strings are RS char count + UTF-16 bytes on R2007+, raw
+    /// code-page bytes before). Unknown item codes stop the walk;
+    /// strings collected so far are still returned. Used for the
+    /// MTEXT extension-dictionary "ACAD_MTEXT_2008_RT" records,
+    /// whose single group-1 string carries the full contents
+    /// (including `\p` paragraph codes the legacy MTEXT text
+    /// field omits).
+    public static func readXrecordText(
+        _ r: DWGMergedReader, r2007Plus: Bool
+    ) -> String? {
+        let numBytes = r.readBitLong()
+        guard numBytes > 0, numBytes <= 16_777_216, !r.hasError else { return nil }
+        let blob = r.readBytes(Int(numBytes))
+        guard !r.hasError, blob.count == Int(numBytes) else { return nil }
+
+        func u16(_ i: Int) -> Int { Int(blob[i]) | (Int(blob[i + 1]) << 8) }
+        var parts: [String] = []
+        var i = 0
+        while i + 1 < blob.count {
+            let code = u16(i)
+            i += 2
+            switch code {
+            case 1, 2, 3, 6, 7, 8, 100, 102, 300...309, 999:
+                guard i + 1 < blob.count else { return parts.isEmpty ? nil : parts.joined() }
+                let length = u16(i)
+                i += 2
+                if r2007Plus {
+                    let byteCount = length * 2
+                    guard i + byteCount <= blob.count else { return parts.isEmpty ? nil : parts.joined() }
+                    var units: [UInt16] = []
+                    units.reserveCapacity(length)
+                    var j = i
+                    while j + 1 < i + byteCount {
+                        units.append(UInt16(blob[j]) | (UInt16(blob[j + 1]) << 8))
+                        j += 2
+                    }
+                    parts.append(String(decoding: units, as: UTF16.self)
+                        .replacingOccurrences(of: "\0", with: ""))
+                    i += byteCount
+                } else {
+                    guard i + length <= blob.count else { return parts.isEmpty ? nil : parts.joined() }
+                    let slice = [UInt8](blob[i..<(i + length)])
+                    parts.append(String(bytes: slice, encoding: .windowsCP1252)
+                        ?? String(decoding: slice, as: UTF8.self))
+                    i += length
+                }
+            case 10...19, 210...219: i += 24 // 3 doubles (point/vector)
+            case 40...49, 130...149: i += 8 // double
+            case 70...79, 170...179, 270...279: i += 2 // short
+            case 90...99, 160...169: i += 4 // long
+            case 280...299: i += 1 // byte / bool
+            case 310...319, 320...389:
+                // Binary chunk / handle: RC byte count + bytes.
+                guard i < blob.count else { return parts.isEmpty ? nil : parts.joined() }
+                i += 1 + Int(blob[i])
+            default:
+                return parts.isEmpty ? nil : parts.joined()
+            }
+            if i > blob.count { return parts.isEmpty ? nil : parts.joined() }
+        }
+        return parts.isEmpty ? nil : parts.joined()
+    }
 }

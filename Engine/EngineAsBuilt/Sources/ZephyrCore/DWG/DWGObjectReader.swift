@@ -83,6 +83,7 @@ public enum DWGObjectType {
     public static let vertex3D: Int16 = 11
     public static let minsert: Int16 = 8
     public static let hatch: Int16 = 78
+    public static let xrecord: Int16 = 79
     public static let viewControl: Int16 = 60
     public static let ucsControl: Int16 = 62
     public static let vportControl: Int16 = 64

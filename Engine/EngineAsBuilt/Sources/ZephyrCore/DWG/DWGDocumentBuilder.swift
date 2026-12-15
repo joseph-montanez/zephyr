@@ -175,6 +175,8 @@ public enum DWGDocumentBuilder {
         var attdefByHandle: [UInt64: DWGAttDefData] = [:]
         var multiLeaders: [(common: DWGEntityCommon, data: DWGEntityDecoders.DWGMultiLeaderData)] = []
         var layouts: [DWGLayoutData] = []
+        var dictionariesByHandle: [UInt64: [(name: String, handle: UInt64)]] = [:]
+        var xrecordTextByHandle: [UInt64: String] = [:]
 
         let supportedEntities: Set<Int16> = [
             DWGObjectType.point, DWGObjectType.line, DWGObjectType.circle,
@@ -247,6 +249,24 @@ public enum DWGDocumentBuilder {
                 let styleName = merged.readVariableText()
                 if merged.hasError { report.failedRecords += 1; continue }
                 dimStyleNameByHandle[handle] = styleName
+            case DWGObjectType.dictionary:
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                let entries = DWGTableDecoders.readDictionary(
+                    merged, r2000Plus: reader.r2000Plus)
+                if merged.hasError { report.failedRecords += 1; continue }
+                dictionariesByHandle[handle] = entries
+            case DWGObjectType.xrecord:
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                // Only the string payload is retained (for MTEXT
+                // "ACAD_MTEXT_2008_RT" extension records); other
+                // xrecords decode to nil or an unused string.
+                if let text = DWGTableDecoders.readXrecordText(
+                    merged, r2007Plus: reader.r2007Plus), !text.isEmpty {
+                    xrecordTextByHandle[handle] = text
+                } else if merged.hasError {
+                    report.failedRecords += 1
+                    continue
+                }
             case 20, 21, 22, 23, 24, 25, 26:
                 let common = reader.readCommonEntityData(reader: merged, typeCode: type)
                 let data = DWGEntityDecoders.readDimension(merged, typeCode: type)
@@ -472,6 +492,36 @@ public enum DWGDocumentBuilder {
                         ]
                     }
                 }
+            }
+        }
+
+        // MTEXT contents with 2008 paragraph formatting (`\p` codes)
+        // live in an "ACAD_MTEXT_2008_RT" XRECORD in the entity's
+        // extension dictionary; the legacy MTEXT text field omits
+        // those codes. Prefer the XRECORD string so paragraph
+        // alignment survives (matching ODA/AutoCAD DXF export).
+        func mtext2008Value(xdictionaryHandle: UInt64?) -> String? {
+            guard let dictHandle = xdictionaryHandle,
+                  let entries = dictionariesByHandle[dictHandle],
+                  let entry = entries.first(where: {
+                      $0.name.caseInsensitiveCompare("ACAD_MTEXT_2008_RT") == .orderedSame
+                  }),
+                  let text = xrecordTextByHandle[entry.handle], !text.isEmpty
+            else { return nil }
+            return text
+        }
+        for index in decoded.indices {
+            if case .mtext(var mtext) = decoded[index].body,
+               let value2008 = mtext2008Value(
+                xdictionaryHandle: decoded[index].common.xdictionaryHandle) {
+                mtext.value = value2008
+                decoded[index].body = .mtext(mtext)
+            }
+        }
+        for index in multiLeaders.indices {
+            if let value2008 = mtext2008Value(
+                xdictionaryHandle: multiLeaders[index].common.xdictionaryHandle) {
+                multiLeaders[index].data.text = value2008
             }
         }
 
