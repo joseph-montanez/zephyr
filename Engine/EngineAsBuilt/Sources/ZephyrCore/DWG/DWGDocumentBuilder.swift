@@ -1310,14 +1310,26 @@ public enum DWGDocumentBuilder {
                 islandStyle: hatch.style,
                 requireClosed: true)
             guard !regions.isEmpty else { return .prims([]) }
-            let pattern = hatch.isSolid ? "SOLID" : hatch.patternName
+            let cadAngle = -hatch.patternAngle
+            // Register the embedded definition lines exactly like the
+            // DXF converter: rendering resolves patterns by registry
+            // key, so a plain DWG pattern name alone renders as the
+            // unknown-pattern fallback (sparse lines or LOD solid).
+            let pattern = hatch.isSolid
+                ? "SOLID"
+                : DXFEntityConverter.hatchPatternName(
+                    fallback: hatch.patternName,
+                    patternLines: hatch.patternLines,
+                    hatchScale: hatch.patternScale,
+                    boundaryTransform: .identity,
+                    hatchAngle: cadAngle)
             var prims: [CADPrimitive] = regions.map { region in
                 .hatchPath(
                     boundary: region.outer,
                     holes: region.holes,
                     pattern: pattern,
                     scale: hatch.patternScale > 0 ? hatch.patternScale : 1,
-                    angle: -hatch.patternAngle)
+                    angle: cadAngle)
             }
             if hatch.style != 0 || didSubtractTextbox {
                 for sourcePath in flippedLoops {

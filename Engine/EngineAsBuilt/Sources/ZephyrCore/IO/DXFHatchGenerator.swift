@@ -192,7 +192,13 @@ public enum DXFHatchGenerator {
         if let imported = registryLock.withLock({ importedPatternDefinitions[key] }) { return imported }
         if let predefined = predefinedPatterns[key] { return predefined }
         HatchPatternLibrary.ensureLoaded()
-        return registryLock.withLock({ importedPatternDefinitions[key] }) ?? predefinedPatterns[key]
+        if let imported = registryLock.withLock({ importedPatternDefinitions[key] }) { return imported }
+        if let predefined = predefinedPatterns[key] { return predefined }
+        // Plain pattern name (a hatch with no embedded definition
+        // lines): resolve through the bundled .pat library. Library
+        // patterns also sit in the registry, but under synthetic
+        // catalog keys, so the name lookup must go through the library.
+        return HatchPatternLibrary.definition(forName: key)
     }
 
     public static func patternDisplayName(for patternName: String) -> String {

@@ -788,6 +788,11 @@ public struct DWGHatchData: Sendable {
     public var patternAngle: Double
     public var patternScale: Double
     public var style: Int = 0
+    /// Serialized pattern definition lines as stored in the file
+    /// (DWG coordinates, hatch angle/scale already applied; line angle
+    /// converted to degrees like DXF group 53). Empty when the writer
+    /// stored no definition lines.
+    public var patternLines: [DXFHatchPatternLineData] = []
     /// Boundary loops in DWG coordinates (bulges as stored).
     public var loops: [CADPolyline]
 }
@@ -1289,17 +1294,27 @@ extension DWGEntityDecoders {
         _ = r.readBitShort() // pattern type
         var patternAngle = 0.0
         var patternScale = 1.0
+        var patternLines: [DXFHatchPatternLineData] = []
         if !isSolid {
             patternAngle = r.readBitDouble()
             patternScale = r.readBitDouble()
             _ = r.readBit() // double
             let numLines = Int(r.readBitShort())
             for _ in 0..<max(0, numLines) {
-                _ = r.readBitDouble()
-                _ = r.read2BitDouble()
-                _ = r.read2BitDouble()
+                // DWG stores the line angle in radians; keep the
+                // DXF-style degrees so DWG and DXF definition lines
+                // share one normalization path.
+                let lineAngleDegrees = r.readBitDouble() * 180.0 / .pi
+                let base = r.read2BitDouble()
+                let offset = r.read2BitDouble()
                 let numDashes = Int(r.readBitShort())
-                for _ in 0..<max(0, numDashes) { _ = r.readBitDouble() }
+                var dashes: [Double] = []
+                for _ in 0..<max(0, numDashes) { dashes.append(r.readBitDouble()) }
+                patternLines.append(DXFHatchPatternLineData(
+                    angle: lineAngleDegrees,
+                    base: Vector3(x: base.x, y: base.y, z: 0),
+                    offset: Vector3(x: offset.x, y: offset.y, z: 0),
+                    dashes: dashes))
             }
         }
         if hasDerived { _ = r.readBitDouble() } // pixel size
@@ -1308,7 +1323,7 @@ extension DWGEntityDecoders {
         return DWGHatchData(
             patternName: patternName, isSolid: isSolid,
             patternAngle: patternAngle, patternScale: patternScale,
-            style: style, loops: loops)
+            style: style, patternLines: patternLines, loops: loops)
     }
 }
 

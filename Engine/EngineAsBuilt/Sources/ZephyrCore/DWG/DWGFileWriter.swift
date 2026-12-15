@@ -175,6 +175,25 @@ public enum DWGFileWriter {
             return common
         }
         func dwgPoint(_ p: Vector3) -> Vector3 { Vector3(x: p.x, y: -p.y, z: p.z) }
+        // Pattern may be a registry key (imported definition lines);
+        // the DWG record needs the real pattern name plus the
+        // serialized definition lines, mirroring DXFWriterBridge.
+        func dwgHatchData(pattern: String, scale: Double, angle: Double, loops: [CADPolyline]) -> DWGHatchData {
+            let exportName = DXFHatchGenerator.patternExportName(for: pattern)
+            let isSolid = exportName == "SOLID"
+            var lines: [DXFHatchPatternLineData] = []
+            if !isSolid,
+               let definition = DXFHatchGenerator.patternDefinition(for: pattern),
+               !definition.lines.isEmpty {
+                lines = DXFWriterBridge.serializedPatternLines(
+                    definition.lines, scale: scale,
+                    hatchAngleDegrees: -angle * 180.0 / .pi)
+            }
+            return DWGHatchData(
+                patternName: exportName, isSolid: isSolid,
+                patternAngle: -angle, patternScale: scale,
+                patternLines: lines, loops: loops)
+        }
         func dwgColor(_ color: ColorRGBA?) -> DWGColorValue {
             guard let color else { return .byLayer }
             return .rgb(r: color.r, g: color.g, b: color.b)
@@ -374,9 +393,8 @@ public enum DWGFileWriter {
                         isClosed: loop.isClosed,
                         lineTypeGenerationEnabled: loop.lineTypeGenerationEnabled)
                 }
-                let hatch = DWGHatchData(
-                    patternName: pattern, isSolid: pattern == "SOLID",
-                    patternAngle: -angle, patternScale: scale,
+                let hatch = dwgHatchData(
+                    pattern: pattern, scale: scale, angle: angle,
                     loops: ([boundary] + holes).map(flipLoop))
                 return { w, common in
                     var c = common; c.color = col
@@ -389,9 +407,8 @@ public enum DWGFileWriter {
                         CADPolylineVertex(position: dwgPoint($0))
                     },
                     isClosed: true)
-                let hatch = DWGHatchData(
-                    patternName: pattern, isSolid: pattern == "SOLID",
-                    patternAngle: -angle, patternScale: scale, loops: [loop])
+                let hatch = dwgHatchData(
+                    pattern: pattern, scale: scale, angle: angle, loops: [loop])
                 return { w, common in
                     var c = common; c.color = col
                     w.writeHatch(common: c, hatch: hatch)

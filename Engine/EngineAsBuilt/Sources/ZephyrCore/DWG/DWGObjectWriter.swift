@@ -1127,7 +1127,15 @@ public final class DWGObjectWriter: @unchecked Sendable {
             writer.writeBitDouble(hatch.patternAngle)
             writer.writeBitDouble(hatch.patternScale)
             writer.writeBit(false) // double
-            writer.writeBitShort(0) // definition lines
+            writer.writeBitShort(Int16(clamping: hatch.patternLines.count))
+            for line in hatch.patternLines {
+                // Stored DXF-style (degrees); DWG writes radians.
+                writer.writeBitDouble(line.angle * .pi / 180.0)
+                writer.write2BitDouble(DWGPoint2(line.base.x, line.base.y))
+                writer.write2BitDouble(DWGPoint2(line.offset.x, line.offset.y))
+                writer.writeBitShort(Int16(clamping: line.dashes.count))
+                for dash in line.dashes { writer.writeBitDouble(dash) }
+            }
         }
         writer.writeBitLong(0) // seed count
         registerObject(handle: c.handle)

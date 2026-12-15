@@ -112,9 +112,10 @@ public enum HatchPatternLibrary {
     private struct Snapshot {
         var entries: [HatchPatternCatalogEntry]
         var byKey: [String: HatchPatternCatalogEntry]
+        var byName: [String: HatchPatternCatalogEntry]
         var loadedFiles: [URL]
 
-        static let empty = Snapshot(entries: [], byKey: [:], loadedFiles: [])
+        static let empty = Snapshot(entries: [], byKey: [:], byName: [:], loadedFiles: [])
     }
 
     private static let lock = NSLock()
@@ -179,6 +180,23 @@ public enum HatchPatternLibrary {
         let value = snapshot.byKey[normalized]
         lock.unlock()
         return value
+    }
+
+    /// Plain pattern-name lookup (for example `AR-CONC`) for hatches
+    /// that carry no embedded definition lines. AutoCAD writes some
+    /// derived names with a suffix (`AR-CONC,_O`); when the exact name
+    /// has no library entry, retry with the part before the comma.
+    /// First loaded file wins, so `acadlt.pat` beats `acadltiso.pat`.
+    public static func definition(forName name: String) -> DXFHatchPatternDefinition? {
+        ensureLoaded()
+        let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        lock.lock()
+        var entry = snapshot.byName[normalized]
+        if entry == nil, let comma = normalized.firstIndex(of: ",") {
+            entry = snapshot.byName[String(normalized[..<comma])]
+        }
+        lock.unlock()
+        return entry?.definition
     }
 
     public static func search(_ query: String) -> [HatchPatternCatalogEntry] {
@@ -358,6 +376,10 @@ public enum HatchPatternLibrary {
 
         var byKey: [String: HatchPatternCatalogEntry] = [:]
         for entry in entries { byKey[entry.key.uppercased()] = entry }
-        return Snapshot(entries: entries, byKey: byKey, loadedFiles: loadedFiles)
+        var byName: [String: HatchPatternCatalogEntry] = [:]
+        for entry in entries where byName[entry.name.uppercased()] == nil {
+            byName[entry.name.uppercased()] = entry
+        }
+        return Snapshot(entries: entries, byKey: byKey, byName: byName, loadedFiles: loadedFiles)
     }
 }

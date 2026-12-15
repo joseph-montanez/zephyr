@@ -798,15 +798,36 @@ public enum DXFEntityConverter {
         boundaryTransform: Transform3D,
         hatchAngle: Double
     ) -> String {
-        guard h.solid == 0, !h.patternLines.isEmpty else { return fallback }
-        let safeScale = max(abs(h.scale), 1e-9)
+        guard h.solid == 0 else { return fallback }
+        return hatchPatternName(
+            fallback: fallback,
+            patternLines: h.patternLines,
+            hatchScale: h.scale,
+            boundaryTransform: boundaryTransform,
+            hatchAngle: hatchAngle)
+    }
+
+    /// Normalize serialized pattern definition lines (file coordinates,
+    /// hatch angle/scale already applied, line angle in degrees) into
+    /// pattern space and register them, returning the registry key.
+    /// Shared by the DXF converter and the native DWG builder; with no
+    /// definition lines the plain pattern name is returned unchanged.
+    internal static func hatchPatternName(
+        fallback: String,
+        patternLines: [DXFHatchPatternLineData],
+        hatchScale: Double,
+        boundaryTransform: Transform3D,
+        hatchAngle: Double
+    ) -> String {
+        guard !patternLines.isEmpty else { return fallback }
+        let safeScale = max(abs(hatchScale), 1e-9)
         let transformOrigin = boundaryTransform.transformPoint(.zero)
 
         func transformVector(_ value: Vector3) -> Vector3 {
             boundaryTransform.transformPoint(value) - transformOrigin
         }
 
-        let lines = h.patternLines.map { line -> DXFHatchPatternLine in
+        let lines = patternLines.map { line -> DXFHatchPatternLine in
             let sourceAngle = -line.angle * .pi / 180.0
             let sourceDirection = Vector3(
                 x: cos(sourceAngle),

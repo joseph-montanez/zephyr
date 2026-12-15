@@ -2100,7 +2100,7 @@ public enum DXFWriterBridge {
             }
         } else if let first = hatchPaths.first {
             hatch.name = xdataString(xdata, "dxf.hatchPatternName")
-                ?? (first.pattern.isEmpty ? "SOLID" : first.pattern)
+                ?? DXFHatchGenerator.patternExportName(for: first.pattern)
             hatch.solid = hatch.name.uppercased() == "SOLID" ? 1 : 0
             hatch.scale = xdataDouble(xdata, "dxf.hatchScale") ?? first.scale
             let hatchAngleRadians = xdataDouble(xdata, "dxf.hatchAngle") ?? first.angle
@@ -2116,7 +2116,7 @@ public enum DXFWriterBridge {
             regions = hatchPaths.map(\.region)
         } else if let first = legacyHatches.first {
             hatch.name = xdataString(xdata, "dxf.hatchPatternName")
-                ?? (first.pattern.isEmpty ? "SOLID" : first.pattern)
+                ?? DXFHatchGenerator.patternExportName(for: first.pattern)
             hatch.solid = hatch.name.uppercased() == "SOLID" ? 1 : 0
             hatch.scale = xdataDouble(xdata, "dxf.hatchScale") ?? first.scale
             let hatchAngleRadians = xdataDouble(xdata, "dxf.hatchAngle") ?? first.angle
@@ -2448,7 +2448,7 @@ public enum DXFWriterBridge {
             }
     }
 
-    private static func serializedPatternLines(
+    internal static func serializedPatternLines(
         _ lines: [DXFHatchPatternLine],
         scale: Double,
         hatchAngleDegrees: Double
