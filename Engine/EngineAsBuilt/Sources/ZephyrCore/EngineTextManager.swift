@@ -527,6 +527,7 @@ public final class EngineTextManager {
         if let formattedText {
             lines = CADTextFormatter.layout(
                 formatted: formattedText,
+                defaultHeightMeasure: metrics.capHeightPixels,
                 maxWidth: maxWidthPixels
             ) { value in
                 measureTextLayoutPixels(font: font, text: value)
@@ -663,6 +664,10 @@ public final class EngineTextManager {
                 effectiveAlignment = alignH
             }
 
+            // Paragraph indents inset the reference box (SHX parity);
+            // without a box they shift left-aligned lines only.
+            let leftIndentWorld = line.leftIndent * horizontalWorldScale
+            let rightIndentWorld = line.rightIndent * horizontalWorldScale
             if hasParagraphAlignment, let maxWidth, maxWidth > 0 {
                 let referenceBoxLeft: Double
                 switch alignH {
@@ -674,13 +679,15 @@ public final class EngineTextManager {
                     referenceBoxLeft = 0
                 }
 
+                let contentLeft = referenceBoxLeft + leftIndentWorld
+                let contentWidth = maxWidth - leftIndentWorld - rightIndentWorld
                 switch effectiveAlignment {
                 case 1, 4:
-                    return referenceBoxLeft + (maxWidth - lineWidthWorld) * 0.5
+                    return contentLeft + (contentWidth - lineWidthWorld) * 0.5
                 case 2:
-                    return referenceBoxLeft + maxWidth - lineWidthWorld
+                    return contentLeft + contentWidth - lineWidthWorld
                 default:
-                    return referenceBoxLeft
+                    return contentLeft
                 }
             }
 
@@ -690,7 +697,7 @@ public final class EngineTextManager {
             case 2:
                 return -lineWidthWorld
             default:
-                return 0
+                return leftIndentWorld
             }
         }
 

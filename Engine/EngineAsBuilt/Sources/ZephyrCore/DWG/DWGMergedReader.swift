@@ -147,14 +147,12 @@ public final class DWGMergedReader: @unchecked Sendable {
         let b1 = UInt8(truncatingIfNeeded: rgb >> 8)
         let b2 = UInt8(truncatingIfNeeded: rgb >> 16)
         let color: DWGColorValue
-        if rgb == 0xC0000000 {
-            color = .byLayer
-        } else if rgb == 0xC8000000 {
-            color = .none
-        } else if rgb & 0x01000000 != 0 {
-            color = .index(Int16(b0))
-        } else {
-            color = .rgb(r: b2, g: b1, b: b0)
+        switch rgb >> 24 {
+        case 0xC0: color = .byLayer
+        case 0xC1: color = .byBlock
+        case 0xC8: color = .none
+        case 0xC3: color = .index(Int16(b0))
+        default: color = .rgb(r: b2, g: b1, b: b0)
         }
         let flags = main.readByte()
         let colorName = flags & 1 != 0 ? readVariableText() : nil

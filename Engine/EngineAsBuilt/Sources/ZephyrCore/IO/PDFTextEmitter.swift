@@ -314,6 +314,7 @@ enum PDFTextEmitter {
         if let formatted {
             lines = CADTextFormatter.layout(
                 formatted: formatted,
+                defaultHeightMeasure: heightWorld,
                 maxWidth: maxWidthWorld,
                 measure: measureWorld)
         } else {
@@ -364,6 +365,10 @@ enum PDFTextEmitter {
             } else {
                 effectiveAlignment = alignH
             }
+            // Measure space here is world units, so line indents are
+            // already world values. They inset the reference box
+            // (SHX parity); without a box they shift left-aligned
+            // lines only.
             if hasParagraphAlignment, let maxWidthWorld, maxWidthWorld > 0 {
                 let referenceBoxLeft: Double
                 switch alignH {
@@ -371,19 +376,21 @@ enum PDFTextEmitter {
                 case 2: referenceBoxLeft = -maxWidthWorld
                 default: referenceBoxLeft = 0
                 }
+                let contentLeft = referenceBoxLeft + line.leftIndent
+                let contentWidth = maxWidthWorld - line.leftIndent - line.rightIndent
                 switch effectiveAlignment {
                 case 1, 4:
-                    return referenceBoxLeft + (maxWidthWorld - lineWidthWorld) * 0.5
+                    return contentLeft + (contentWidth - lineWidthWorld) * 0.5
                 case 2:
-                    return referenceBoxLeft + maxWidthWorld - lineWidthWorld
+                    return contentLeft + contentWidth - lineWidthWorld
                 default:
-                    return referenceBoxLeft
+                    return contentLeft
                 }
             }
             switch effectiveAlignment {
             case 1, 4: return -lineWidthWorld * 0.5
             case 2: return -lineWidthWorld
-            default: return 0
+            default: return line.leftIndent
             }
         }
 

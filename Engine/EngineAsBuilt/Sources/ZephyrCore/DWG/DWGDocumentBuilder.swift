@@ -34,6 +34,94 @@ private struct DWGDecodedEntity {
             if case .lwpolyline(_, let width) = self { return width }
             return nil
         }
+
+        /// Per-entity text layout keys the renderer consumes, mirroring
+        /// DXFImporter's textImportXData (width factor, oblique,
+        /// generation flags, fit width, MTEXT formatting payload).
+        func textXData(styleNameByHandle: [UInt64: String]) -> [String: XDataValue] {
+            switch self {
+            case .text(let text):
+                // Mirror DXFImporter.entityStyleXData for TEXT: cleaned
+                // display text, always-present layout keys. DWG's
+                // data-flag defaults (width factor 1.0, oblique 0) match
+                // the DXF absent-group defaults, so the override flags
+                // are unconditional exactly like the DXF importer.
+                var xdata: [String: XDataValue] = [
+                    "dxf.text": .string(DXFEntityConverter.cleanTextFormatting(
+                        text.value, entityType: .tEXT)),
+                    "dxf.textEntityType": .string("TEXT"),
+                    "dxf.textHeight": .double(text.height),
+                    "dxf.textHeightOverride": .int(1),
+                    "dxf.alignH": .int(Int(text.horizontalAlignment)),
+                    "dxf.alignV": .int(Int(text.verticalAlignment)),
+                    "dxf.textWidthScale": .double(text.widthFactor ?? 1.0),
+                    "dxf.textWidthScaleOverride": .int(1),
+                    "dxf.textOblique": .double((text.oblique ?? 0) * 180.0 / .pi),
+                    "dxf.textObliqueOverride": .int(1),
+                    "dxf.textGenerationFlags": .int(Int(text.generationFlags)),
+                ]
+                if let style = styleNameByHandle[text.styleHandle] {
+                    xdata["dxf.textStyle"] = .string(style)
+                }
+                if text.horizontalAlignment == 3 || text.horizontalAlignment == 5 {
+                    let span = text.alignmentPoint.distance(to: text.insertionPoint)
+                    if span > 1e-12 {
+                        xdata["dxf.textFitWidth"] = .double(span)
+                    }
+                }
+                return xdata
+            case .mtext(let mtext):
+                // Mirror DXFImporter.entityStyleXData for MTEXT: alignH/V
+                // decomposed from the attachment point, group-71 value
+                // carried in dxf.textGenerationFlags, group-41 rectangle
+                // width in both width keys, raw string in dxf.mtextRaw.
+                let alignH: Int
+                switch mtext.attachmentPoint {
+                case 1, 4, 7: alignH = 0
+                case 2, 5, 8: alignH = 1
+                case 3, 6, 9: alignH = 2
+                default: alignH = 0
+                }
+                let alignV: Int
+                switch mtext.attachmentPoint {
+                case 1...3: alignV = 3
+                case 4...6: alignV = 2
+                case 7...9: alignV = 1
+                default: alignV = 3
+                }
+                var xdata: [String: XDataValue] = [
+                    "dxf.text": .string(DXFEntityConverter.cleanTextFormatting(
+                        mtext.value, entityType: .mTEXT)),
+                    "dxf.textEntityType": .string("MTEXT"),
+                    "dxf.textHeight": .double(mtext.height),
+                    "dxf.textHeightOverride": .int(1),
+                    "dxf.alignH": .int(alignH),
+                    "dxf.alignV": .int(alignV),
+                    "dxf.textWidthScale": .double(mtext.rectangleWidth),
+                    "dxf.textOblique": .double(0),
+                    "dxf.textGenerationFlags": .int(Int(mtext.attachmentPoint)),
+                    "dxf.mtextRaw": .string(mtext.value),
+                    "dxf.mtextWidth": .double(mtext.rectangleWidth),
+                    "dxf.mtextLineSpacing": .double(mtext.lineSpacingFactor),
+                    "dxf.mtextLineSpacingStyle": .int(Int(mtext.lineSpacingStyle)),
+                    "dxf.mtextDirection": .int(Int(mtext.drawingDirection)),
+                ]
+                if let style = styleNameByHandle[mtext.styleHandle] {
+                    xdata["dxf.textStyle"] = .string(style)
+                }
+                let formatted = MTEXTFormatter.parse(
+                    mtext.value,
+                    defaultFont: styleNameByHandle[mtext.styleHandle] ?? "STANDARD",
+                    defaultHeight: mtext.height > 0 ? mtext.height : 2.5)
+                if let data = try? JSONEncoder().encode(formatted),
+                   let json = String(data: data, encoding: .utf8) {
+                    xdata["dxf.formattedText"] = .string(json)
+                }
+                return xdata
+            default:
+                return [:]
+            }
+        }
     }
 }
 
@@ -54,6 +142,21 @@ public enum DWGDocumentBuilder {
             dxfVersionRaw: info.versionString,
             handleMap: handleMap, objectsBaseOffset: baseOffset)
 
+        // Class-based record types (>= 500) resolve through the
+        // Classes section (e.g. MULTILEADER).
+        let classNameByNumber: [Int16: String] = {
+            guard let classesData = try? DWGSectionReader.extract(
+                bytes: bytes, info: info, name: "AcDb:Classes").data,
+                  let entries = try? DWGClassesReader.readClasses(
+                    data: classesData, tier: info.tier,
+                    dxfVersionRaw: info.versionString,
+                    maintenanceVersion: info.maintenanceVersion)
+            else { return [:] }
+            return Dictionary(
+                entries.map { ($0.classNumber, $0.dxfName) },
+                uniquingKeysWith: { first, _ in first })
+        }()
+
         var report = DWGBuildReport()
         var layerDataByHandle: [UInt64: DWGLayerData] = [:]
         var layerOrder: [UInt64] = []
@@ -68,6 +171,10 @@ public enum DWGDocumentBuilder {
         var polylines3D: [(common: DWGEntityCommon, closedFlag: UInt8)] = []
         var inserts: [(common: DWGEntityCommon, data: DWGInsertData)] = []
         var attribsByOwner: [UInt64: [(tag: String, text: DWGTextData)]] = [:]
+        var attdefsByOwner: [UInt64: [(common: DWGEntityCommon, data: DWGAttDefData)]] = [:]
+        var attdefByHandle: [UInt64: DWGAttDefData] = [:]
+        var multiLeaders: [(common: DWGEntityCommon, data: DWGEntityDecoders.DWGMultiLeaderData)] = []
+        var layouts: [DWGLayoutData] = []
 
         let supportedEntities: Set<Int16> = [
             DWGObjectType.point, DWGObjectType.line, DWGObjectType.circle,
@@ -119,8 +226,22 @@ public enum DWGDocumentBuilder {
                 let style = DWGTableDecoders.readTextStyle(merged, r2007Plus: reader.r2007Plus)
                 if merged.hasError { report.failedRecords += 1; continue }
                 textStyles[style.name] = CADTextStyle(
-                    name: style.name, fontFile: style.fontFile)
+                    name: style.name,
+                    fontFile: style.fontFile.isEmpty ? "simplex.shx" : style.fontFile,
+                    fixedHeight: style.height,
+                    widthFactor: style.widthFactor == 0 ? 1 : style.widthFactor,
+                    obliqueAngle: style.obliqueAngle * 180.0 / .pi
+                ).normalized
                 styleNameByHandle[handle] = style.name
+            case let t where t == 82
+                || (t >= 500 && classNameByNumber[t]?.uppercased() == "LAYOUT"):
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: t)
+                let layout = DWGTableDecoders.readLayout(
+                    merged, r2004Plus: reader.r2004Plus,
+                    r2007Plus: reader.r2007Plus,
+                    r13_15Only: info.tier == .ac12 || info.tier == .ac15)
+                if merged.hasError { report.failedRecords += 1; continue }
+                if !layout.name.isEmpty { layouts.append(layout) }
             case DWGObjectType.dimstyle:
                 _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
                 let styleName = merged.readVariableText()
@@ -182,6 +303,21 @@ public enum DWGDocumentBuilder {
                     r2018Plus: info.versionString == "AC1032")
                 if merged.hasError { report.failedRecords += 1; continue }
                 attribsByOwner[common.ownerHandle, default: []].append(attrib)
+            case DWGObjectType.attdef:
+                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let attdef = DWGEntityDecoders.readAttDef(
+                    merged, r13_14Only: info.tier == .ac12,
+                    r2007Plus: reader.r2007Plus, r2010Plus: reader.r2010Plus,
+                    r2018Plus: info.versionString == "AC1032")
+                if merged.hasError { report.failedRecords += 1; continue }
+                attdefsByOwner[common.ownerHandle, default: []].append((common, attdef))
+                attdefByHandle[handle] = attdef
+            case let t where t >= 500
+                && classNameByNumber[t]?.uppercased() == "MULTILEADER":
+                let common = reader.readCommonEntityData(reader: merged, typeCode: t)
+                let data = DWGEntityDecoders.readMultiLeader(merged)
+                if merged.hasError { report.failedRecords += 1; continue }
+                multiLeaders.append((common, data))
             case let t where supportedEntities.contains(t):
                 let common = reader.readCommonEntityData(reader: merged, typeCode: t)
                 let body = decodeEntityBody(type: t, reader: merged, r13_14Only: info.tier == .ac12)
@@ -245,6 +381,11 @@ public enum DWGDocumentBuilder {
         // MARK: Entities -> model / paper / block geometry
         var modelEntities: [CADEntity] = []
         var paperEntities: [CADEntity] = []
+        // Paper entities grouped by owning paper-space block header so
+        // each LAYOUT becomes its own sheet view.
+        var paperByBlock: [UInt64: [CADEntity]] = [:]
+        let defaultPaperHandle = blockControl?.paperSpace
+            ?? paperHandles.min() ?? 0
         var blockPrims: [UInt64: [CADPrimitive]] = [:]
         var blockPrimStyles: [UInt64: [Int: CADPrimitiveStyle]] = [:]
         var blockPrimXData: [UInt64: [Int: [String: XDataValue]]] = [:]
@@ -255,6 +396,7 @@ public enum DWGDocumentBuilder {
             _ prims: [CADPrimitive],
             common: DWGEntityCommon,
             polylineWidth: Double? = nil,
+            textXData: [String: XDataValue] = [:],
             isDimensionDefpoint: Bool = false,
             makeEntity: (UUID, [CADPrimitive]) -> CADEntity
         ) {
@@ -268,21 +410,53 @@ public enum DWGDocumentBuilder {
             let isPaper = mode == 1 || (mode == 0 && paperHandles.contains(owner))
             let isModel = mode == 2 || (mode == 0 && owner == modelHandle)
             if isPaper || isModel || (mode == 0 && !blockHeaderHandles.contains(owner)) {
-                var entity = makeEntity(layerID, colored)
+                // Standalone text entities follow the DXF import model
+                // (DXFImporter.normalizedStandaloneTextGeometry):
+                // geometry at the origin, placement in the entity
+                // transform. The dxf.text renderer path positions
+                // entities from the transform alone.
+                var entityColored = colored
+                var entityTransform: Transform3D?
+                if !textXData.isEmpty, colored.count == 1,
+                   case .text(let position, let value, let h, let rot,
+                              let style, let ah, let av, let w, let col) = colored[0] {
+                    entityColored = [.text(
+                        position: .zero, text: value, height: h, rotation: 0,
+                        style: style, alignH: ah, alignV: av,
+                        mtextWidth: w, color: col)]
+                    var t = Transform3D.translated(by: position)
+                    if abs(rot) > 1e-12 {
+                        t = t.multiplying(by: .rotated(by: rot))
+                    }
+                    entityTransform = t
+                }
+                var entity = makeEntity(layerID, entityColored)
+                if let entityTransform { entity.transform = entityTransform }
                 if common.lineWeight < 24 {
                     entity.xdata["dxf.lineWeight"] = .double(lineWeightMM(index: common.lineWeight))
                 }
                 if let pw = polylineWidth, pw > 1e-12 {
                     entity.xdata["dxf.polylineWidth"] = .double(pw)
                 }
+                if !textXData.isEmpty {
+                    entity.xdata.merge(textXData) { _, new in new }
+                }
                 if isPaper {
                     paperEntities.append(entity)
+                    let key = mode == 0 && paperHandles.contains(owner)
+                        ? owner : defaultPaperHandle
+                    paperByBlock[key, default: []].append(entity)
                 } else {
                     modelEntities.append(entity)
                 }
             } else {
                 let startIndex = blockPrims[owner, default: []].count
                 blockPrims[owner, default: []].append(contentsOf: colored)
+                if !textXData.isEmpty {
+                    for offset in 0..<colored.count {
+                        blockPrimXData[owner, default: [:]][startIndex + offset] = textXData
+                    }
+                }
                 if isDimensionDefpoint {
                     let defpointsLayerName = layerDataByHandle[common.layerHandle]?.name ?? "Defpoints"
                     let isByBlock: Bool = {
@@ -304,6 +478,11 @@ public enum DWGDocumentBuilder {
         // Leader annotations are fused into the leader entity (mirrors the
         // DXF importer's attachedLeaderAnnotations suppression).
         let leaderAnnotationHandles = Set(leaders.map(\.data.annotationHandle)).subtracting([0])
+        // Block-content leaders (annotation type 2) annotate an INSERT,
+        // which is fused the same way instead of placed standalone.
+        let leaderBlockAnnotationHandles = Set(
+            leaders.filter { $0.data.annotationType == 2 }.map(\.data.annotationHandle)
+        ).subtracting([0])
         var annotationTextByHandle: [UInt64: (value: String, position: Vector3)] = [:]
         for entity in decoded where leaderAnnotationHandles.contains(entity.common.common.handle) {
             switch entity.body {
@@ -319,7 +498,9 @@ public enum DWGDocumentBuilder {
 
         for entity in decoded {
             if leaderAnnotationHandles.contains(entity.common.common.handle) { continue }
-            let prims = primsForBody(entity.body, styleNameByHandle: styleNameByHandle)
+            let prims = primsForBody(
+                entity.body, styleNameByHandle: styleNameByHandle,
+                textStyles: textStyles)
             let isPointBody = !prims.isEmpty && prims.allSatisfy {
                 if case .point = $0 { return true }
                 return false
@@ -335,6 +516,7 @@ public enum DWGDocumentBuilder {
                 prims,
                 common: entity.common,
                 polylineWidth: entity.body.polylineWidth,
+                textXData: entity.body.textXData(styleNameByHandle: styleNameByHandle),
                 isDimensionDefpoint: isDimDefpoint
             ) { layerID, colored in
                 CADEntity(layerID: layerID, localGeometry: colored)
@@ -391,20 +573,39 @@ public enum DWGDocumentBuilder {
             let base = yflip(header.data.basePoint)
             blockBaseByHandle[header.handle] = base
             let geometry = (blockPrims[header.handle] ?? []).map { translatePrim($0, byNegating: base) }
+            let definitions = (attdefsByOwner[header.handle] ?? []).map { entry in
+                let p = yflip(entry.data.text.insertionPoint)
+                return CADAttributeDefinition(
+                    tag: entry.data.tag,
+                    prompt: entry.data.prompt,
+                    defaultValue: entry.data.text.value
+                        .replacingOccurrences(of: "\\P", with: "\n"),
+                    position: Vector3(x: p.x - base.x, y: p.y - base.y, z: p.z - base.z),
+                    height: entry.data.text.height,
+                    rotation: -entry.data.text.rotation,
+                    style: styleNameByHandle[entry.data.text.styleHandle],
+                    alignH: Int(entry.data.text.horizontalAlignment),
+                    alignV: Int(entry.data.text.verticalAlignment),
+                    flags: Int(entry.data.flags),
+                    layerName: layerDataByHandle[entry.common.layerHandle]?.name)
+            }
             blocks.append(CADBlock(
                 handle: blockUUIDByHandle[header.handle] ?? UUID(),
                 name: name,
                 geometry: geometry,
                 primitiveStyles: blockPrimStyles[header.handle] ?? [:],
-                primitiveXData: blockPrimXData[header.handle] ?? [:]))
+                primitiveXData: blockPrimXData[header.handle] ?? [:],
+                attributeDefinitions: definitions))
         }
 
         for insert in inserts {
+            if leaderBlockAnnotationHandles.contains(insert.common.common.handle) { continue }
             guard let blockID = blockUUIDByHandle[insert.data.blockHandle],
                   let block = blocks.first(where: { $0.handle == blockID }) else { continue }
             let values: [String: CADAttributeValue] = Dictionary(
                 (attribsByOwner[insert.common.common.handle] ?? []).map {
-                    ($0.tag.uppercased(), CADAttributeValue(value: $0.text.value))
+                    ($0.tag.uppercased(), CADAttributeValue(
+                        value: $0.text.value.replacingOccurrences(of: "\\P", with: "\n")))
                 }, uniquingKeysWith: { first, _ in first })
             place([], common: insert.common) { layerID, _ in
                 CADEntity(
@@ -475,22 +676,96 @@ public enum DWGDocumentBuilder {
         for leader in leaders {
             let data = leader.data
             let annotation = annotationTextByHandle[data.annotationHandle]
+            // Block annotation (type 2): resolve the fused INSERT.
+            var blockAnnotation: (name: String, position: Vector3, scale: Double,
+                                  rotation: Double,
+                                  attributes: [CADLeaderBlockAttribute])?
+            if data.annotationType == 2,
+               let ins = inserts.first(where: {
+                   $0.common.common.handle == data.annotationHandle
+               }),
+               let bID = blockUUIDByHandle[ins.data.blockHandle],
+               let blk = blocks.first(where: { $0.handle == bID }) {
+                let attrs = (attribsByOwner[data.annotationHandle] ?? [])
+                    .enumerated().map { i, a in
+                        CADLeaderBlockAttribute(
+                            tag: a.tag,
+                            text: a.text.value.replacingOccurrences(of: "\\P", with: "\n"),
+                            position: yflip(a.text.insertionPoint),
+                            height: a.text.height,
+                            rotation: -a.text.rotation,
+                            styleName: styleNameByHandle[a.text.styleHandle] ?? "Standard",
+                            alignH: Int(a.text.horizontalAlignment),
+                            alignV: Int(a.text.verticalAlignment),
+                            index: i)
+                    }
+                blockAnnotation = (
+                    blk.name, yflip(ins.data.insertPoint), ins.data.xScale,
+                    -ins.data.rotation, attrs)
+            }
             let vertices = data.vertices.map(yflip)
             let arrowSize = data.dimasz > 1e-9
                 ? data.dimasz
                 : (data.textHeight > 1e-9 ? data.textHeight : 0.18)
-            let style = CADLeaderStyle(
+            let contentPosition = blockAnnotation?.position
+                ?? annotation?.position ?? vertices.last ?? .zero
+            // Hook line (DXF 74/75), mirroring
+            // DXFImporter.legacyLeaderHookDirection: only a leader with
+            // a hookline (derived in readLeader, as AutoCAD/ODA do)
+            // gets a landing segment beyond its last vertex, of length
+            // text width + DIMGAP. Without this, CADLeaderStyle's
+            // defaults (landing/dogleg on, length 8.0) fabricate an
+            // 8-unit line at every leader tip. The DWG builder does not
+            // decode DIMSTYLE variables yet, so the DIMGAP term is
+            // omitted instead of guessed (it is also zero-width for
+            // R2010+, which stores neither text width nor gap).
+            let hookDirection: Vector3? = {
+                guard data.hooklineOn, vertices.count >= 2,
+                      let last = vertices.last else { return nil }
+                let previous = vertices[vertices.count - 2]
+                let segmentDirection = (last - previous).normalized
+                if segmentDirection.magnitudeSquared > 1e-18 {
+                    return segmentDirection
+                }
+                var horizontal = yflip(data.horizontalDirection).normalized
+                if horizontal.magnitudeSquared <= 1e-18 {
+                    horizontal = Vector3(
+                        x: contentPosition.x >= last.x ? 1 : -1, y: 0, z: 0)
+                } else if !data.hooklineOnXDir {
+                    horizontal = horizontal * -1
+                }
+                return horizontal
+            }()
+            let hookLength = hookDirection == nil
+                ? 0
+                : max(data.textWidth, 0)
+            var style = CADLeaderStyle(
                 name: dimStyleNameByHandle[data.dimstyleHandle] ?? "Standard",
+                pathType: data.pathType == 1 ? .spline : .straight,
                 arrowEnabled: data.arrowheadOn,
                 arrowSize: arrowSize,
+                landingEnabled: hookLength > 1e-9,
+                doglegEnabled: hookLength > 1e-9,
+                doglegLength: hookLength,
+                contentGap: 0,
                 textHeight: data.textHeight > 0 ? data.textHeight : 2.5)
+            if let blockAnnotation { style.blockScale = blockAnnotation.scale }
             let leaderData = CADLeaderData(
                 styleName: style.name,
-                branches: [CADLeaderBranch(vertices: vertices)],
-                contentType: annotation != nil ? .mtext : .none,
+                branches: [CADLeaderBranch(
+                    vertices: vertices,
+                    doglegDirection: hookDirection,
+                    doglegLength: hookLength > 1e-9 ? hookLength : nil)],
+                contentType: blockAnnotation != nil
+                    ? .block : (annotation != nil ? .mtext : .none),
                 text: annotation?.value ?? "",
-                contentPosition: annotation?.position ?? vertices.last ?? .zero,
+                blockName: blockAnnotation?.name,
+                contentPosition: contentPosition,
+                contentRotation: blockAnnotation?.rotation ?? 0,
                 textWidth: data.textWidth > 0 ? data.textWidth : nil,
+                blockAttributes: blockAnnotation.flatMap {
+                    $0.attributes.isEmpty ? nil : $0.attributes
+                },
                 isLegacyLeader: true,
                 styleOverrides: style)
             let geometry = CADLeaderGeometry.build(
@@ -527,11 +802,173 @@ public enum DWGDocumentBuilder {
             report.decodedEntities += 1
         }
 
+        for ml in multiLeaders {
+            let d = ml.data
+            let branches = d.roots.flatMap { root in
+                root.lines.map { line in
+                    CADLeaderBranch(
+                        vertices: line.points.map(yflip),
+                        doglegDirection: yflip(root.direction),
+                        doglegLength: root.landingDistance,
+                        leaderLineIndex: Int(line.index))
+                }
+            }
+            guard !branches.isEmpty else { continue }
+            let blockHandle = d.contextBlockHandle != 0
+                ? d.contextBlockHandle : d.blockContentHandle
+            let resolvedBlock = blockHandle == 0 ? nil
+                : blockUUIDByHandle[blockHandle].flatMap { id in
+                    blocks.first { $0.handle == id }
+                }
+            let contentType: CADLeaderContentType
+            if d.hasBlock || (d.contentType == 1 && resolvedBlock != nil) {
+                contentType = .block
+            } else if d.hasText {
+                contentType = .mtext
+            } else {
+                contentType = .none
+            }
+            let pathType: CADLeaderPathType
+            switch d.pathType {
+            case 0: pathType = .none
+            case 2: pathType = .spline
+            default: pathType = .straight
+            }
+            var style = CADLeaderStyle(
+                name: "Standard",
+                pathType: pathType,
+                arrowEnabled: d.arrowheadSize > 0 || d.contextArrowheadSize > 0,
+                arrowSize: d.contextArrowheadSize > 0
+                    ? d.contextArrowheadSize : d.arrowheadSize,
+                landingEnabled: d.enableLanding,
+                doglegEnabled: d.enableDogleg,
+                doglegLength: d.doglegLength,
+                contentGap: d.landingGap,
+                textHeight: d.contextTextHeight > 0 ? d.contextTextHeight : 2.5,
+                textStyleName: styleNameByHandle[d.contextTextStyleHandle]
+                    ?? styleNameByHandle[d.textStyleHandle] ?? "Standard",
+                textFrameEnabled: d.textFrame,
+                blockScale: d.hasBlock ? d.contextBlockScale.x : d.blockScale.x,
+                blockRotation: -d.blockRotation)
+            style.textAlignment = CADLeaderTextAlignment(rawValue: Int(d.textAlignment))
+            style.textAngleType = CADLeaderTextAngleType(rawValue: Int(d.textAngleType))
+            style.textAttachmentDirection = CADLeaderTextAttachmentDirection(
+                rawValue: Int(d.textAttachmentDirection))
+            style.leftAttachment = CADLeaderTextAttachment(rawValue: Int(d.leftAttachment))
+            style.rightAttachment = CADLeaderTextAttachment(rawValue: Int(d.rightAttachment))
+            style.topAttachment = CADLeaderTextAttachment(rawValue: Int(d.topAttachment))
+            style.bottomAttachment = CADLeaderTextAttachment(rawValue: Int(d.bottomAttachment))
+            style.extendLeaderToText = d.extendLeaderToText
+            let blockAttributes: [CADLeaderBlockAttribute]? = {
+                guard contentType == .block, let block = resolvedBlock,
+                      !d.blockAttributes.isEmpty else { return nil }
+                let values = d.blockAttributes.compactMap { ba -> CADLeaderBlockAttribute? in
+                    guard let attdef = attdefByHandle[ba.definitionHandle],
+                          let def = block.attributeDefinitions.first(where: {
+                              $0.key == attdef.tag.uppercased()
+                          }) else { return nil }
+                    return CADLeaderBlockAttribute(
+                        definitionHandle: UInt32(clamping: ba.definitionHandle),
+                        tag: attdef.tag,
+                        text: ba.text.replacingOccurrences(of: "\\P", with: "\n"),
+                        position: def.position,
+                        height: def.height > 0 ? def.height : style.textHeight,
+                        rotation: def.rotation,
+                        styleName: def.style ?? "Standard",
+                        alignH: def.alignH, alignV: def.alignV,
+                        index: Int(ba.index), width: ba.width)
+                }
+                return values.isEmpty ? nil : values
+            }()
+            let contentPosition = d.hasText
+                ? yflip(d.textLocation)
+                : (d.hasBlock ? yflip(d.blockLocation) : yflip(d.contentBasePoint))
+            let leaderData = CADLeaderData(
+                styleName: style.name,
+                branches: branches,
+                contentType: contentType,
+                text: DXFEntityConverter.cleanMTextFormatting(d.text),
+                sourceText: d.text,
+                blockName: contentType == .block ? resolvedBlock?.name : nil,
+                contentPosition: contentPosition,
+                contentBasePosition: yflip(d.contentBasePoint),
+                contentRotation: contentType == .block
+                    ? -d.contextBlockRotation + d.blockRotation
+                    : -d.textRotation,
+                textWidth: d.textWidth > 0 ? d.textWidth : nil,
+                textDirection: yflip(d.textDirection),
+                textDirectionNegative: d.textDirectionNegative,
+                textAttachmentPoint: Int(d.textAttachmentPoint),
+                textAttachment: CADLeaderTextAttachment(
+                    rawValue: Int(d.contextLeftAttachment)),
+                textFlowDirection: Int(d.textFlowDirection),
+                blockAttributes: blockAttributes,
+                isLegacyLeader: false,
+                styleOverrides: style)
+            let geometry = CADLeaderGeometry.build(
+                data: leaderData, style: style,
+                blockResolver: { name in
+                    blocks.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+                })
+            let mode = ml.common.entityMode
+            let owner = ml.common.ownerHandle
+            let isBlockOwned = mode == 0
+                && owner != modelHandle
+                && !paperHandles.contains(owner)
+                && blockHeaderHandles.contains(owner)
+            if isBlockOwned,
+               let ownerUUID = blockUUIDByHandle[owner],
+               let ownerIndex = blocks.firstIndex(where: { $0.handle == ownerUUID }) {
+                let ownerBase = blockBaseByHandle[owner] ?? .zero
+                let layerID = layerUUIDByHandle[ml.common.layerHandle] ?? layer0.handle
+                let layerColor = layers.first(where: { $0.handle == layerID })?.color
+                let shifted = geometry.map { prim in
+                    let recolored = recolor(prim, entityColor: ml.common.color, layerColor: layerColor)
+                    return translatePrim(recolored, byNegating: ownerBase)
+                }
+                blocks[ownerIndex].geometry.append(contentsOf: shifted)
+                blocks[ownerIndex].updateBoundingBox()
+                report.decodedEntities += 1
+                continue
+            }
+            place(geometry, common: ml.common) { layerID, colored in
+                CADEntity(
+                    layerID: layerID, localGeometry: colored,
+                    leaderData: CADLeaderDataBox(leaderData))
+            }
+            report.decodedEntities += 1
+        }
+
         var views: [DXFDrawingView] = [
             DXFDrawingView(name: "Model", kind: .model, entities: modelEntities)
         ]
-        if !paperEntities.isEmpty {
-            views.append(DXFDrawingView(name: "Layout1", kind: .sheet, entities: paperEntities))
+        // One sheet view per LAYOUT (tab order), falling back to a
+        // single Layout1 when the file has no layout objects.
+        let sheetLayouts = layouts
+            .filter { $0.blockRecordHandle != 0 && $0.blockRecordHandle != modelHandle }
+            .sorted { $0.tabOrder < $1.tabOrder }
+        if sheetLayouts.isEmpty {
+            if !paperEntities.isEmpty {
+                views.append(DXFDrawingView(name: "Layout1", kind: .sheet, entities: paperEntities))
+            }
+        } else {
+            var claimed = Set<UInt64>()
+            for layout in sheetLayouts {
+                claimed.insert(layout.blockRecordHandle)
+                views.append(DXFDrawingView(
+                    name: layout.name, kind: .sheet,
+                    entities: paperByBlock[layout.blockRecordHandle] ?? []))
+            }
+            // Paper entities whose block has no layout object keep a
+            // fallback sheet instead of vanishing.
+            var orphanPaper: [CADEntity] = []
+            for (key, entities) in paperByBlock where !claimed.contains(key) {
+                orphanPaper.append(contentsOf: entities)
+            }
+            if !orphanPaper.isEmpty {
+                views.append(DXFDrawingView(
+                    name: "Layout1", kind: .sheet, entities: orphanPaper))
+            }
         }
 
         if textStyles.isEmpty { textStyles = ["Standard": .standard] }
@@ -553,7 +990,9 @@ public enum DWGDocumentBuilder {
         switch color {
         case .byLayer: return layerColor
         case .byBlock, .none: return nil
-        case .index(let i): return DXFColorTable.aciToRGBA(Int32(i), color24: 0)
+        case .index(256): return layerColor // ByLayer sentinel
+        case .index(0): return nil // ByBlock sentinel
+        case .index(let i): return DXFColorTable.aciToRGBA(Int32(i), color24: -1)
         case .rgb(let r, let g, let b): return ColorRGBA(r: r, g: g, b: b, a: 255)
         case .trueColor(let packed):
             return ColorRGBA(
@@ -680,26 +1119,49 @@ public enum DWGDocumentBuilder {
     }
 
     private static func primsForBody(
-        _ body: DWGDecodedEntity.Body, styleNameByHandle: [UInt64: String]
+        _ body: DWGDecodedEntity.Body, styleNameByHandle: [UInt64: String],
+        textStyles: [String: CADTextStyle] = [:]
     ) -> [CADPrimitive] {
         switch body {
         case .prims(let prims), .lwpolyline(let prims, _):
             return prims
         case .text(let text):
-            let cleaned = text.value.replacingOccurrences(of: "\\P", with: "\n")
+            // Mirror DXFEntityConverter.convertText: clean formatting
+            // codes, anchor fit/aligned text at the first point, and
+            // handle mirrored extrusion planes.
+            let cleaned = DXFEntityConverter.cleanTextFormatting(
+                text.value, entityType: .tEXT)
             guard !cleaned.isEmpty else { return [] }
-            let useAlignment = text.horizontalAlignment != 0 || text.verticalAlignment != 0
-            let pos = yflip(useAlignment ? text.alignmentPoint : text.insertionPoint)
+            let isFitAligned = text.horizontalAlignment == 3
+                || text.horizontalAlignment == 5
+            let useAlignment = !isFitAligned
+                && (text.horizontalAlignment != 0 || text.verticalAlignment != 0)
+            var pos = yflip(useAlignment ? text.alignmentPoint : text.insertionPoint)
+            var angle = -text.rotation
+            let mirrored = abs(text.normal.x) < 0.015625
+                && abs(text.normal.y) < 0.015625 && text.normal.z < 0
+            if mirrored {
+                pos = Vector3(x: -pos.x, y: pos.y, z: pos.z)
+                angle = .pi - angle
+                while angle > .pi { angle -= 2 * .pi }
+                while angle < -.pi { angle += 2 * .pi }
+            }
+            let styleName = styleNameByHandle[text.styleHandle]
+            let styleHeight = styleName.flatMap { textStyles[$0] }?.fixedHeight ?? 0
             return [.text(
                 position: pos, text: cleaned,
-                height: text.height > 0 ? text.height : 2.5,
-                rotation: -text.rotation,
-                style: styleNameByHandle[text.styleHandle],
+                height: text.height > 0 ? text.height : (styleHeight > 0 ? styleHeight : 2.5),
+                rotation: angle,
+                style: styleName,
                 alignH: Int(text.horizontalAlignment),
                 alignV: Int(text.verticalAlignment),
                 mtextWidth: nil)]
         case .mtext(let mtext):
-            let cleaned = mtext.value.replacingOccurrences(of: "\\P", with: "\n")
+            // Same cleaned display string the DXF converter puts in the
+            // prim (formatting codes live in dxf.mtextRaw /
+            // dxf.formattedText, never in the prim text).
+            let cleaned = DXFEntityConverter.cleanTextFormatting(
+                mtext.value, entityType: .mTEXT)
             guard !cleaned.isEmpty else { return [] }
             let alignH: Int
             switch mtext.attachmentPoint {
@@ -715,9 +1177,11 @@ public enum DWGDocumentBuilder {
             case 7...9: alignV = 1
             default: alignV = 3
             }
+            let mStyleName = styleNameByHandle[mtext.styleHandle]
+            let mStyleHeight = mStyleName.flatMap { textStyles[$0] }?.fixedHeight ?? 0
             return [.text(
                 position: yflip(mtext.insertionPoint), text: cleaned,
-                height: mtext.height > 0 ? mtext.height : 2.5,
+                height: mtext.height > 0 ? mtext.height : (mStyleHeight > 0 ? mStyleHeight : 2.5),
                 rotation: atan2(-mtext.xDirection.y, mtext.xDirection.x),
                 style: styleNameByHandle[mtext.styleHandle],
                 alignH: alignH, alignV: alignV,
@@ -852,7 +1316,7 @@ public enum DWGDocumentBuilder {
                     boundary: region.outer,
                     holes: region.holes,
                     pattern: pattern,
-                    scale: hatch.patternScale,
+                    scale: hatch.patternScale > 0 ? hatch.patternScale : 1,
                     angle: -hatch.patternAngle)
             }
             if hatch.style != 0 || didSubtractTextbox {

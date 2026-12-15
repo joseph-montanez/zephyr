@@ -1735,15 +1735,15 @@ public final class SHXShapeFont: @unchecked Sendable {
         var lines: [FormattedLineLayout] = []
         for paragraph in formatted.paragraphs {
             let paragraphGlyphs = paragraph.runs.flatMap(makeGlyphs)
-            let paragraphUnit = defaultHeight
-            let leftIndent = (paragraph.leftIndent ?? 0.0) * paragraphUnit
-            let firstLineIndent = (paragraph.firstLineIndent ?? 0.0) * paragraphUnit
-            let rightIndent = max(0.0, (paragraph.rightIndent ?? 0.0) * paragraphUnit)
+            // MTEXT \p indents and tab stops are drawing units in the
+            // formatted string (same space as the run heights here);
+            // callers that rescale heights rescale these to match.
+            let leftIndent = paragraph.leftIndent ?? 0.0
+            let firstLineIndent = paragraph.firstLineIndent ?? 0.0
+            let rightIndent = max(0.0, paragraph.rightIndent ?? 0.0)
             let firstLineLeft = leftIndent + firstLineIndent
             let continuationLeft = leftIndent
-            let tabStops = (paragraph.tabStops ?? [])
-                .map { $0 * paragraphUnit }
-                .sorted()
+            let tabStops = (paragraph.tabStops ?? []).sorted()
 
             guard let maxWidth, maxWidth > 0 else {
                 lines.append(FormattedLineLayout(

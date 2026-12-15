@@ -122,7 +122,10 @@ public enum DWGR12Writer {
         case arc(Vector3, Double, Double, Double)
         case solid([Vector3])
         case face([Vector3])
-        case text(Vector3, String, Double, Double, Int?, Int, Int, Vector3?)
+        // pos, value, height, rotation, styleIdx, alignH, alignV,
+        // alignPoint, widthFactor, oblique (radians), generation
+        case text(Vector3, String, Double, Double, Int?, Int, Int, Vector3?,
+                  Double, Double, Int)
         case attrib(Vector3, String, String, Double)
         case insert(Int, Vector3, Double, Double, Double, Double)
         case polylineHeader(UInt8, Double)
@@ -186,7 +189,7 @@ public enum DWGR12Writer {
         switch body {
         case .circle(let c, _), .arc(let c, _, _, _): return c.z
         case .solid(let pts): return pts.first?.z ?? 0
-        case .text(let p, _, _, _, _, _, _, _): return p.z
+        case .text(let p, _, _, _, _, _, _, _, _, _, _): return p.z
         case .attrib(let p, _, _, _): return p.z
         case .insert(_, let p, _, _, _, _): return p.z
         case .polylineHeader(_, let z): return z
@@ -200,9 +203,13 @@ public enum DWGR12Writer {
     private static func optionsOf(_ rec: WRecord) -> UInt16 {
         var o: UInt16 = 0
         switch rec.body {
-        case .text(_, _, _, let rot, let style, let alignH, let alignV, let alignPoint):
+        case .text(_, _, _, let rot, let style, let alignH, let alignV, let alignPoint,
+                   let widthFactor, let oblique, let generation):
             if rot != 0 { o |= 1 }
+            if widthFactor != 1.0 { o |= 2 }
+            if oblique != 0 { o |= 4 }
             if style != nil { o |= 8 }
+            if generation != 0 { o |= 16 }
             if alignH != 0 { o |= 32 }
             if alignPoint != nil { o |= 64 }
             if alignV != 0 { o |= 256 }
@@ -250,12 +257,17 @@ public enum DWGR12Writer {
         case .solid(let pts), .face(let pts):
             let is3d = rec.kind == 22
             for p in pts.prefix(4) { w.point(p, is3d) }
-        case .text(let pos, let value, let height, let rot, let styleIdx, let alignH, let alignV, let alignPoint):
+        case .text(let pos, let value, let height, let rot, let styleIdx, let alignH, let alignV, let alignPoint,
+                   let widthFactor, let oblique, let generation):
             w.point(pos, false)
             w.double(height)
             w.string(value)
+            // Optional fields in option-bit order, as the reader walks them.
             if bit(1) { w.double(rot) }
+            if bit(2) { w.double(widthFactor) }
+            if bit(4) { w.double(oblique) }
             if bit(8), let styleIdx { w.byte(UInt8(truncatingIfNeeded: styleIdx)) }
+            if bit(16) { w.byte(UInt8(truncatingIfNeeded: generation)) }
             if bit(32) { w.byte(UInt8(truncatingIfNeeded: alignH)) }
             if bit(64), let alignPoint { w.point(alignPoint, false) }
             if bit(256) { w.byte(UInt8(truncatingIfNeeded: alignV)) }
@@ -664,10 +676,14 @@ public enum DWGR12Writer {
         // unsupported content, mirroring DWGFileWriter's honesty contract.
         func records(for entity: CADEntity) throws -> [WRecord] {
             let layer = layerIndex(for: entity.layerID)
-            if entity.leaderData != nil || entity.arrayData != nil {
-                // R12 has no leader record type in this codec stage.
-                throw unsupported("leader/array entities")
+            if entity.arrayData != nil {
+                throw unsupported("array entities")
             }
+            // R12 predates the LEADER entity (R13+): fall through to
+            // the primitive path, which bakes the leader's rendered
+            // geometry (path lines, arrowhead, content) into plain
+            // R12 records — the same downgrade the DXF exporter makes
+            // below AC1021. Unsupported baked prims still throw.
             if let blockID = entity.blockID {
                 guard let block = views.lazy.compactMap({
                     $0.document.allBlocks.first { $0.handle == blockID }
@@ -785,14 +801,62 @@ public enum DWGR12Writer {
                     var r = WRecord(kind: 22, layer: layer, body: .face(corners))
                     r.color = color.map { Int16(DXFColorTable.rgbaToACI($0)) }
                     out.append(r)
+                case .rect(let origin, let size, let color):
+                    var header = WRecord(
+                        kind: 19, layer: layer,
+                        body: .polylineHeader(1, -origin.z))
+                    header.color = color.map { Int16(DXFColorTable.rgbaToACI($0)) }
+                    out.append(header)
+                    for corner in [
+                        origin,
+                        Vector3(x: origin.x + size.x, y: origin.y, z: origin.z),
+                        Vector3(x: origin.x + size.x, y: origin.y + size.y, z: origin.z),
+                        Vector3(x: origin.x, y: origin.y + size.y, z: origin.z),
+                    ] {
+                        out.append(WRecord(
+                            kind: 20, layer: layer,
+                            body: .vertex(try bp(corner), 0, 0, 0)))
+                    }
+                    out.append(WRecord(kind: 17, layer: layer, body: .seqEnd))
                 case .text(let pos, let value, let height, let rotation, let style,
                            let alignH, let alignV, _, let color):
-                    guard t == .identity else { throw unsupported("transformed text") }
+                    // Bake the entity transform (standalone texts carry
+                    // placement there), like DWGFileWriter.bakeEntity.
+                    let bakedPos = bakePoint(t, pos)
+                    let scale = t.scale
+                    let hScale = max(abs(scale.x), abs(scale.y), 1e-12)
+                    let bakedRotation = rotation + atan2(t.rawElements[4], t.rawElements[0])
+                    var alignPoint: Vector3?
+                    if alignH == 3 || alignH == 5,
+                       case .double(let fitWidth)? = entity.xdata["dxf.textFitWidth"],
+                       fitWidth > 0 {
+                        let second = Vector3(
+                            x: pos.x + fitWidth * cos(rotation),
+                            y: pos.y + fitWidth * sin(rotation), z: pos.z)
+                        alignPoint = yflip(bakePoint(t, second))
+                    } else if alignH != 0 || alignV != 0 {
+                        alignPoint = yflip(bakedPos)
+                    }
+                    let widthFactor: Double = {
+                        if case .double(let w)? = entity.xdata["dxf.textWidthScale"] { return w }
+                        return 1.0
+                    }()
+                    let obliqueRad: Double = {
+                        if case .double(let deg)? = entity.xdata["dxf.textOblique"] {
+                            return deg * .pi / 180.0
+                        }
+                        return 0
+                    }()
+                    let generation: Int = {
+                        if case .int(let g)? = entity.xdata["dxf.textGenerationFlags"] { return g }
+                        return 0
+                    }()
                     var r = WRecord(
                         kind: 7, layer: layer,
-                        body: .text(yflip(pos), value, height, -rotation,
+                        body: .text(yflip(bakedPos), value, height * hScale, -bakedRotation,
                                     style.flatMap { styleIndexByName[$0] },
-                                    alignH, alignV, (alignH != 0 || alignV != 0) ? yflip(pos) : nil))
+                                    alignH, alignV, alignPoint,
+                                    widthFactor, obliqueRad, generation))
                     r.color = color.map { Int16(DXFColorTable.rgbaToACI($0)) }
                     out.append(r)
                 default:
@@ -826,11 +890,12 @@ public enum DWGR12Writer {
                 body: .blockBegin(Vector3(x: 0, y: 0, z: 0), block.name))
             blockCursor += UInt32(encodeRecord(begin, tables: tablesMeta, sequenceOwner: 0).count)
             blockRecords.append(begin)
-            for prim in block.geometry {
+            for (primIndex, prim) in block.geometry.enumerated() {
                 // Block geometry is stored untransformed on a synthetic entity.
-                let carrier = CADEntity(
+                var carrier = CADEntity(
                     layerID: views.first!.document.allLayers.first?.handle ?? UUID(),
                     localGeometry: [prim])
+                carrier.xdata = block.primitiveXData[primIndex] ?? [:]
                 for rec in try records(for: carrier) {
                     blockCursor += UInt32(encodeRecord(rec, tables: tablesMeta, sequenceOwner: 0).count)
                     blockRecords.append(rec)

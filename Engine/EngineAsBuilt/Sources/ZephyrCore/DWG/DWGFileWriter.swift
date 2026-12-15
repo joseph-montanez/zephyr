@@ -188,7 +188,8 @@ public enum DWGFileWriter {
         }
 
         func writePrim(
-            _ prim: CADPrimitive, common: DWGEntityWriteCommon
+            _ prim: CADPrimitive, common: DWGEntityWriteCommon,
+            textXData: [String: XDataValue] = [:]
         ) -> (DWGObjectWriter, DWGEntityWriteCommon) -> Void {
             func unsupported() -> (DWGObjectWriter, DWGEntityWriteCommon) -> Void {
                 { _, _ in }
@@ -245,7 +246,28 @@ public enum DWGFileWriter {
             case .text(let pos, let text, let height, let rotation, let style, let alignH, let alignV, let mtextWidth, let color):
                 let col = dwgColor(color)
                 let styleHandle = styleHandles[style ?? "Standard"] ?? styleHandles["Standard"] ?? 0
-                if let width = mtextWidth {
+                func xString(_ key: String) -> String? {
+                    if case .string(let s)? = textXData[key] { return s }
+                    return nil
+                }
+                func xDouble(_ key: String) -> Double? {
+                    if case .double(let v)? = textXData[key] { return v }
+                    return nil
+                }
+                func xInt(_ key: String) -> Int? {
+                    if case .int(let v)? = textXData[key] { return v }
+                    return nil
+                }
+                // Same MTEXT classification as DXFWriterBridge: a
+                // zero-width MTEXT (prim width nil) is still an MTEXT
+                // when its xdata says so.
+                let rawMText = xString("dxf.mtextRaw")
+                let isMText = mtextWidth != nil
+                    || rawMText != nil
+                    || text.contains("\n")
+                    || text.contains("\\P")
+                    || xString("dxf.textEntityType")?.uppercased() == "MTEXT"
+                if isMText {
                     let attachment: Int16 = {
                         switch (alignH, alignV) {
                         case (0, 3): return 1
@@ -259,23 +281,57 @@ public enum DWGFileWriter {
                         default: return 9
                         }
                     }()
+                    // Same raw-value resolution as DXFWriterBridge:
+                    // stored raw string, then serialized formatted
+                    // text, then plain text with newlines as \P.
+                    let value: String
+                    if let rawMText, !rawMText.isEmpty {
+                        value = rawMText
+                    } else if let json = xString("dxf.formattedText"),
+                              let jsonData = json.data(using: .utf8),
+                              let formatted = try? JSONDecoder().decode(
+                                FormattedText.self, from: jsonData) {
+                        value = MTEXTFormatter.serialize(formatted)
+                    } else {
+                        value = text
+                            .replacingOccurrences(of: "\r\n", with: "\\P")
+                            .replacingOccurrences(of: "\n", with: "\\P")
+                            .replacingOccurrences(of: "\r", with: "\\P")
+                    }
                     let data = DWGMTextData(
                         insertionPoint: dwgPoint(pos),
                         xDirection: Vector3(x: cos(-rotation), y: sin(-rotation), z: 0),
-                        rectangleWidth: width, height: height,
-                        attachmentPoint: attachment, value: text,
-                        styleHandle: styleHandle)
+                        rectangleWidth: mtextWidth ?? xDouble("dxf.mtextWidth") ?? 0,
+                        height: height,
+                        attachmentPoint: attachment, value: value,
+                        styleHandle: styleHandle,
+                        drawingDirection: Int16(clamping: xInt("dxf.mtextDirection") ?? 1),
+                        lineSpacingStyle: Int16(clamping: xInt("dxf.mtextLineSpacingStyle") ?? 1),
+                        lineSpacingFactor: xDouble("dxf.mtextLineSpacing") ?? 1.0)
                     return { w, common in
                         var c = common; c.color = col
                         w.writeMText(common: c, mtext: data)
                     }
                 }
+                var alignmentPoint = dwgPoint(pos)
+                if alignH == 3 || alignH == 5,
+                   let fitWidth = xDouble("dxf.textFitWidth"), fitWidth > 0 {
+                    // Fit/Aligned: second point one span along the
+                    // baseline from the prim origin (DXFWriterBridge).
+                    let second = Vector3(
+                        x: pos.x + fitWidth * cos(rotation),
+                        y: pos.y + fitWidth * sin(rotation), z: pos.z)
+                    alignmentPoint = dwgPoint(second)
+                }
                 let data = DWGTextData(
-                    insertionPoint: dwgPoint(pos), alignmentPoint: dwgPoint(pos),
+                    insertionPoint: dwgPoint(pos), alignmentPoint: alignmentPoint,
                     height: height, rotation: -rotation, value: text,
                     horizontalAlignment: Int16(alignH),
                     verticalAlignment: Int16(alignV),
-                    styleHandle: styleHandle)
+                    styleHandle: styleHandle,
+                    widthFactor: xDouble("dxf.textWidthScale"),
+                    oblique: xDouble("dxf.textOblique").map { $0 * .pi / 180.0 },
+                    generationFlags: Int16(clamping: xInt("dxf.textGenerationFlags") ?? 0))
                 return { w, common in
                     var c = common; c.color = col
                     w.writeText(common: c, text: data)
@@ -415,12 +471,40 @@ public enum DWGFileWriter {
                         baked = .arc(
                             center: applyTransform(t, c), radius: r * scale.x,
                             startAngle: s + rotation, endAngle: e + rotation, color: color)
+                    case .text(let pos, let value, let height, let rotation,
+                               let style, let ah, let av, let width, let color):
+                        // Standalone texts carry placement in the entity
+                        // transform (DXF import model); bake it back.
+                        let scale = t.scale
+                        let hScale = max(abs(scale.x), abs(scale.y), 1e-12)
+                        baked = .text(
+                            position: applyTransform(t, pos), text: value,
+                            height: height * hScale,
+                            rotation: rotation + atan2(t.rawElements[4], t.rawElements[0]),
+                            style: style, alignH: ah, alignV: av,
+                            mtextWidth: width.map { $0 * hScale }, color: color)
                     default:
                         throw NativeDWGError.notImplemented(
                             "Native DWG write of transformed primitive \(prim)")
                     }
                 }
-                out.append((common, writePrim(baked, common: common)))
+                var primXData = entity.xdata
+                if case .text = baked, t != .identity {
+                    // Width keys are entity-local drawing units; the
+                    // baked prim is world-space, so scale them like the
+                    // prim height/width above.
+                    let scale = t.scale
+                    let hScale = max(abs(scale.x), abs(scale.y), 1e-12)
+                    if hScale != 1 {
+                        if case .double(let w)? = primXData["dxf.mtextWidth"] {
+                            primXData["dxf.mtextWidth"] = .double(w * hScale)
+                        }
+                        if case .double(let w)? = primXData["dxf.textFitWidth"] {
+                            primXData["dxf.textFitWidth"] = .double(w * hScale)
+                        }
+                    }
+                }
+                out.append((common, writePrim(baked, common: common, textXData: primXData)))
             }
             return out
         }
@@ -428,7 +512,7 @@ public enum DWGFileWriter {
         // Model / paper entities in view order.
         var modelWrites: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)] = []
         var paperWrites: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)] = []
-        var insertWrites: [(common: DWGEntityWriteCommon, blockKey: String, data: (point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double), isPaper: Bool)] = []
+        var insertWrites: [(common: DWGEntityWriteCommon, blockKey: String, data: (point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double), isPaper: Bool, attribs: [(layerName: String, data: DWGAttribData)])] = []
         var dimensionsToWrite: [(common: DWGEntityWriteCommon, metadata: CADDimensionMetadata, blockID: UUID?, isPaper: Bool)] = []
         var leadersToWrite: [(common: DWGEntityWriteCommon, data: CADLeaderData, isPaper: Bool)] = []
         for view in views {
@@ -441,8 +525,8 @@ public enum DWGFileWriter {
                 if let leaderBox = entity.leaderData {
                     var common = primCommon(layerID: entity.layerID)
                     common.handle = 0
-                    common.entityMode = 2 // block-owned shorthand; mode 0 entities are dropped by ODA audit
-                    common.lineWeightIndex = 29 // ByLayer (ODA drops lw=0 leaders)
+                    common.entityMode = 2 // block-owned shorthand (owner via block header list)
+                    common.lineWeightIndex = 29 // ByLayer, matching ODA-native records
                     leadersToWrite.append((
                         common: common, data: leaderBox.value, isPaper: isPaper))
                     continue
@@ -450,7 +534,7 @@ public enum DWGFileWriter {
                 if let dimBox = entity.dimensionMetadata {
                     var common = primCommon(layerID: entity.layerID)
                     common.handle = 0
-                    common.entityMode = 2 // block-owned shorthand; mode 0 entities are dropped by ODA audit
+                    common.entityMode = 2 // block-owned shorthand (owner via block header list)
                     common.lineWeightIndex = 29 // ByLayer
                     dimensionsToWrite.append((
                         common: common, metadata: dimBox.value,
@@ -459,10 +543,6 @@ public enum DWGFileWriter {
                 }
                 if let blockID = entity.blockID,
                    let block = view.document.block(for: blockID) {
-                    guard entity.attributeValues.isEmpty else {
-                        throw NativeDWGError.notImplemented(
-                            "Native DWG write of INSERT attribute values")
-                    }
                     let m = entity.transform.rawElements
                     guard abs(m[2]) < 1e-9, abs(m[6]) < 1e-9,
                           abs(m[8]) < 1e-9, abs(m[9]) < 1e-9, m[10] > 0 else {
@@ -471,17 +551,55 @@ public enum DWGFileWriter {
                     }
                     var common = primCommon(layerID: entity.layerID)
                     common.handle = 0
-                    common.entityMode = 2 // block-owned shorthand; mode 0 entities are dropped by ODA audit
+                    common.entityMode = 2 // block-owned shorthand (owner via block header list)
                     let insertPoint = Vector3(
                         x: entity.transform.position.x,
                         y: -entity.transform.position.y,
                         z: entity.transform.position.z)
                     let rotation = -atan2(m[4], m[0])
+                    // ATTRIB rows in definition order, then orphaned
+                    // values by tag (mirrors DXFExporter.writeInsert).
+                    // Placement is block-space carried through the insert
+                    // transform into DWG world coordinates.
+                    var attribRows: [(layerName: String, data: DWGAttribData)] = []
+                    let definedKeys = Set(block.attributeDefinitions.map(\.key))
+                    var orderedAttribs: [(tag: String, value: CADAttributeValue, def: CADAttributeDefinition?)] = []
+                    for def in block.attributeDefinitions {
+                        guard let value = entity.attributeValues[def.key] else { continue }
+                        orderedAttribs.append((tag: def.tag, value: value, def: def))
+                    }
+                    for key in entity.attributeValues.keys.sorted() where !definedKeys.contains(key) {
+                        guard let value = entity.attributeValues[key] else { continue }
+                        orderedAttribs.append((tag: key, value: value, def: nil))
+                    }
+                    let scale = entity.transform.scale
+                    let heightScale = max(abs(scale.x), abs(scale.y), 1e-12)
+                    for row in orderedAttribs {
+                        let blockPos = row.value.position ?? row.def?.position ?? .zero
+                        let worldPos = dwgPoint(entity.transform.transformPoint(blockPos))
+                        let blockHeight = row.value.height ?? row.def?.height ?? 2.5
+                        let worldRotation = entity.transform.rotation
+                            + (row.value.rotation ?? row.def?.rotation ?? 0)
+                        let text = DWGTextData(
+                            insertionPoint: worldPos, alignmentPoint: worldPos,
+                            height: blockHeight * heightScale,
+                            rotation: -worldRotation, value: row.value.value,
+                            horizontalAlignment: Int16(row.def?.alignH ?? 0),
+                            verticalAlignment: Int16(row.def?.alignV ?? 0),
+                            styleHandle: styleHandles[row.def?.style ?? "Standard"]
+                                ?? styleHandles["Standard"] ?? 0)
+                        attribRows.append((
+                            layerName: row.def?.layerName ?? "0",
+                            data: DWGAttribData(
+                                tag: row.tag,
+                                flags: UInt8(clamping: row.def?.flags ?? 0),
+                                fieldLength: 0, text: text)))
+                    }
                     insertWrites.append((
                         common, block.name.uppercased(),
                         (insertPoint, entity.transform.scale.x,
                          entity.transform.scale.y, entity.transform.scale.z, rotation),
-                        isPaper))
+                        isPaper, attribRows))
                 } else {
                     let baked = try bakeEntity(entity)
                     if isPaper { paperWrites.append(contentsOf: baked) }
@@ -492,17 +610,45 @@ public enum DWGFileWriter {
 
         // User block geometry (prims already in block-local coordinates).
         var userBlockWrites: [String: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)]] = [:]
+        // ATTDEF write slots per block, resolved to handles after
+        // planEntities (MULTILEADER block attributes reference them).
+        var attdefWriteSlots: [String: [(tag: String, index: Int)]] = [:]
+        var attdefHandleByBlockTag: [String: UInt64] = [:]
         for key in blockOrder {
             guard let block = blocksByName[key] else { continue }
             var writes: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)] = []
-            for prim in block.geometry {
+            for (primIndex, prim) in block.geometry.enumerated() {
                 guard isSupported(prim) else {
                     throw NativeDWGError.notImplemented(
                         "Native DWG write of block primitive \(prim)")
                 }
                 var common = DWGEntityWriteCommon(handle: 0)
                 common.layerHandle = layerHandles["0"] ?? 0
-                writes.append((common, writePrim(prim, common: common)))
+                writes.append((common, writePrim(
+                    prim, common: common,
+                    textXData: block.primitiveXData[primIndex] ?? [:])))
+            }
+            // ATTDEF records after the block geometry, in authored
+            // order (block space, Y-flipped like other block members).
+            for def in block.attributeDefinitions {
+                var common = DWGEntityWriteCommon(handle: 0)
+                common.layerHandle = layerHandles[def.layerName ?? "0"]
+                    ?? layerHandles["0"] ?? 0
+                common.invisible = def.isInvisible
+                let pos = dwgPoint(def.position)
+                let data = DWGAttDefData(
+                    tag: def.tag, prompt: def.prompt,
+                    flags: UInt8(clamping: def.flags), fieldLength: 0,
+                    text: DWGTextData(
+                        insertionPoint: pos, alignmentPoint: pos,
+                        height: def.height, rotation: -def.rotation,
+                        value: def.defaultValue,
+                        horizontalAlignment: Int16(def.alignH),
+                        verticalAlignment: Int16(def.alignV),
+                        styleHandle: styleHandles[def.style ?? "Standard"]
+                            ?? styleHandles["Standard"] ?? 0))
+                writes.append((common, { w, c in w.writeAttDef(common: c, data: data) }))
+                attdefWriteSlots[key, default: []].append((def.key, writes.count - 1))
             }
             userBlockWrites[key] = writes
         }
@@ -537,22 +683,38 @@ public enum DWGFileWriter {
             var writes = userBlockWrites[key] ?? []
             plan.entityHandles = planEntities(&writes, owner: plan.headerHandle, mode: 0)
             userBlockWrites[key] = writes
+            for slot in attdefWriteSlots[key] ?? [] {
+                attdefHandleByBlockTag["\(key)|\(slot.tag)"] = writes[slot.index].0.handle
+            }
             plan.endHandle = alloc()
             blockPlans.append(plan)
         }
         // Inserts live in model/paper lists; allocate after blocks so their
         // handles exist for block-header insert lists. They are written as
         // extra entities appended to model/paper streams below.
-        var insertPlan: [(common: DWGEntityWriteCommon, blockKey: String, point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double, isPaper: Bool)] = []
+        var insertPlan: [(common: DWGEntityWriteCommon, blockKey: String, point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double, isPaper: Bool, attribs: [(common: DWGEntityWriteCommon, data: DWGAttribData)], seqEndHandle: UInt64)] = []
         for insert in insertWrites {
             var common = insert.common
             common.handle = alloc()
             common.ownerHandle = insert.isPaper ? paperPlan.headerHandle : modelPlan.headerHandle
             insertHandlesByBlock[insert.blockKey, default: []].append(common.handle)
+            // ATTRIB children are owned by the INSERT (not the block
+            // header list): allocate after the insert, then the SEQEND.
+            var plannedAttribs: [(common: DWGEntityWriteCommon, data: DWGAttribData)] = []
+            for row in insert.attribs {
+                var aCommon = DWGEntityWriteCommon(handle: alloc())
+                aCommon.ownerHandle = common.handle
+                aCommon.entityMode = 0
+                aCommon.layerHandle = layerHandles[row.layerName]
+                    ?? layerHandles["0"] ?? 0
+                aCommon.lineWeightIndex = 29 // ByLayer, matching ODA-native records
+                plannedAttribs.append((aCommon, row.data))
+            }
+            let seqEndHandle: UInt64 = plannedAttribs.isEmpty ? 0 : alloc()
             insertPlan.append((
                 common, insert.blockKey, insert.data.point,
                 insert.data.sx, insert.data.sy, insert.data.sz, insert.data.rot,
-                insert.isPaper))
+                insert.isPaper, plannedAttribs, seqEndHandle))
         }
         var dimensionPlan: [(common: DWGEntityWriteCommon, typeCode: Int16, data: DWGDimensionData, isPaper: Bool)] = []
         for dimension in dimensionsToWrite {
@@ -605,21 +767,179 @@ public enum DWGFileWriter {
         }
         var leaderPlan: [(common: DWGEntityWriteCommon, data: DWGEntityDecoders.DWGLeaderData,
                           annotation: (common: DWGEntityWriteCommon, mtext: DWGMTextData)?,
+                          blockAnnotation: (common: DWGEntityWriteCommon, blockKey: String,
+                                            point: Vector3, scale: Double, rotation: Double)?,
                           isPaper: Bool)] = []
+        // MULTILEADER routing mirrors DXFWriterBridge: legacy
+        // single-branch leaders write as LEADER; everything else
+        // writes as MULTILEADER where the format has it (AC1021+).
+        let supportsMultiLeader = target.dxfVersionRaw >= "AC1021"
+        var multiLeaderPlan: [(common: DWGEntityWriteCommon,
+                               data: DWGEntityDecoders.DWGMultiLeaderData,
+                               isPaper: Bool)] = []
+        func planMultiLeader(
+            _ leader: (common: DWGEntityWriteCommon, data: CADLeaderData, isPaper: Bool)
+        ) throws {
+            let cad = leader.data
+            guard supportsMultiLeader else {
+                throw NativeDWGError.notImplemented(
+                    "Native DWG write of multileaders below R2007 (AC1021)")
+            }
+            guard !cad.branches.isEmpty,
+                  cad.branches.allSatisfy({ $0.vertices.count >= 2 }) else {
+                throw NativeDWGError.notImplemented(
+                    "Native DWG write of multileader without branch vertices")
+            }
+            let style = cad.styleOverrides ?? CADLeaderStyle(name: cad.styleName)
+            var d = DWGEntityDecoders.DWGMultiLeaderData()
+            let contentBase = cad.contentBasePosition ?? cad.contentPosition
+            d.roots = cad.branches.enumerated().map { i, branch in
+                var root = DWGEntityDecoders.DWGMultiLeaderData.Root()
+                root.connectionPoint = dwgPoint(branch.vertices.last ?? cad.contentPosition)
+                root.direction = dwgPoint(branch.doglegDirection ?? Vector3(
+                    x: cad.contentPosition.x >= (branch.vertices.last?.x ?? 0) ? 1 : -1,
+                    y: 0, z: 0))
+                root.leaderIndex = Int32(branch.leaderLineIndex ?? i)
+                root.landingDistance = branch.doglegLength ?? style.doglegLength
+                var line = DWGEntityDecoders.DWGMultiLeaderData.Line()
+                line.points = branch.vertices.map { dwgPoint($0) }
+                line.index = Int32(branch.leaderLineIndex ?? i)
+                line.arrowheadSize = style.arrowSize
+                root.lines = [line]
+                return root
+            }
+            d.contentBasePoint = dwgPoint(contentBase)
+            d.contextTextHeight = style.textHeight
+            d.contextArrowheadSize = style.arrowSize
+            d.landingGap = style.contentGap
+            d.basePoint = dwgPoint(contentBase)
+            d.baseDirection = dwgPoint(
+                cad.textDirection ?? Vector3(x: 1, y: 0, z: 0))
+            let textStyleHandle = styleHandles[style.textStyleName]
+                ?? styleHandles["Standard"] ?? 0
+            switch cad.contentType {
+            case .none:
+                d.contentType = 0
+            case .mtext:
+                d.contentType = 2
+                d.hasText = true
+                d.text = (cad.sourceText ?? cad.text)
+                    .replacingOccurrences(of: "\n", with: "\\P")
+                d.contextTextStyleHandle = textStyleHandle
+                d.textLocation = dwgPoint(cad.contentPosition)
+                d.textDirection = dwgPoint(cad.textDirection ?? Vector3(
+                    x: cos(cad.contentRotation), y: sin(cad.contentRotation), z: 0))
+                d.textRotation = -cad.contentRotation
+                d.textWidth = cad.textWidth ?? 0
+                d.contextTextAttachmentPoint = Int16(cad.textAttachmentPoint ?? 1)
+                d.textFlowDirection = Int16(cad.textFlowDirection ?? 5)
+            case .block:
+                d.contentType = 1
+                let names = cad.collectedBlockNames.isEmpty
+                    ? cad.blockName.map { [$0] } ?? []
+                    : cad.collectedBlockNames
+                guard names.count == 1, let name = names.first,
+                      let plan = blockPlans.first(where: {
+                          $0.name.caseInsensitiveCompare(name) == .orderedSame
+                      }) else {
+                    throw NativeDWGError.notImplemented(
+                        "Native DWG write of multileader with unresolved or multiple content blocks")
+                }
+                d.hasBlock = true
+                d.contextBlockHandle = plan.headerHandle
+                d.blockContentHandle = plan.headerHandle
+                d.blockLocation = dwgPoint(cad.contentPosition)
+                let s = style.blockScale
+                d.contextBlockScale = Vector3(x: s, y: s, z: s)
+                d.blockScale = d.contextBlockScale
+                d.contextBlockRotation = -(style.blockRotation + cad.contentRotation)
+                d.blockRotation = -style.blockRotation
+                let blockKey = name.uppercased()
+                d.blockAttributes = (cad.blockAttributes ?? []).compactMap { attr in
+                    guard let defHandle =
+                        attdefHandleByBlockTag["\(blockKey)|\(attr.tag.uppercased())"]
+                    else { return nil }
+                    return DWGEntityDecoders.DWGMultiLeaderData.BlockAttribute(
+                        definitionHandle: defHandle,
+                        text: attr.text.replacingOccurrences(of: "\n", with: "\\P"),
+                        index: Int16(attr.index), width: attr.width)
+                }
+            }
+            d.pathType = switch style.pathType {
+            case .none: 0
+            case .spline: 2
+            case .straight: 1
+            }
+            d.enableLanding = style.landingEnabled
+            d.enableDogleg = style.doglegEnabled
+            d.doglegLength = style.doglegLength
+            d.arrowheadSize = style.arrowSize
+            d.textStyleHandle = textStyleHandle
+            d.leftAttachment = Int16(style.leftAttachment?.rawValue ?? 1)
+            d.rightAttachment = Int16(style.rightAttachment?.rawValue ?? 1)
+            d.contextLeftAttachment = d.leftAttachment
+            d.contextRightAttachment = d.rightAttachment
+            d.textAngleType = Int16(style.textAngleType?.rawValue ?? 0)
+            d.textAlignment = Int16(style.textAlignment?.rawValue ?? 0)
+            d.contextTextAlignment = d.textAlignment
+            d.textFrame = style.textFrameEnabled
+            d.textDirectionNegative = cad.textDirectionNegative ?? false
+            d.textAttachmentPoint = Int16(cad.textAttachmentPoint ?? 1)
+            d.textAttachmentDirection = Int16(style.textAttachmentDirection?.rawValue ?? 0)
+            d.bottomAttachment = Int16(style.bottomAttachment?.rawValue ?? 9)
+            d.topAttachment = Int16(style.topAttachment?.rawValue ?? 9)
+            d.contextBottomAttachment = d.bottomAttachment
+            d.contextTopAttachment = d.topAttachment
+            d.extendLeaderToText = style.extendLeaderToText ?? false
+            var common = leader.common
+            common.handle = alloc()
+            common.ownerHandle = leader.isPaper
+                ? paperPlan.headerHandle : modelPlan.headerHandle
+            multiLeaderPlan.append((common, d, leader.isPaper))
+        }
+
         for leader in leadersToWrite {
             let cad = leader.data
-            guard cad.branches.count == 1, let branch = cad.branches.first,
+            if cad.branches.count != 1 || (!cad.isLegacyLeader && supportsMultiLeader) {
+                try planMultiLeader(leader)
+                continue
+            }
+            guard let branch = cad.branches.first,
                   branch.vertices.count >= 2 else {
                 throw NativeDWGError.notImplemented(
                     "Native DWG write of multi-branch leaders")
             }
-            guard cad.contentType != .block else {
-                throw NativeDWGError.notImplemented(
-                    "Native DWG write of block-content leaders")
-            }
             var annotation: (common: DWGEntityWriteCommon, mtext: DWGMTextData)?
+            var blockAnnotation: (common: DWGEntityWriteCommon, blockKey: String,
+                                  point: Vector3, scale: Double, rotation: Double)?
             var annotationHandle: UInt64 = 0
-            if !cad.text.isEmpty {
+            if cad.contentType == .block {
+                // Legacy LEADER with block annotation: an INSERT of the
+                // content block, referenced by handle (annotation
+                // type 2), emitted just before the leader like the
+                // MTEXT annotation (mirrors DXFWriterBridge).
+                let names = cad.collectedBlockNames.isEmpty
+                    ? cad.blockName.map { [$0] } ?? []
+                    : cad.collectedBlockNames
+                guard names.count == 1, let name = names.first,
+                      blockPlans.contains(where: {
+                          $0.name.caseInsensitiveCompare(name) == .orderedSame
+                      }) else {
+                    throw NativeDWGError.notImplemented(
+                        "Native DWG write of leader with unresolved or multiple content blocks")
+                }
+                var aCommon = leader.common
+                aCommon.handle = alloc()
+                aCommon.ownerHandle = leader.isPaper
+                    ? paperPlan.headerHandle : modelPlan.headerHandle
+                annotationHandle = aCommon.handle
+                insertHandlesByBlock[name.uppercased(), default: []].append(aCommon.handle)
+                let style = cad.styleOverrides
+                blockAnnotation = (
+                    aCommon, name.uppercased(), dwgPoint(cad.contentPosition),
+                    style?.blockScale ?? 1,
+                    -((style?.blockRotation ?? 0) + cad.contentRotation))
+            } else if !cad.text.isEmpty {
                 var aCommon = leader.common
                 aCommon.handle = alloc()
                 aCommon.ownerHandle = leader.isPaper
@@ -643,7 +963,8 @@ public enum DWGFileWriter {
             common.ownerHandle = leader.isPaper
                 ? paperPlan.headerHandle : modelPlan.headerHandle
             var data = DWGEntityDecoders.DWGLeaderData()
-            data.annotationType = cad.text.isEmpty ? 3 : 0
+            data.annotationType = cad.contentType == .block
+                ? 2 : (annotationHandle == 0 ? 3 : 0)
             data.pathType = cad.styleOverrides?.pathType == .spline ? 1 : 0
             data.vertices = branch.vertices.map { dwgPoint($0) }
             data.origin = data.vertices.first ?? .zero
@@ -655,7 +976,34 @@ public enum DWGFileWriter {
             data.arrowheadOn = cad.styleOverrides?.arrowEnabled ?? true
             data.annotationHandle = annotationHandle
             data.dimstyleHandle = dimStyleEntryH
-            leaderPlan.append((common, data, annotation, leader.isPaper))
+            leaderPlan.append((common, data, annotation, blockAnnotation, leader.isPaper))
+        }
+        // Dimensions, leaders (+ annotation MTEXTs) and inserts use the
+        // block-owned entity-mode shorthand, which carries no owner handle
+        // in the record: the block header's owned-entity list (R2004+) and
+        // first/last + prev/next chain (pre-2004) are their only link to a
+        // space. Register them in emission order or ODA purges them as
+        // orphans on rewrite.
+        for index in blockPlans.indices where blockPlans[index].isModel || blockPlans[index].isPaper {
+            let isPaper = blockPlans[index].isPaper
+            for dimension in dimensionPlan where dimension.isPaper == isPaper {
+                blockPlans[index].entityHandles.append(dimension.common.handle)
+            }
+            for leader in leaderPlan where leader.isPaper == isPaper {
+                if let annotation = leader.annotation {
+                    blockPlans[index].entityHandles.append(annotation.common.handle)
+                }
+                if let blockAnnotation = leader.blockAnnotation {
+                    blockPlans[index].entityHandles.append(blockAnnotation.common.handle)
+                }
+                blockPlans[index].entityHandles.append(leader.common.handle)
+            }
+            for ml in multiLeaderPlan where ml.isPaper == isPaper {
+                blockPlans[index].entityHandles.append(ml.common.handle)
+            }
+            for insert in insertPlan where insert.isPaper == isPaper {
+                blockPlans[index].entityHandles.append(insert.common.handle)
+            }
         }
         let handseed = nextHandle
 
@@ -721,7 +1069,9 @@ public enum DWGFileWriter {
                 handle: styleHandles[name]!, owner: styleControlH,
                 style: DWGTextStyleData(
                     name: style.name, fontFile: style.fontFile, bigFontFile: "",
-                    height: 0, widthFactor: 1, obliqueAngle: 0))
+                    height: style.fixedHeight,
+                    widthFactor: style.widthFactor == 0 ? 1 : style.widthFactor,
+                    obliqueAngle: style.obliqueAngle * .pi / 180.0))
         }
         for name in linetypeNames {
             writer.writeLineTypeEntry(
@@ -741,7 +1091,8 @@ public enum DWGFileWriter {
                 handle: plan.headerHandle, owner: blockControlH, name: plan.name,
                 blockEntityHandle: plan.beginHandle, blockEndHandle: plan.endHandle,
                 entityHandles: plan.entityHandles,
-                insertHandles: insertHandlesByBlock[plan.name.uppercased()] ?? [])
+                insertHandles: insertHandlesByBlock[plan.name.uppercased()] ?? [],
+                hasAttributes: !(plan.source?.attributeDefinitions.isEmpty ?? true))
             var beginCommon = DWGEntityWriteCommon(handle: plan.beginHandle)
             beginCommon.ownerHandle = plan.headerHandle
             beginCommon.entityMode = 0
@@ -753,15 +1104,25 @@ public enum DWGFileWriter {
             if plan.isModel { writes = modelWrites }
             else if plan.isPaper { writes = paperWrites }
             else { writes = userBlockWrites[plan.name.uppercased()] ?? [] }
-            for (index, entry) in writes.enumerated() {
-                writer.prevHandle = index > 0 ? writes[index - 1].0.handle : 0
-                writer.nextHandle = index + 1 < writes.count ? writes[index + 1].0.handle : 0
+            // Pre-2004 entity chain: neighbours in the block's full
+            // emission order (writes, dimensions, leaders, inserts).
+            func setChain(_ handle: UInt64) {
+                guard let i = plan.entityHandles.firstIndex(of: handle) else {
+                    writer.prevHandle = 0
+                    writer.nextHandle = 0
+                    return
+                }
+                writer.prevHandle = i > 0 ? plan.entityHandles[i - 1] : 0
+                writer.nextHandle = i + 1 < plan.entityHandles.count
+                    ? plan.entityHandles[i + 1] : 0
+            }
+            for entry in writes {
+                setChain(entry.0.handle)
                 entry.1(writer, entry.0)
             }
             if plan.isModel || plan.isPaper {
                 for dimension in dimensionPlan where dimension.isPaper == plan.isPaper {
-                    writer.prevHandle = 0
-                    writer.nextHandle = 0
+                    setChain(dimension.common.handle)
                     writer.writeDimension(
                         common: dimension.common, typeCode: dimension.typeCode,
                         data: dimension.data)
@@ -769,24 +1130,44 @@ public enum DWGFileWriter {
             }
             if plan.isModel || plan.isPaper {
                 for leader in leaderPlan where leader.isPaper == plan.isPaper {
-                    writer.prevHandle = 0
-                    writer.nextHandle = 0
                     if let annotation = leader.annotation {
+                        setChain(annotation.common.handle)
                         writer.writeMText(common: annotation.common, mtext: annotation.mtext)
                     }
+                    if let blockAnnotation = leader.blockAnnotation,
+                       let blockHandle = blockUUIDByPlanName[blockAnnotation.blockKey] {
+                        setChain(blockAnnotation.common.handle)
+                        writer.writeInsert(
+                            common: blockAnnotation.common,
+                            insertPoint: blockAnnotation.point,
+                            xScale: blockAnnotation.scale,
+                            yScale: blockAnnotation.scale,
+                            zScale: blockAnnotation.scale,
+                            rotation: blockAnnotation.rotation,
+                            blockHandle: blockHandle)
+                    }
+                    setChain(leader.common.handle)
                     writer.writeLeader(common: leader.common, leader: leader.data)
+                }
+            }
+            if plan.isModel || plan.isPaper {
+                for ml in multiLeaderPlan where ml.isPaper == plan.isPaper {
+                    setChain(ml.common.handle)
+                    writer.writeMultiLeader(
+                        common: ml.common, leader: ml.data,
+                        byBlockLinetypeHandle: linetypeHandles["BYBLOCK"] ?? 0)
                 }
             }
             // Inserts owned by this space.
             if plan.isModel || plan.isPaper {
                 for insert in insertPlan where insert.isPaper == plan.isPaper {
                     guard let blockHandle = blockUUIDByPlanName[insert.blockKey] else { continue }
-                    writer.prevHandle = 0
-                    writer.nextHandle = 0
+                    setChain(insert.common.handle)
                     writer.writeInsert(
                         common: insert.common, insertPoint: insert.point,
                         xScale: insert.sx, yScale: insert.sy, zScale: insert.sz,
-                        rotation: insert.rot, blockHandle: blockHandle)
+                        rotation: insert.rot, blockHandle: blockHandle,
+                        attribs: insert.attribs, seqEndHandle: insert.seqEndHandle)
                 }
             }
             var endCommon = DWGEntityWriteCommon(handle: plan.endHandle)

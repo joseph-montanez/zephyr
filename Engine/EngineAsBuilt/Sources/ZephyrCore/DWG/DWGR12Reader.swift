@@ -306,7 +306,9 @@ public enum DWGR12Reader {
     private enum R12Body {
         case prims([CADPrimitive])
         case text(position: Vector3, value: String, height: Double, rotation: Double,
-                  style: String?, alignH: Int, alignV: Int, tag: String?, isAttrib: Bool)
+                  style: String?, alignH: Int, alignV: Int, tag: String?, isAttrib: Bool,
+                  alignmentPoint: Vector3?, widthFactor: Double?, oblique: Double?,
+                  generation: Int)
         case insert(blockName: String, point: Vector3, xScale: Double, yScale: Double,
                     zScale: Double, rotation: Double, columns: Int, rows: Int,
                     columnSpacing: Double, rowSpacing: Double, hasAttribs: Bool)
@@ -523,22 +525,27 @@ public enum DWGR12Reader {
             var alignH = 0
             var alignV = 0
             var alignPoint: Vector3?
+            var widthFactor: Double?
+            var oblique: Double?
+            var generation = 0
             if bit(1 << shift) { rotation = try r.double() }
-            if bit(2 << shift) { _ = try r.double() } // width factor
-            if bit(4 << shift) { _ = try r.double() } // oblique
+            if bit(2 << shift) { widthFactor = try r.double() }
+            if bit(4 << shift) { oblique = try r.double() }
             if bit(8 << shift) {
                 let idx = Int(try r.byte())
                 if idx < tables.styleNames.count { style = tables.styleNames[idx] }
             }
-            if bit(16 << shift) { _ = try r.byte() } // generation
+            if bit(16 << shift) { generation = Int(try r.byte()) }
             if bit(32 << shift) { alignH = Int(try r.byte()) }
             if bit(64 << shift) { alignPoint = try point2(elevation) }
             if bit(128 << shift) { _ = try point3(true, 1) }
             if bit(256 << shift) { alignV = Int(try r.byte()) }
             record.body = .text(
-                position: yflip(alignPoint ?? pos), value: value,
+                position: yflip(pos), value: value,
                 height: height, rotation: -rotation, style: style,
-                alignH: alignH, alignV: alignV, tag: tag, isAttrib: kind == 16)
+                alignH: alignH, alignV: alignV, tag: tag, isAttrib: kind == 16,
+                alignmentPoint: alignPoint.map(yflip),
+                widthFactor: widthFactor, oblique: oblique, generation: generation)
         case 12: // BLOCK
             let base = try point2(elevation)
             if bit(2) { _ = try r.string() }
@@ -706,7 +713,7 @@ public enum DWGR12Reader {
                 isFrozen: flags & 1 != 0,
                 freezeInNewViewports: flags & 2 != 0,
                 isLocked: flags & 4 != 0,
-                color: DXFColorTable.aciToRGBA(Int32(abs(Int(colorRaw))), color24: 0))
+                color: DXFColorTable.aciToRGBA(Int32(abs(Int(colorRaw))), color24: -1))
             layers.append(layer)
             layerUUIDByName[layer.name.uppercased()] = layer.handle
         }
@@ -720,7 +727,7 @@ public enum DWGR12Reader {
         func colorFor(_ record: R12Record) -> ColorRGBA? {
             guard let byte = record.colorByte else { return nil }
             if byte == 0 { return nil } // BYBLOCK
-            return DXFColorTable.aciToRGBA(Int32(abs(Int(byte))), color24: 0)
+            return DXFColorTable.aciToRGBA(Int32(abs(Int(byte))), color24: -1)
         }
         func recolored(_ prims: [CADPrimitive], _ record: R12Record) -> [CADPrimitive] {
             guard let color = colorFor(record) else { return prims }
@@ -748,6 +755,7 @@ public enum DWGR12Reader {
         func assemble(
             _ walked: [R12Record],
             resolveBlock: ((String) -> (UUID, BoundingBox3D?)?)? = nil,
+            standalone: Bool = false,
             into sink: (CADEntity, Bool) -> Void
         ) {
             var i = 0
@@ -764,17 +772,66 @@ public enum DWGR12Reader {
                         layerID: layerID(record),
                         localGeometry: recolored(prims, record)), record.isPaper)
                 case .text(let pos, let value, let height, let rotation,
-                           let style, let alignH, let alignV, _, let isAttrib):
+                           let style, let alignH, let alignV, let tag, let isAttrib,
+                           let alignmentPoint, let widthFactor, let oblique,
+                           let generation):
                     if isAttrib { break } // stray ATTRIB outside INSERT
-                    guard !value.isEmpty else { break }
+                    // Same cleaning + anchoring as DXFEntityConverter.
+                    // convertText: fit/aligned anchor at the first
+                    // point, any other nonzero alignment at the second.
+                    let cleaned = DXFEntityConverter.cleanTextFormatting(
+                        value, entityType: .tEXT)
+                    guard !cleaned.isEmpty else { break }
                     report.decodedEntities += 1
-                    sink(CADEntity(
+                    let isFitAligned = alignH == 3 || alignH == 5
+                    let useAlignment = !isFitAligned && (alignH != 0 || alignV != 0)
+                    let anchor = useAlignment ? (alignmentPoint ?? pos) : pos
+                    // DXF importer TEXT key set; R12's absent-field
+                    // defaults (width 1.0, oblique 0) match DXF's, so
+                    // the override flags are unconditional.
+                    var xdata: [String: XDataValue] = [
+                        "dxf.text": .string(cleaned),
+                        "dxf.textEntityType": .string(tag != nil ? "ATTDEF" : "TEXT"),
+                        "dxf.textHeight": .double(height),
+                        "dxf.textHeightOverride": .int(1),
+                        "dxf.alignH": .int(alignH),
+                        "dxf.alignV": .int(alignV),
+                        "dxf.textWidthScale": .double(widthFactor ?? 1.0),
+                        "dxf.textWidthScaleOverride": .int(1),
+                        "dxf.textOblique": .double((oblique ?? 0) * 180.0 / .pi),
+                        "dxf.textObliqueOverride": .int(1),
+                        "dxf.textGenerationFlags": .int(generation),
+                    ]
+                    if isFitAligned, let alignmentPoint {
+                        let span = alignmentPoint.distance(to: pos)
+                        if span > 1e-12 {
+                            xdata["dxf.textFitWidth"] = .double(span)
+                        }
+                    }
+                    if let style { xdata["dxf.textStyle"] = .string(style) }
+                    if let tag {
+                        xdata["dxf.attributeType"] = .string("ATTDEF")
+                        xdata["dxf.attributeTag"] = .string(tag)
+                    }
+                    var entity = CADEntity(
                         layerID: layerID(record),
                         localGeometry: recolored([.text(
-                            position: pos, text: value,
-                            height: height > 0 ? height : 2.5, rotation: rotation,
+                            position: standalone ? .zero : anchor, text: cleaned,
+                            height: height > 0 ? height : 2.5,
+                            rotation: standalone ? 0 : rotation,
                             style: style, alignH: alignH, alignV: alignV,
-                            mtextWidth: nil)], record)), record.isPaper)
+                            mtextWidth: nil)], record))
+                    if standalone {
+                        // DXF import model: placement in the entity
+                        // transform, geometry at the origin.
+                        var t = Transform3D.translated(by: anchor)
+                        if abs(rotation) > 1e-12 {
+                            t = t.multiplying(by: .rotated(by: rotation))
+                        }
+                        entity.transform = t
+                    }
+                    entity.xdata = xdata
+                    sink(entity, record.isPaper)
                 case .polylineHeader(let flags):
                     var vertices: [CADPolylineVertex] = []
                     while i < walked.count {
@@ -802,7 +859,7 @@ public enum DWGR12Reader {
                     var values: [String: CADAttributeValue] = [:]
                     if hasAttribs {
                         while i < walked.count {
-                            if case .text(_, let value, _, _, _, _, _, let tag, true) = walked[i].body {
+                            if case .text(_, let value, _, _, _, _, _, let tag, true, _, _, _, _) = walked[i].body {
                                 if let tag { values[tag.uppercased()] = CADAttributeValue(value: value) }
                                 i += 1
                             } else if case .seqEnd = walked[i].body {
@@ -894,8 +951,13 @@ public enum DWGR12Reader {
             }
             if name.isEmpty { name = "Block_\(beginRecord.address)" }
             var geometry: [CADPrimitive] = []
+            var primXData: [Int: [String: XDataValue]] = [:]
             assemble(inner) { entity, _ in
-                geometry.append(contentsOf: entity.localGeometry ?? [])
+                let prims = entity.localGeometry ?? []
+                if prims.count == 1, !entity.xdata.isEmpty {
+                    primXData[geometry.count] = entity.xdata
+                }
+                geometry.append(contentsOf: prims)
             }
             let base = yflip(basePoint)
             if base != Vector3(x: 0, y: 0, z: 0) {
@@ -926,7 +988,8 @@ public enum DWGR12Reader {
                     }
                 }
             }
-            let block = CADBlock(name: name, geometry: geometry)
+            let block = CADBlock(
+                name: name, geometry: geometry, primitiveXData: primXData)
             blocks.append(block)
             blockUUIDByName[name.uppercased()] = block.handle
         }
@@ -939,7 +1002,7 @@ public enum DWGR12Reader {
                   let block = blocks.first(where: { $0.handle == blockID })
             else { return nil }
             return (blockID, block.localBoundingBox)
-        }) { entity, isPaper in
+        }, standalone: true) { entity, isPaper in
             if isPaper { paperEntities.append(entity) } else { modelEntities.append(entity) }
         }
 

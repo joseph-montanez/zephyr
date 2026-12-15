@@ -20,7 +20,10 @@ final class DWGBackendTests: XCTestCase {
         }
     }
 
-    func testBackendDefaultsToODAWhenUnset() {
+    func testBackendDefaultsToODAWhenUnset() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["ZEPHYR_DWG_BACKEND"] != nil,
+            "ZEPHYR_DWG_BACKEND override is set for this process")
         let saved = savedBackend()
         UserDefaults.standard.removeObject(forKey: Self.backendKey)
         defer { restoreBackend(saved) }
@@ -28,7 +31,21 @@ final class DWGBackendTests: XCTestCase {
         XCTAssertFalse(DWGBackend.useNative)
     }
 
-    func testBackendPersistsRoundtrip() {
+    func testEnvironmentOverrideMirrorsProcessEnv() {
+        let raw = ProcessInfo.processInfo.environment["ZEPHYR_DWG_BACKEND"]
+        XCTAssertEqual(
+            DWGBackend.environmentOverride?.rawValue, raw?.lowercased(),
+            "the accessor must report exactly what the getter honors")
+        if let pinned = DWGBackend.environmentOverride {
+            XCTAssertEqual(DWGBackend.current, pinned,
+                           "a pinned backend must win over the stored value")
+        }
+    }
+
+    func testBackendPersistsRoundtrip() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["ZEPHYR_DWG_BACKEND"] != nil,
+            "ZEPHYR_DWG_BACKEND override wins over the stored value")
         let saved = savedBackend()
         defer { restoreBackend(saved) }
         DWGBackend.current = .native
@@ -38,7 +55,10 @@ final class DWGBackendTests: XCTestCase {
         XCTAssertEqual(DWGBackend.current, .oda)
     }
 
-    func testFunnelAvailabilityMirrorsODAUnderODABackend() {
+    func testFunnelAvailabilityMirrorsODAUnderODABackend() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["ZEPHYR_DWG_BACKEND"] != nil,
+            "ZEPHYR_DWG_BACKEND override wins over the stored value")
         let saved = savedBackend()
         defer { restoreBackend(saved) }
         DWGBackend.current = .oda

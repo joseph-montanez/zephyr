@@ -813,6 +813,38 @@ final class BlockLODTests: XCTestCase {
         XCTAssertEqual(xs.max()!, max(titleAdv, bodyAdv), accuracy: 0.05)
     }
 
+    func testFormattedSolidIndentsAreDrawingUnits() throws {
+        // The LOD box must apply \p indents as drawing units scaled by
+        // worldScale — not multiplied by the text height — or the
+        // far-zoom block drifts from the glyph ink it stands in for.
+        let font = try loadFontFixture("simplex.shx")
+        func solidMinX(firstLineIndent: Double?, worldScale: Double) throws -> Double {
+            let ft = FormattedText(
+                styleName: nil, defaultFont: "simplex.shx", defaultHeight: 0.6,
+                defaultColor: .white,
+                paragraphs: [FormattedParagraph(
+                    alignment: 0, firstLineIndent: firstLineIndent,
+                    runs: [FormattedTextRun(text: "E-01")])])
+            let spec = try XCTUnwrap(TextLOD.formattedSolidSpec(
+                formatted: ft, worldScale: worldScale,
+                defaultFontFile: "simplex.shx", styleFont: font,
+                textStyleFonts: [:], entityWidthFactor: 1,
+                entityAlignH: 0, entityAlignV: 2, maxWidth: nil,
+                lineSpacingFactor: 1, lineSpacingStyle: 1,
+                origin: Vector3(x: 100, y: 0, z: 0), rotation: 0,
+                minWorld: 0, renderOrigin: .zero, z: 0,
+                color: (255, 255, 255, 255), isTrueColor: false))
+            return spec.corners.map { Double($0.x) }.min()!
+        }
+        for worldScale in [1.0, 2.0] {
+            let base = try solidMinX(firstLineIndent: nil, worldScale: worldScale)
+            let indented = try solidMinX(
+                firstLineIndent: -0.63499, worldScale: worldScale)
+            XCTAssertEqual(indented - base, -0.63499 * worldScale, accuracy: 0.02,
+                "LOD box must shift by indent * worldScale at scale \(worldScale)")
+        }
+    }
+
     func testFormattedBlockCoversLegibleInk() async throws {
         let snapshot = try formattedTextSnapshot()
         let far = await CADRendererBridge.computeSpecs(

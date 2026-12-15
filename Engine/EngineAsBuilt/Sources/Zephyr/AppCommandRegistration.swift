@@ -41,6 +41,22 @@ struct AppCommandRegistration {
             factory: { AutoContrastCommand() }
         )
 
+        // Switch DWG I/O between ODA FileConverter and the built-in
+        // native codec; reloads the active DWG tab for A/B testing.
+        let dwgBackendDescriptor = CommandDescriptor(
+            canonicalName: "DWGBACKEND",
+            aliases: ["DWGIO"],
+            category: .settings,
+            syntax: "[ODA|Native]",
+            description: "Switch DWG I/O between ODA FileConverter and the built-in codec (reloads the active DWG)"
+        )
+        engine.commandProcessor.registerFeatureCommand(
+            name: "DWGBACKEND",
+            aliases: ["DWGIO"],
+            descriptor: dwgBackendDescriptor,
+            factory: { DWGBackendCommand() }
+        )
+
         // --- Modify commands ---
         engine.commandProcessor.registerFeatureCommand(
             name: "JOIN",

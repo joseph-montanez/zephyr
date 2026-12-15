@@ -172,6 +172,31 @@ public struct DWGTextData: Sendable {
     public var horizontalAlignment: Int16
     public var verticalAlignment: Int16
     public var styleHandle: UInt64
+    /// Extrusion (normal); negative Z mirrors the text plane.
+    public var normal: Vector3 = Vector3(x: 0, y: 0, z: 1)
+    /// Entity width factor, nil when defaulted in the record.
+    public var widthFactor: Double? = nil
+    /// Oblique angle in radians (DWG convention), nil when defaulted.
+    public var oblique: Double? = nil
+    /// Text generation flags (DXF 71 semantics).
+    public var generationFlags: Int16 = 0
+}
+
+/// ATTRIB payload (DWG coordinates): text data plus tag/flags.
+public struct DWGAttribData: Sendable {
+    public var tag: String
+    public var flags: UInt8
+    public var fieldLength: Int16
+    public var text: DWGTextData
+}
+
+/// ATTDEF payload (DWG coordinates): attrib fields plus the prompt.
+public struct DWGAttDefData: Sendable {
+    public var tag: String
+    public var prompt: String
+    public var flags: UInt8
+    public var fieldLength: Int16
+    public var text: DWGTextData
 }
 
 public struct DWGMTextData: Sendable {
@@ -182,6 +207,13 @@ public struct DWGMTextData: Sendable {
     public var attachmentPoint: Int16
     public var value: String
     public var styleHandle: UInt64
+    /// Drawing direction (DXF 72: 1 = left-to-right, 3 = top-to-bottom,
+    /// 5 = by style).
+    public var drawingDirection: Int16 = 1
+    /// Line spacing style (DXF 73: 1 = at least, 2 = exact).
+    public var lineSpacingStyle: Int16 = 1
+    /// Line spacing factor (DXF 44).
+    public var lineSpacingFactor: Double = 1.0
 }
 
 extension DWGEntityDecoders {
@@ -331,14 +363,14 @@ extension DWGEntityDecoders {
             let iy = r.readRawDouble()
             let ax = r.readRawDouble()
             let ay = r.readRawDouble()
-            _ = r.read3BitDouble() // normal
+            let normal = r.read3BitDouble()
             _ = r.readBitDouble() // thickness
-            _ = r.readBitDouble() // oblique
+            let oblique = r.readBitDouble()
             let rotation = r.readBitDouble()
             let height = r.readBitDouble()
-            _ = r.readBitDouble() // width factor
+            let widthFactor = r.readBitDouble()
             let value = r.readVariableText()
-            _ = r.readBitShort() // generation
+            let generation = r.readBitShort()
             let alignH = r.readBitShort()
             let alignV = r.readBitShort()
             return DWGTextData(
@@ -346,7 +378,9 @@ extension DWGEntityDecoders {
                 alignmentPoint: Vector3(x: ax, y: ay, z: elevation),
                 height: height, rotation: rotation, value: value,
                 horizontalAlignment: alignH, verticalAlignment: alignV,
-                styleHandle: 0)
+                styleHandle: 0, normal: normal,
+                widthFactor: widthFactor, oblique: oblique,
+                generationFlags: generation)
         }
         let flags = r.readByte()
         let elevation = flags & 0x01 == 0 ? r.readRawDouble() : 0.0
@@ -357,14 +391,14 @@ extension DWGEntityDecoders {
             ax = r.readBitDoubleWithDefault(ix)
             ay = r.readBitDoubleWithDefault(iy)
         }
-        _ = r.readBitExtrusion()
+        let normal = r.readBitExtrusion()
         _ = r.readBitThickness()
-        if flags & 0x04 == 0 { _ = r.readRawDouble() } // oblique
+        let oblique: Double? = flags & 0x04 == 0 ? r.readRawDouble() : nil
         let rotation = flags & 0x08 == 0 ? r.readRawDouble() : 0.0
         let height = r.readRawDouble()
-        if flags & 0x10 == 0 { _ = r.readRawDouble() } // width factor
+        let widthFactor: Double? = flags & 0x10 == 0 ? r.readRawDouble() : nil
         let value = r.readVariableText()
-        if flags & 0x20 == 0 { _ = r.readBitShort() } // generation
+        let generation: Int16 = flags & 0x20 == 0 ? r.readBitShort() : 0
         let alignH: Int16 = flags & 0x40 == 0 ? r.readBitShort() : 0
         let alignV: Int16 = flags & 0x80 == 0 ? r.readBitShort() : 0
         return DWGTextData(
@@ -372,7 +406,9 @@ extension DWGEntityDecoders {
             alignmentPoint: Vector3(x: ax, y: ay, z: elevation),
             height: height, rotation: rotation, value: value,
             horizontalAlignment: alignH, verticalAlignment: alignV,
-            styleHandle: 0)
+            styleHandle: 0, normal: normal,
+            widthFactor: widthFactor, oblique: oblique,
+            generationFlags: generation)
     }
 
     public static func readText(_ r: DWGMergedReader, r13_14Only: Bool) -> DWGTextData {
@@ -381,8 +417,96 @@ extension DWGEntityDecoders {
         return data
     }
 
-    /// ATTRIB body: returns (tag, text data). Multiline R2018 attributes
-    /// (att_type > 1) are not yet followed into the embedded MTEXT.
+    /// Embedded MTEXT payload of a multiline R2018 attribute
+    /// (AcDbMTextObjectEmbedded): common entity data starting at
+    /// Entmode, then the R2018 MTEXT body. Port of acadrust
+    /// read_embedded_mtext.
+    public static func readEmbeddedMText(_ r: DWGMergedReader) -> DWGMTextData {
+        let entmode = r.main.read2Bits()
+        if entmode == 0 { _ = r.readHandle() }
+        let reactors = r.checkedCount(Int64(r.readBitLong()))
+        for _ in 0..<reactors { _ = r.readHandle() }
+        if !r.readBit() { _ = r.readHandle() } // xdictionary
+        _ = r.readBit() // has_ds_data
+        let enc = r.readEnColor()
+        if enc.hasBook { _ = r.readHandle() }
+        _ = r.readBitDouble() // linetype scale
+        _ = r.readHandle() // layer
+        if r.main.read2Bits() == 0b11 { _ = r.readHandle() } // linetype
+        if r.main.read2Bits() == 0b11 { _ = r.readHandle() } // material
+        _ = r.readByte() // shadow flags
+        if r.main.read2Bits() == 0b11 { _ = r.readHandle() } // plotstyle
+        for _ in 0..<3 { if r.readBit() { _ = r.readHandle() } } // visual styles
+        _ = r.readBitShort() // invisible
+        _ = r.readByte() // lineweight
+
+        let insertion = r.read3BitDouble()
+        _ = r.read3BitDouble() // normal
+        let xDirection = r.read3BitDouble()
+        let rectWidth = r.readBitDouble()
+        _ = r.readBitDouble() // rectangle height
+        let height = r.readBitDouble()
+        let attachment = r.readBitShort()
+        let drawingDirection = r.readBitShort()
+        _ = r.readBitDouble() // extents width
+        _ = r.readBitDouble() // extents height
+        let value = r.readVariableText()
+        let styleHandle = r.readHandle()
+        let lineSpacingStyle = r.readBitShort()
+        let lineSpacingFactor = r.readBitDouble()
+        _ = r.readBit() // unknown bit
+        let bgFlags = r.readBitLong()
+        if bgFlags & 0x01 != 0 || bgFlags & 0x10 != 0 {
+            _ = r.readBitDouble()
+            _ = r.readCmColor()
+            _ = r.readBitLong()
+        }
+        if r.readBit() { // is_not_annotative payload
+            _ = r.readBitShort()
+            _ = r.readBit()
+            _ = r.readHandle()
+            _ = r.readBitLong()
+            _ = r.read3BitDouble()
+            _ = r.read3BitDouble()
+            _ = r.readBitDouble()
+            _ = r.readBitDouble()
+            _ = r.readBitDouble()
+            _ = r.readBitDouble()
+            let columnType = r.readBitShort()
+            if columnType != 0 {
+                let columnCount = r.checkedCount(Int64(r.readBitLong()))
+                _ = r.readBitDouble()
+                _ = r.readBitDouble()
+                let autoHeight = r.readBit()
+                _ = r.readBit()
+                if columnType == 2 && !autoHeight {
+                    for _ in 0..<columnCount { _ = r.readBitDouble() }
+                }
+            }
+        }
+        return DWGMTextData(
+            insertionPoint: insertion, xDirection: xDirection,
+            rectangleWidth: rectWidth, height: height,
+            attachmentPoint: attachment, value: value, styleHandle: styleHandle,
+            drawingDirection: drawingDirection,
+            lineSpacingStyle: lineSpacingStyle,
+            lineSpacingFactor: lineSpacingFactor)
+    }
+
+    /// After a multiline attribute's embedded MTEXT: annotative data
+    /// size (BS) and, when nonzero, its payload.
+    private static func skipAttributeAnnotativeData(_ r: DWGMergedReader) {
+        let size = r.readBitShort()
+        if size > 0 {
+            _ = r.readBytes(Int(size))
+            _ = r.readHandle()
+            _ = r.readBitShort()
+        }
+    }
+
+    /// ATTRIB body: returns (tag, text data). For multiline R2018
+    /// attributes (att_type > 1) the text value comes from the
+    /// embedded MTEXT, replacing the truncated first line.
     public static func readAttrib(
         _ r: DWGMergedReader, r13_14Only: Bool, r2007Plus: Bool,
         r2010Plus: Bool, r2018Plus: Bool
@@ -390,12 +514,46 @@ extension DWGEntityDecoders {
         var data = readTextData(r, r13_14Only: r13_14Only)
         data.styleHandle = r.readHandle()
         if r2010Plus { _ = r.readByte() } // att version
-        if r2018Plus { _ = r.readByte() } // att type (multiline not yet followed)
+        if r2018Plus {
+            let attType = r.readByte()
+            if attType > 1 {
+                data.value = readEmbeddedMText(r).value
+                skipAttributeAnnotativeData(r)
+            }
+        }
         let tag = r.readVariableText()
         _ = r.readBitShort() // field length
         _ = r.readByte() // flags
         if r2007Plus { _ = r.readBit() } // lock position
         return (tag, data)
+    }
+
+    /// ATTDEF body: the ATTRIB common attribute data plus the R2010+
+    /// second version byte and the prompt. Multiline R2018 definitions
+    /// take their default value from the embedded MTEXT.
+    public static func readAttDef(
+        _ r: DWGMergedReader, r13_14Only: Bool, r2007Plus: Bool,
+        r2010Plus: Bool, r2018Plus: Bool
+    ) -> DWGAttDefData {
+        var data = readTextData(r, r13_14Only: r13_14Only)
+        data.styleHandle = r.readHandle()
+        if r2010Plus { _ = r.readByte() } // att version
+        if r2018Plus {
+            let attType = r.readByte()
+            if attType > 1 {
+                data.value = readEmbeddedMText(r).value
+                skipAttributeAnnotativeData(r)
+            }
+        }
+        let tag = r.readVariableText()
+        let fieldLength = r.readBitShort()
+        let flags = r.readByte()
+        if r2007Plus { _ = r.readBit() } // lock position
+        if r2010Plus { _ = r.readByte() } // attdef version
+        let prompt = r.readVariableText()
+        return DWGAttDefData(
+            tag: tag, prompt: prompt, flags: flags,
+            fieldLength: fieldLength, text: data)
     }
 
     public static func readMText(
@@ -409,14 +567,16 @@ extension DWGEntityDecoders {
         if r2007Plus { _ = r.readBitDouble() } // rectangle height
         let height = r.readBitDouble()
         let attachment = r.readBitShort()
-        _ = r.readBitShort() // drawing direction
+        let drawingDirection = r.readBitShort()
         _ = r.readBitDouble() // extents height
         _ = r.readBitDouble() // extents width
         let value = r.readVariableText()
         let styleHandle = r.readHandle()
+        var lineSpacingStyle: Int16 = 1
+        var lineSpacingFactor = 1.0
         if r2000Plus {
-            _ = r.readBitShort()
-            _ = r.readBitDouble()
+            lineSpacingStyle = r.readBitShort()
+            lineSpacingFactor = r.readBitDouble()
             _ = r.readBit()
         }
         if r2004Plus {
@@ -456,7 +616,10 @@ extension DWGEntityDecoders {
         return DWGMTextData(
             insertionPoint: insertion, xDirection: xDirection,
             rectangleWidth: rectWidth, height: height,
-            attachmentPoint: attachment, value: value, styleHandle: styleHandle)
+            attachmentPoint: attachment, value: value, styleHandle: styleHandle,
+            drawingDirection: drawingDirection,
+            lineSpacingStyle: lineSpacingStyle,
+            lineSpacingFactor: lineSpacingFactor)
     }
 
     // MARK: Polylines (header records; vertices are separate records)
@@ -769,6 +932,13 @@ extension DWGEntityDecoders {
         public var textHeight: Double = 0
         public var textWidth: Double = 0
         public var hooklineOnXDir = false
+        /// DXF 75 hookline flag. DWG records do not store it (the two
+        /// trailing bits after the arrowhead-type short are zero even
+        /// on hookline leaders in AutoCAD-authored files); AutoCAD and
+        /// ODA derive it: an MTEXT/tolerance-annotated leader has a
+        /// hookline when its last segment is more than 15 degrees from
+        /// horizontal. `readLeader` derives it the same way.
+        public var hooklineOn = false
         public var arrowheadOn = true
         public var dimasz: Double = 0
         public var annotationHandle: UInt64 = 0
@@ -814,7 +984,275 @@ extension DWGEntityDecoders {
         }
         data.annotationHandle = r.readHandle()
         data.dimstyleHandle = r.readHandle()
+        data.hooklineOn = Self.derivedHooklineOn(data)
         return data
+    }
+
+    /// DXF 75 derivation (AutoCAD/ODA `hasHookLine`): only MTEXT (0)
+    /// and tolerance (1) annotated leaders hook, and only when the
+    /// last segment (the end tangent for a splined leader) is more
+    /// than 15 degrees from the horizontal direction. Verified
+    /// handle-by-handle against the ODA DXF export of an
+    /// AutoCAD-authored AC1027 file (109/109 leaders).
+    public static func derivedHooklineOn(_ data: DWGLeaderData) -> Bool {
+        guard data.annotationType == 0 || data.annotationType == 1,
+              data.vertices.count >= 2,
+              let last = data.vertices.last
+        else { return false }
+        let segment = last - data.vertices[data.vertices.count - 2]
+        let segmentLength = segment.magnitude
+        guard segmentLength > 1e-12 else { return false }
+        let horizontal = data.horizontalDirection
+        let horizontalLength = horizontal.magnitude
+        guard horizontalLength > 1e-12 else { return false }
+        let cosine = abs(segment.dot(horizontal)
+            / (segmentLength * horizontalLength))
+        let angleDegrees = acos(min(1, cosine)) * 180 / Double.pi
+        return angleDegrees > 15
+    }
+
+    // MARK: - MultiLeader (port of acadrust read_multileader)
+
+    public struct DWGMultiLeaderData: Sendable {
+        public struct Line: Sendable {
+            public var points: [Vector3] = []
+            public var index: Int32 = 0
+            public var pathType: Int16 = 0
+            public var arrowheadSize: Double = 0
+            public var arrowheadHandle: UInt64 = 0
+        }
+        public struct Root: Sendable {
+            public var connectionPoint: Vector3 = .zero
+            public var direction: Vector3 = Vector3(x: 1, y: 0, z: 0)
+            public var leaderIndex: Int32 = 0
+            public var landingDistance: Double = 0
+            public var lines: [Line] = []
+        }
+        public struct BlockAttribute: Sendable {
+            public var definitionHandle: UInt64 = 0
+            public var text: String = ""
+            public var index: Int16 = 0
+            public var width: Double = 0
+        }
+        // Annotation context
+        public var roots: [Root] = []
+        public var contextScaleFactor: Double = 1
+        public var contentBasePoint: Vector3 = .zero
+        public var contextTextHeight: Double = 0
+        public var contextArrowheadSize: Double = 0
+        public var landingGap: Double = 0
+        public var contextLeftAttachment: Int16 = 0
+        public var contextRightAttachment: Int16 = 0
+        public var contextTextAlignment: Int16 = 0
+        public var hasText = false
+        public var text: String = ""
+        public var contextTextStyleHandle: UInt64 = 0
+        public var textLocation: Vector3 = .zero
+        public var textDirection: Vector3 = Vector3(x: 1, y: 0, z: 0)
+        public var textRotation: Double = 0
+        public var textWidth: Double = 0
+        public var contextTextAttachmentPoint: Int16 = 1
+        public var textFlowDirection: Int16 = 5
+        public var hasBlock = false
+        public var contextBlockHandle: UInt64 = 0
+        public var blockLocation: Vector3 = .zero
+        public var contextBlockScale: Vector3 = Vector3(x: 1, y: 1, z: 1)
+        public var contextBlockRotation: Double = 0
+        public var basePoint: Vector3 = .zero
+        public var baseDirection: Vector3 = .zero
+        public var contextTopAttachment: Int16 = 9
+        public var contextBottomAttachment: Int16 = 9
+        // Common data
+        public var styleHandle: UInt64 = 0
+        public var pathType: Int16 = 0
+        public var enableLanding = true
+        public var enableDogleg = true
+        public var doglegLength: Double = 0
+        public var arrowheadHandle: UInt64 = 0
+        public var arrowheadSize: Double = 0
+        public var contentType: Int16 = 0
+        public var textStyleHandle: UInt64 = 0
+        public var leftAttachment: Int16 = 0
+        public var rightAttachment: Int16 = 0
+        public var textAngleType: Int16 = 0
+        public var textAlignment: Int16 = 0
+        public var textFrame = false
+        public var blockContentHandle: UInt64 = 0
+        public var blockScale: Vector3 = Vector3(x: 1, y: 1, z: 1)
+        public var blockRotation: Double = 0
+        public var blockAttributes: [BlockAttribute] = []
+        public var textDirectionNegative = false
+        public var textAttachmentPoint: Int16 = 1
+        public var scaleFactor: Double = 1
+        public var textAttachmentDirection: Int16 = 0
+        public var bottomAttachment: Int16 = 9
+        public var topAttachment: Int16 = 9
+        public var extendLeaderToText = false
+    }
+
+    public static func readMultiLeader(_ r: DWGMergedReader) -> DWGMultiLeaderData {
+        let r2010Plus = r.main.isAtLeast("AC1024")
+        var d = DWGMultiLeaderData()
+        if r2010Plus { _ = r.readBitShort() } // dwg version
+
+        // Annotation context: leader roots, then content.
+        let rootCount = Int(r.checkedCount(Int64(r.readBitLong())))
+        for _ in 0..<rootCount {
+            var root = DWGMultiLeaderData.Root()
+            _ = r.readBit() // content valid
+            _ = r.readBit() // unknown
+            root.connectionPoint = r.read3BitDouble()
+            root.direction = r.read3BitDouble()
+            let bpCount = Int(r.checkedCount(Int64(r.readBitLong())))
+            for _ in 0..<bpCount {
+                _ = r.read3BitDouble()
+                _ = r.read3BitDouble()
+            }
+            root.leaderIndex = r.readBitLong()
+            root.landingDistance = r.readBitDouble()
+            let lineCount = Int(r.checkedCount(Int64(r.readBitLong())))
+            for _ in 0..<lineCount {
+                var line = DWGMultiLeaderData.Line()
+                let ptCount = Int(r.checkedCount(Int64(r.readBitLong())))
+                for _ in 0..<ptCount { line.points.append(r.read3BitDouble()) }
+                let breakCount = Int(r.checkedCount(Int64(r.readBitLong())))
+                for _ in 0..<breakCount {
+                    _ = r.readBitLong() // segment index
+                    let sepCount = Int(r.checkedCount(Int64(r.readBitLong())))
+                    for _ in 0..<sepCount {
+                        _ = r.read3BitDouble()
+                        _ = r.read3BitDouble()
+                    }
+                }
+                line.index = r.readBitLong()
+                if r2010Plus {
+                    line.pathType = r.readBitShort()
+                    _ = r.readCmColor() // line color
+                    _ = r.readHandle() // linetype
+                    _ = r.readBitLong() // lineweight
+                    line.arrowheadSize = r.readBitDouble()
+                    line.arrowheadHandle = r.readHandle()
+                    _ = r.readBitLong() // override flags
+                }
+                root.lines.append(line)
+            }
+            if r2010Plus { _ = r.readBitShort() } // text attachment direction
+            d.roots.append(root)
+        }
+        d.contextScaleFactor = r.readBitDouble()
+        d.contentBasePoint = r.read3BitDouble()
+        d.contextTextHeight = r.readBitDouble()
+        d.contextArrowheadSize = r.readBitDouble()
+        d.landingGap = r.readBitDouble()
+        d.contextLeftAttachment = r.readBitShort()
+        d.contextRightAttachment = r.readBitShort()
+        d.contextTextAlignment = r.readBitShort()
+        _ = r.readBitShort() // block connection type
+        d.hasText = r.readBit()
+        if d.hasText {
+            d.text = r.readVariableText()
+            _ = r.read3BitDouble() // text normal
+            d.contextTextStyleHandle = r.readHandle()
+            d.textLocation = r.read3BitDouble()
+            d.textDirection = r.read3BitDouble()
+            d.textRotation = r.readBitDouble()
+            d.textWidth = r.readBitDouble()
+            _ = r.readBitDouble() // boundary height
+            _ = r.readBitDouble() // line spacing factor
+            _ = r.readBitShort() // line spacing style
+            _ = r.readCmColor() // text color
+            d.contextTextAttachmentPoint = r.readBitShort()
+            d.textFlowDirection = r.readBitShort()
+            _ = r.readCmColor() // background fill color
+            _ = r.readBitDouble() // background scale
+            _ = r.readBitLong() // background transparency
+            _ = r.readBit() // background fill enabled
+            _ = r.readBit() // background mask fill
+            _ = r.readBitShort() // column type
+            _ = r.readBit() // text height automatic
+            _ = r.readBitDouble() // column width
+            _ = r.readBitDouble() // column gutter
+            _ = r.readBit() // column flow reversed
+            let colCount = Int(r.checkedCount(Int64(r.readBitLong())))
+            for _ in 0..<colCount { _ = r.readBitDouble() }
+            _ = r.readBit() // word break
+            _ = r.readBit() // unknown text bit
+        } else {
+            d.hasBlock = r.readBit()
+            if d.hasBlock {
+                d.contextBlockHandle = r.readHandle()
+                _ = r.read3BitDouble() // block normal
+                d.blockLocation = r.read3BitDouble()
+                d.contextBlockScale = r.read3BitDouble()
+                d.contextBlockRotation = r.readBitDouble()
+                _ = r.readCmColor() // block color
+                for _ in 0..<16 { _ = r.readBitDouble() } // transform matrix
+            }
+        }
+        d.basePoint = r.read3BitDouble()
+        d.baseDirection = r.read3BitDouble()
+        _ = r.read3BitDouble() // base vertical
+        _ = r.readBit() // normal reversed
+        if r2010Plus {
+            d.contextTopAttachment = r.readBitShort()
+            d.contextBottomAttachment = r.readBitShort()
+        }
+
+        // Common data. Handles continue in handle-stream order.
+        d.styleHandle = r.readHandle()
+        _ = r.readBitLong() // property override flags
+        d.pathType = r.readBitShort()
+        _ = r.readCmColor() // line color
+        _ = r.readHandle() // linetype
+        _ = r.readBitLong() // lineweight
+        d.enableLanding = r.readBit()
+        d.enableDogleg = r.readBit()
+        d.doglegLength = r.readBitDouble()
+        d.arrowheadHandle = r.readHandle()
+        d.arrowheadSize = r.readBitDouble()
+        d.contentType = r.readBitShort()
+        d.textStyleHandle = r.readHandle()
+        d.leftAttachment = r.readBitShort()
+        d.rightAttachment = r.readBitShort()
+        d.textAngleType = r.readBitShort()
+        d.textAlignment = r.readBitShort()
+        _ = r.readCmColor() // text color
+        d.textFrame = r.readBit()
+        d.blockContentHandle = r.readHandle()
+        _ = r.readCmColor() // block content color
+        d.blockScale = r.read3BitDouble()
+        d.blockRotation = r.readBitDouble()
+        _ = r.readBitShort() // block connection type
+        _ = r.readBit() // enable annotation scale
+        if !r2010Plus {
+            let ahCount = Int(r.checkedCount(Int64(r.readBitLong())))
+            for _ in 0..<ahCount {
+                _ = r.readBit()
+                _ = r.readHandle()
+            }
+        }
+        let baCount = Int(r.checkedCount(Int64(r.readBitLong())))
+        for _ in 0..<baCount {
+            var ba = DWGMultiLeaderData.BlockAttribute()
+            ba.definitionHandle = r.readHandle()
+            ba.text = r.readVariableText()
+            ba.index = r.readBitShort()
+            ba.width = r.readBitDouble()
+            d.blockAttributes.append(ba)
+        }
+        d.textDirectionNegative = r.readBit()
+        _ = r.readBitShort() // text align in IPE
+        d.textAttachmentPoint = r.readBitShort()
+        d.scaleFactor = r.readBitDouble()
+        if r2010Plus {
+            d.textAttachmentDirection = r.readBitShort()
+            d.bottomAttachment = r.readBitShort()
+            d.topAttachment = r.readBitShort()
+        }
+        if r.main.isAtLeast("AC1027") {
+            d.extendLeaderToText = r.readBit()
+        }
+        return d
     }
 
     public static func readHatch(
@@ -887,6 +1325,12 @@ public struct DWGLayerData: Sendable {
     public var lineWeightIndex: UInt8
     public var color: DWGColorValue
     public var linetypeHandle: UInt64
+}
+
+public struct DWGLayoutData: Sendable {
+    public var name: String = ""
+    public var tabOrder: Int16 = 0
+    public var blockRecordHandle: UInt64 = 0
 }
 
 public struct DWGBlockHeaderData: Sendable {
@@ -989,6 +1433,59 @@ public enum DWGTableDecoders {
         return DWGTextStyleData(
             name: name, fontFile: fontFile, bigFontFile: bigFontFile,
             height: height, widthFactor: widthFactor, obliqueAngle: oblique)
+    }
+
+    /// LAYOUT object (type 82), minimal fields for sheet views:
+    /// name, tab order, and the paper-space block record handle.
+    /// Plot-settings prefix is skipped field-by-field (port of
+    /// acadrust read_layout + read_plot_settings_data).
+    public static func readLayout(
+        _ r: DWGMergedReader, r2004Plus: Bool, r2007Plus: Bool,
+        r13_15Only: Bool
+    ) -> DWGLayoutData {
+        // Plot settings prefix.
+        _ = r.readVariableText() // page setup name
+        _ = r.readVariableText() // printer name
+        _ = r.readBitShort() // plot flags
+        for _ in 0..<6 { _ = r.readBitDouble() } // margins + paper size
+        _ = r.readVariableText() // paper size name
+        for _ in 0..<2 { _ = r.readBitDouble() } // origin
+        for _ in 0..<3 { _ = r.readBitShort() } // units/rotation/type
+        for _ in 0..<4 { _ = r.readBitDouble() } // window
+        if r13_15Only { _ = r.readVariableText() } // plot view name
+        for _ in 0..<2 { _ = r.readBitDouble() } // scale num/den
+        _ = r.readVariableText() // style sheet
+        _ = r.readBitShort() // scale type
+        for _ in 0..<3 { _ = r.readBitDouble() } // scale factor + paper image origin
+        if r2004Plus {
+            for _ in 0..<3 { _ = r.readBitShort() } // shade plot
+            _ = r.readHandle() // plot view
+        }
+        if r2007Plus { _ = r.readHandle() } // visual style
+
+        var layout = DWGLayoutData()
+        layout.name = r.readVariableText()
+        layout.tabOrder = r.readBitShort()
+        _ = r.readBitShort() // flags
+        _ = r.read3BitDouble() // insertion base
+        for _ in 0..<4 { _ = r.readRawDouble() } // limits
+        _ = r.read3BitDouble() // ucs origin
+        _ = r.read3BitDouble() // x axis
+        _ = r.read3BitDouble() // y axis
+        _ = r.readBitDouble() // elevation
+        _ = r.readBitShort() // ucs ortho type
+        _ = r.read3BitDouble() // min extents
+        _ = r.read3BitDouble() // max extents
+        let viewportCount = r2004Plus
+            ? Int(r.checkedCount(Int64(r.readBitLong()))) : 0
+        layout.blockRecordHandle = r.readHandle()
+        _ = r.readHandle() // viewport
+        _ = r.readHandle() // base ucs
+        _ = r.readHandle() // named ucs
+        if r2004Plus {
+            for _ in 0..<viewportCount { _ = r.readHandle() }
+        }
+        return layout
     }
 
     public static func readBlockHeader(

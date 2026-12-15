@@ -188,4 +188,61 @@ final class DWGR12ReaderTests: XCTestCase {
             XCTAssertTrue(dxf.contains("INSERT"), "ODA DXF should contain the insert")
         }
     }
+
+    @MainActor
+    func testAC1009WriteLeaderBakesGeometry() throws {
+        // R12 predates LEADER: the leader's rendered geometry is baked
+        // into plain records instead of throwing.
+        let doc = CADDocument()
+        let layer0 = Layer(name: "0")
+        doc.importLayersBlocksEntities(layers: [layer0], blocks: [], entities: [])
+        let style = CADLeaderStyle(name: "Standard", textHeight: 2.5)
+        let leaderData = CADLeaderData(
+            styleName: "Standard",
+            branches: [CADLeaderBranch(vertices: [
+                Vector3(x: 0, y: 0, z: 0), Vector3(x: 5, y: -5, z: 0),
+                Vector3(x: 9, y: -5, z: 0)])],
+            contentType: .mtext, text: "NOTE",
+            contentPosition: Vector3(x: 9, y: -5, z: 0),
+            styleOverrides: style)
+        let geometry = CADLeaderGeometry.build(
+            data: leaderData, style: style, blockResolver: { _ in nil })
+        let leader = CADEntity(
+            layerID: layer0.handle, localGeometry: geometry,
+            leaderData: CADLeaderDataBox(leaderData))
+        doc.importLayersBlocksEntities(layers: [], blocks: [], entities: [leader])
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DWGR12Leader-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("leader12.dwg")
+        try NativeDWGCodec.writeViews(
+            [DrawingView(name: "Model", kind: .model, document: doc)], to: url,
+            dxfVersion: .r12)
+
+        let (result, report) = try NativeDWGCodec.readImportWithReport(from: url)
+        XCTAssertEqual(report.failedRecords, 0, "\(report)")
+        var sawLine = false, sawText = false
+        for entity in result.entities {
+            for prim in entity.localGeometry ?? [] {
+                switch prim {
+                case .line: sawLine = true
+                case .text(_, let value, _, _, _, _, _, _, _):
+                    if value == "NOTE" { sawText = true }
+                default: break
+                }
+            }
+        }
+        XCTAssertTrue(sawLine, "\(report)")
+        XCTAssertTrue(sawText, "\(report)")
+
+        if ODADWGConverter.isAvailable {
+            let dxfURL = dir.appendingPathComponent("leader12-oda.dxf")
+            try ODADWGConverter.convertSync(input: url, output: dxfURL, toFormat: "DXF")
+            let dxf = try String(contentsOf: dxfURL, encoding: .utf8)
+            XCTAssertTrue(dxf.contains("LINE"), "ODA DXF should contain baked leader lines")
+            XCTAssertTrue(dxf.contains("NOTE"), "ODA DXF should contain the leader text")
+        }
+    }
 }

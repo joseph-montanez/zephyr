@@ -315,7 +315,8 @@ public final class DWGObjectWriter: @unchecked Sendable {
         handle: UInt64, owner: UInt64, name: String,
         blockEntityHandle: UInt64, blockEndHandle: UInt64,
         entityHandles: [UInt64], insertHandles: [UInt64] = [],
-        basePoint: Vector3 = .zero, layoutHandle: UInt64 = 0
+        basePoint: Vector3 = .zero, layoutHandle: UInt64 = 0,
+        hasAttributes: Bool = false
     ) {
         writeCommonNonEntityData(
             typeCode: DWGObjectType.blockHeader, handle: handle, ownerHandle: owner)
@@ -323,7 +324,7 @@ public final class DWGObjectWriter: @unchecked Sendable {
         writeXrefDependantBit()
         writer.writeBit(name.hasPrefix("*") && name.uppercased() != "*MODEL_SPACE"
             && !name.uppercased().hasPrefix("*PAPER_SPACE")) // anonymous
-        writer.writeBit(false) // has attributes
+        writer.writeBit(hasAttributes)
         writer.writeBit(false) // is xref
         writer.writeBit(false) // is xref overlay
         if r2000Plus { writer.writeBit(false) } // loaded
@@ -625,20 +626,28 @@ public final class DWGObjectWriter: @unchecked Sendable {
 
     public func writeText(common c: DWGEntityWriteCommon, text: DWGTextData) {
         entityPreamble(DWGObjectType.text, c)
+        writeTextBody(text)
+        writer.writeHandle(refType: .hardPointer, handle: text.styleHandle)
+        registerObject(handle: c.handle)
+    }
+
+    /// Main-stream TEXT fields shared by TEXT, ATTRIB, and ATTDEF
+    /// (the style handle and attribute tail are written by callers).
+    private func writeTextBody(_ text: DWGTextData) {
         if tier == .ac12 {
             writer.writeBitDouble(text.insertionPoint.z)
             writer.writeRawDouble(text.insertionPoint.x)
             writer.writeRawDouble(text.insertionPoint.y)
             writer.writeRawDouble(text.alignmentPoint.x)
             writer.writeRawDouble(text.alignmentPoint.y)
-            writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1))
+            writer.write3BitDouble(text.normal)
             writer.writeBitDouble(0) // thickness
-            writer.writeBitDouble(0) // oblique
+            writer.writeBitDouble(text.oblique ?? 0)
             writer.writeBitDouble(text.rotation)
             writer.writeBitDouble(text.height)
-            writer.writeBitDouble(1) // width factor
+            writer.writeBitDouble(text.widthFactor ?? 1)
             writer.writeVariableText(text.value)
-            writer.writeBitShort(0) // generation
+            writer.writeBitShort(text.generationFlags)
             writer.writeBitShort(text.horizontalAlignment)
             writer.writeBitShort(text.verticalAlignment)
         } else {
@@ -648,18 +657,126 @@ public final class DWGObjectWriter: @unchecked Sendable {
             writer.writeRawDouble(text.insertionPoint.y)
             writer.writeBitDoubleWithDefault(text.alignmentPoint.x, default: text.insertionPoint.x)
             writer.writeBitDoubleWithDefault(text.alignmentPoint.y, default: text.insertionPoint.y)
-            writer.writeBitExtrusion(Vector3(x: 0, y: 0, z: 1))
+            writer.writeBitExtrusion(text.normal)
             writer.writeBitThickness(0)
-            writer.writeRawDouble(0) // oblique
+            writer.writeRawDouble(text.oblique ?? 0)
             writer.writeRawDouble(text.rotation)
             writer.writeRawDouble(text.height)
-            writer.writeRawDouble(1) // width factor
+            writer.writeRawDouble(text.widthFactor ?? 1)
             writer.writeVariableText(text.value)
-            writer.writeBitShort(0) // generation
+            writer.writeBitShort(text.generationFlags)
             writer.writeBitShort(text.horizontalAlignment)
             writer.writeBitShort(text.verticalAlignment)
         }
+    }
+
+    private var r2018Plus: Bool { writer.isAtLeast("AC1032") }
+
+    /// TEXT body + style handle + common attribute tail shared by
+    /// ATTRIB and ATTDEF (port of acadrust writeCommonAttData).
+    /// Values containing newlines are multiline: on R2018 the TEXT
+    /// field holds the first line and the full value rides in an
+    /// embedded MTEXT (att_type 2); pre-R2018 the TEXT field holds
+    /// the value with \P line breaks.
+    private func writeAttributeBody(
+        text: DWGTextData, layerHandle: UInt64,
+        tag: String, fieldLength: Int16, flags: UInt8
+    ) {
+        let multiline = text.value.contains("\n")
+        var body = text
+        if multiline {
+            body.value = r2018Plus
+                ? String(text.value.prefix { $0 != "\n" })
+                : text.value.replacingOccurrences(of: "\n", with: "\\P")
+        }
+        writeTextBody(body)
         writer.writeHandle(refType: .hardPointer, handle: text.styleHandle)
+        if r2010Plus { writer.writeByte(0) } // att version
+        if r2018Plus {
+            writer.writeByte(multiline ? 2 : 1) // att type
+            if multiline {
+                writeEmbeddedMText(text: text, layerHandle: layerHandle)
+                writer.writeBitShort(0) // annotative data size
+            }
+        }
+        writer.writeVariableText(tag)
+        writer.writeBitShort(fieldLength)
+        writer.writeByte(flags)
+        if r2007Plus { writer.writeBit(false) } // lock position
+    }
+
+    /// AcDbMTextObjectEmbedded payload (port of acadrust
+    /// write_embedded_attribute_mtext with fallback MTEXT derived
+    /// from the attribute's own text data). R2018 only.
+    private func writeEmbeddedMText(text: DWGTextData, layerHandle: UInt64) {
+        let xDirection = Vector3(x: cos(text.rotation), y: sin(text.rotation), z: 0)
+        // Common entity data starting at Entmode.
+        writer.main.write2Bits(0)
+        writer.writeHandle(refType: .softPointer, handle: 0)
+        writer.writeBitLong(0) // reactors
+        writer.writeBit(true) // no xdictionary
+        writer.writeBit(false) // has_ds_data
+        writer.writeEnColor(.byLayer, transparencyRaw: nil)
+        writer.writeBitDouble(1.0) // linetype scale
+        writer.writeHandle(refType: .hardPointer, handle: layerHandle)
+        writer.main.write2Bits(0) // linetype flags
+        writer.main.write2Bits(0) // material flags
+        writer.writeByte(0) // shadow flags
+        writer.main.write2Bits(0) // plotstyle flags
+        writer.writeBit(false)
+        writer.writeBit(false)
+        writer.writeBit(false)
+        writer.writeBitShort(0) // invisible
+        writer.writeByte(29) // lineweight ByLayer
+        // MTEXT body (R2018 form).
+        writer.write3BitDouble(text.insertionPoint)
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // normal
+        writer.write3BitDouble(xDirection)
+        writer.writeBitDouble(0) // rectangle width
+        writer.writeBitDouble(0) // rectangle height
+        writer.writeBitDouble(text.height)
+        writer.writeBitShort(1) // attachment point
+        writer.writeBitShort(1) // drawing direction
+        writer.writeBitDouble(0) // extents width
+        writer.writeBitDouble(0) // extents height
+        writer.writeVariableText(
+            text.value.replacingOccurrences(of: "\n", with: "\\P"))
+        writer.writeHandle(refType: .hardPointer, handle: text.styleHandle)
+        writer.writeBitShort(0) // line spacing style
+        writer.writeBitDouble(1) // line spacing factor
+        writer.writeBit(false) // unknown bit
+        writer.writeBitLong(0) // background flags
+        writer.writeBit(true) // is_not_annotative
+        writer.writeBitShort(4) // annotative version
+        writer.writeBit(true) // default flag
+        writer.writeHandle(refType: .hardPointer, handle: 0)
+        writer.writeBitLong(1) // attachment point
+        writer.write3BitDouble(xDirection)
+        writer.write3BitDouble(text.insertionPoint)
+        writer.writeBitDouble(0) // rectangle width
+        writer.writeBitDouble(0) // rectangle height
+        writer.writeBitDouble(0) // extents width
+        writer.writeBitDouble(0) // extents height
+        writer.writeBitShort(0) // column type: none
+    }
+
+    /// ATTRIB owned by an INSERT (common.ownerHandle = insert handle).
+    public func writeAttrib(common c: DWGEntityWriteCommon, data: DWGAttribData) {
+        entityPreamble(DWGObjectType.attrib, c)
+        writeAttributeBody(
+            text: data.text, layerHandle: c.layerHandle,
+            tag: data.tag, fieldLength: data.fieldLength, flags: data.flags)
+        registerObject(handle: c.handle)
+    }
+
+    /// ATTDEF owned by a block header.
+    public func writeAttDef(common c: DWGEntityWriteCommon, data: DWGAttDefData) {
+        entityPreamble(DWGObjectType.attdef, c)
+        writeAttributeBody(
+            text: data.text, layerHandle: c.layerHandle,
+            tag: data.tag, fieldLength: data.fieldLength, flags: data.flags)
+        if r2010Plus { writer.writeByte(0) } // attdef version
+        writer.writeVariableText(data.prompt)
         registerObject(handle: c.handle)
     }
 
@@ -672,14 +789,14 @@ public final class DWGObjectWriter: @unchecked Sendable {
         if writer.isAtLeast("AC1021") { writer.writeBitDouble(0) } // rect height
         writer.writeBitDouble(mtext.height)
         writer.writeBitShort(mtext.attachmentPoint)
-        writer.writeBitShort(1) // drawing direction
+        writer.writeBitShort(mtext.drawingDirection)
         writer.writeBitDouble(0) // extents height
         writer.writeBitDouble(0) // extents width
         writer.writeVariableText(mtext.value)
         writer.writeHandle(refType: .hardPointer, handle: mtext.styleHandle)
         if writer.isAtLeast("AC1015") {
-            writer.writeBitShort(0) // line spacing style
-            writer.writeBitDouble(1) // line spacing factor
+            writer.writeBitShort(mtext.lineSpacingStyle)
+            writer.writeBitDouble(mtext.lineSpacingFactor)
             writer.writeBit(false) // unknown bit
         }
         if writer.isAtLeast("AC1018") {
@@ -792,6 +909,8 @@ public final class DWGObjectWriter: @unchecked Sendable {
         writer.writeBit(leader.hooklineOnXDir)
         writer.writeBit(leader.arrowheadOn)
         writer.writeBitShort(0) // arrowhead type / unknown short
+        // Trailing bits stay zero: DXF 75 (hookline) is derived from
+        // annotation type + last-segment angle on read, never stored.
         if r13_14Only {
             writer.writeBitDouble(0) // dimasz
             writer.writeBit(false)
@@ -806,6 +925,166 @@ public final class DWGObjectWriter: @unchecked Sendable {
         }
         writer.writeHandle(refType: .hardPointer, handle: leader.annotationHandle)
         writer.writeHandle(refType: .hardPointer, handle: leader.dimstyleHandle)
+        registerObject(handle: c.handle)
+    }
+
+    /// MULTILEADER class entity (DWG coordinates), inverse of
+    /// DWGEntityDecoders.readMultiLeader; port of acadrust
+    /// write_multileader. Type code is the MULTILEADER class number
+    /// from the Classes section (513 in the standard list).
+    public func writeMultiLeader(
+        common c: DWGEntityWriteCommon,
+        leader d: DWGEntityDecoders.DWGMultiLeaderData,
+        typeCode: Int16 = 513,
+        byBlockLinetypeHandle: UInt64 = 0
+    ) {
+        entityPreamble(typeCode, c)
+        if r2010Plus { writer.writeBitShort(2) } // dwg version
+
+        // Annotation context.
+        writer.writeBitLong(Int32(d.roots.count))
+        for root in d.roots {
+            writer.writeBit(true) // content valid
+            writer.writeBit(true) // unknown (ODA writes true)
+            writer.write3BitDouble(root.connectionPoint)
+            writer.write3BitDouble(root.direction)
+            writer.writeBitLong(0) // break point pairs
+            writer.writeBitLong(root.leaderIndex)
+            writer.writeBitDouble(root.landingDistance)
+            writer.writeBitLong(Int32(root.lines.count))
+            for line in root.lines {
+                writer.writeBitLong(Int32(line.points.count))
+                for point in line.points { writer.write3BitDouble(point) }
+                writer.writeBitLong(0) // break infos
+                writer.writeBitLong(line.index)
+                if r2010Plus {
+                    writer.writeBitShort(line.pathType == 0 ? d.pathType : line.pathType)
+                    writer.writeCmColor(.byBlock)
+                    writer.writeHandle(refType: .hardPointer, handle: 0)
+                    writer.writeBitLong(-2) // lineweight ByBlock
+                    writer.writeBitDouble(line.arrowheadSize)
+                    writer.writeHandle(refType: .hardPointer, handle: line.arrowheadHandle)
+                    writer.writeBitLong(0) // override flags
+                }
+            }
+            if r2010Plus { writer.writeBitShort(d.textAttachmentDirection) }
+        }
+        writer.writeBitDouble(d.contextScaleFactor)
+        writer.write3BitDouble(d.contentBasePoint)
+        writer.writeBitDouble(d.contextTextHeight)
+        writer.writeBitDouble(d.contextArrowheadSize)
+        writer.writeBitDouble(d.landingGap)
+        writer.writeBitShort(d.contextLeftAttachment)
+        writer.writeBitShort(d.contextRightAttachment)
+        writer.writeBitShort(d.contextTextAlignment)
+        writer.writeBitShort(0) // block connection type
+        writer.writeBit(d.hasText)
+        if d.hasText {
+            writer.writeVariableText(d.text)
+            writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // text normal
+            writer.writeHandle(refType: .hardPointer, handle: d.contextTextStyleHandle)
+            writer.write3BitDouble(d.textLocation)
+            writer.write3BitDouble(d.textDirection)
+            writer.writeBitDouble(d.textRotation)
+            writer.writeBitDouble(d.textWidth)
+            writer.writeBitDouble(0) // boundary height
+            writer.writeBitDouble(1) // line spacing factor
+            writer.writeBitShort(1) // line spacing style: at least
+            writer.writeCmColor(.byBlock)
+            writer.writeBitShort(d.contextTextAttachmentPoint)
+            writer.writeBitShort(d.textFlowDirection)
+            writer.writeCmColor(.byLayer) // background fill color
+            writer.writeBitDouble(1.5) // background scale factor
+            writer.writeBitLong(0) // background transparency
+            writer.writeBit(false) // background fill enabled
+            writer.writeBit(false) // background mask fill
+            writer.writeBitShort(0) // column type
+            writer.writeBit(false) // text height automatic
+            writer.writeBitDouble(0) // column width
+            writer.writeBitDouble(0) // column gutter
+            writer.writeBit(false) // column flow reversed
+            writer.writeBitLong(0) // column sizes
+            writer.writeBit(false) // word break
+            writer.writeBit(false) // unknown text bit
+        } else {
+            writer.writeBit(d.hasBlock)
+            if d.hasBlock {
+                writer.writeHandle(refType: .softPointer, handle: d.contextBlockHandle)
+                writer.write3BitDouble(Vector3(x: 0, y: 0, z: 1)) // block normal
+                writer.write3BitDouble(d.blockLocation)
+                writer.write3BitDouble(d.contextBlockScale)
+                writer.writeBitDouble(d.contextBlockRotation)
+                writer.writeCmColor(.byBlock)
+                // Transform matrix: translate(location) * rotate * scale.
+                let cs = cos(d.contextBlockRotation)
+                let sn = sin(d.contextBlockRotation)
+                let sx = d.contextBlockScale.x
+                let sy = d.contextBlockScale.y
+                let sz = d.contextBlockScale.z
+                let m: [Double] = [
+                    cs * sx, -sn * sy, 0, d.blockLocation.x,
+                    sn * sx, cs * sy, 0, d.blockLocation.y,
+                    0, 0, sz, d.blockLocation.z,
+                    0, 0, 0, 1,
+                ]
+                for v in m { writer.writeBitDouble(v) }
+            }
+        }
+        writer.write3BitDouble(d.basePoint)
+        writer.write3BitDouble(d.baseDirection)
+        writer.write3BitDouble(Vector3(x: 0, y: 1, z: 0)) // base vertical
+        writer.writeBit(false) // normal reversed
+        if r2010Plus {
+            writer.writeBitShort(d.contextTopAttachment)
+            writer.writeBitShort(d.contextBottomAttachment)
+        }
+
+        // Common data.
+        writer.writeHandle(refType: .hardPointer, handle: d.styleHandle)
+        writer.writeBitLong(0) // property override flags
+        writer.writeBitShort(d.pathType)
+        writer.writeCmColor(.byBlock)
+        writer.writeHandle(refType: .hardPointer, handle: byBlockLinetypeHandle)
+        writer.writeBitLong(-2) // lineweight ByBlock
+        writer.writeBit(d.enableLanding)
+        writer.writeBit(d.enableDogleg)
+        writer.writeBitDouble(d.doglegLength)
+        writer.writeHandle(refType: .hardPointer, handle: d.arrowheadHandle)
+        writer.writeBitDouble(d.arrowheadSize)
+        writer.writeBitShort(d.contentType)
+        writer.writeHandle(refType: .hardPointer, handle: d.textStyleHandle)
+        writer.writeBitShort(d.leftAttachment)
+        writer.writeBitShort(d.rightAttachment)
+        writer.writeBitShort(d.textAngleType)
+        writer.writeBitShort(d.textAlignment)
+        writer.writeCmColor(.byBlock)
+        writer.writeBit(d.textFrame)
+        writer.writeHandle(refType: .hardPointer, handle: d.blockContentHandle)
+        writer.writeCmColor(.byBlock)
+        writer.write3BitDouble(d.blockScale)
+        writer.writeBitDouble(d.blockRotation)
+        writer.writeBitShort(0) // block connection type
+        writer.writeBit(false) // enable annotation scale
+        if !r2010Plus {
+            writer.writeBitLong(0) // arrowhead overrides
+        }
+        writer.writeBitLong(Int32(d.blockAttributes.count))
+        for ba in d.blockAttributes {
+            writer.writeHandle(refType: .hardPointer, handle: ba.definitionHandle)
+            writer.writeVariableText(ba.text)
+            writer.writeBitShort(ba.index)
+            writer.writeBitDouble(ba.width)
+        }
+        writer.writeBit(d.textDirectionNegative)
+        writer.writeBitShort(0) // text align in IPE
+        writer.writeBitShort(d.textAttachmentPoint)
+        writer.writeBitDouble(d.scaleFactor)
+        if r2010Plus {
+            writer.writeBitShort(d.textAttachmentDirection)
+            writer.writeBitShort(d.bottomAttachment)
+            writer.writeBitShort(d.topAttachment)
+        }
+        if r2013Plus { writer.writeBit(d.extendLeaderToText) }
         registerObject(handle: c.handle)
     }
 
@@ -858,7 +1137,9 @@ public final class DWGObjectWriter: @unchecked Sendable {
         common c: DWGEntityWriteCommon, insertPoint: Vector3,
         xScale: Double, yScale: Double, zScale: Double,
         rotation: Double, normal: Vector3 = Vector3(x: 0, y: 0, z: 1),
-        blockHandle: UInt64
+        blockHandle: UInt64,
+        attribs: [(common: DWGEntityWriteCommon, data: DWGAttribData)] = [],
+        seqEndHandle: UInt64 = 0
     ) {
         entityPreamble(DWGObjectType.insert, c)
         writer.write3BitDouble(insertPoint)
@@ -883,9 +1164,47 @@ public final class DWGObjectWriter: @unchecked Sendable {
         }
         writer.writeBitDouble(rotation)
         writer.write3BitDouble(normal)
-        writer.writeBit(false) // has attribs (unsupported in v1 writer)
+        let hasAttribs = !attribs.isEmpty
+        writer.writeBit(hasAttribs)
+        if hasAttribs, r2004Plus {
+            writer.writeBitLong(Int32(attribs.count)) // owned object count
+        }
         writer.writeHandle(refType: .hardPointer, handle: blockHandle)
+        if hasAttribs {
+            if r2004Plus {
+                for attrib in attribs {
+                    writer.writeHandle(refType: .hardOwnership, handle: attrib.common.handle)
+                }
+            } else {
+                writer.writeHandle(
+                    refType: .softPointer, handle: attribs.first?.common.handle ?? 0)
+                writer.writeHandle(
+                    refType: .softPointer, handle: attribs.last?.common.handle ?? 0)
+            }
+            writer.writeHandle(refType: .hardOwnership, handle: seqEndHandle)
+        }
         registerObject(handle: c.handle)
+
+        if hasAttribs {
+            // Child ATTRIBs + SEQEND follow the INSERT record
+            // (acadrust write_insert); chain attribs among themselves.
+            let savedPrev = prevHandle
+            let savedNext = nextHandle
+            for (i, attrib) in attribs.enumerated() {
+                prevHandle = i > 0 ? attribs[i - 1].common.handle : 0
+                nextHandle = i + 1 < attribs.count ? attribs[i + 1].common.handle : 0
+                writeAttrib(common: attrib.common, data: attrib.data)
+            }
+            prevHandle = 0
+            nextHandle = 0
+            var seqEnd = DWGEntityWriteCommon(handle: seqEndHandle)
+            seqEnd.ownerHandle = c.handle
+            seqEnd.entityMode = 0
+            seqEnd.layerHandle = c.layerHandle
+            writeSeqEnd(common: seqEnd)
+            prevHandle = savedPrev
+            nextHandle = savedNext
+        }
     }
 
     // MARK: - Dictionaries / layouts / scaffold objects

@@ -3451,10 +3451,73 @@ public final class TabManager {
         return tabID
     }
 
+    /// Why a reload did or did not start (for command-line feedback).
+    public enum ReloadOutcome: Equatable {
+        /// Background re-read started; content swaps in on commit.
+        case started(fileName: String)
+        /// Active tab has no backing file (Untitled / no tabs).
+        case noFile
+        /// Active tab has unsaved edits; reloading would discard them.
+        case unsavedChanges
+        /// A load is already in flight for the active tab.
+        case alreadyLoading
+        /// The block editor owns the active document.
+        case blockEditorActive
+    }
+
+    /// Camera/view snapshot taken at reload start. `cameras` is nilled
+    /// once applied in `finishLoad`; the entry then remains only as
+    /// the skip-initial-framing marker until the tab switch completes.
+    private struct ReloadViewRestore {
+        var cameras: [CameraState]?
+        var activeViewIndex: Int
+    }
+    private var pendingReloadRestoreByTabID: [UUID: ReloadViewRestore] = [:]
+
+    /// Re-read the active tab's file from disk in place (same tab,
+    /// same position), reusing the background-load pipeline. The old
+    /// content stays visible until the commit swaps in fresh drawing
+    /// views; per-view cameras and the active view index carry over
+    /// so A/B comparisons (e.g. DWG backend toggles) keep the user's
+    /// framing. Refuses when the tab has unsaved edits.
+    @discardableResult
+    public func reloadActiveTabFromDisk() -> ReloadOutcome {
+        guard let tab = activeTab, let url = tab.fileURL else { return .noFile }
+        guard tab.editingBlockID == nil else { return .blockEditorActive }
+        guard !isLoadingTab(id: tab.id) else { return .alreadyLoading }
+        guard !tab.hasUnsavedChanges else { return .unsavedChanges }
+
+        let idx = activeIndex
+        // Fold the live camera into the active view before snapshotting
+        // (same capture a departing tab gets in `switchToTab`).
+        if let capture = captureCameraState {
+            tabs[idx].cameraState = capture()
+        }
+        pendingReloadRestoreByTabID[tab.id] = ReloadViewRestore(
+            cameras: tabs[idx].drawingViews.map(\.cameraState),
+            activeViewIndex: tabs[idx].activeViewIndex)
+
+        let ext = url.pathExtension.lowercased()
+        let kind = ext == "dwg" ? "DWG" : (ext == "eab" ? "EAB" : "DXF")
+        let tabID = tab.id
+        let loadID = UUID()
+        tabs[idx].isDocumentLoading = true
+        loadStateByTabID[tabID] = DocumentLoadState(
+            phase: .queued, progress: 0, statusText: "Reloading…",
+            loadID: loadID, sourceURL: url, fileKind: kind)
+        let task: Task<Void, Never> = Task.detached { [weak self] in
+            guard let self else { return }
+            await self.performBackgroundLoad(tabID: tabID, loadID: loadID, url: url)
+        }
+        loadTasksByTabID[tabID] = (task, loadID)
+        return .started(fileName: url.lastPathComponent)
+    }
+
     public enum LoadCancelReason { case close, quit }
 
     /// Cancel an in-flight load for a tab.
     public func cancelLoad(for tabID: UUID, reason: LoadCancelReason) {
+        pendingReloadRestoreByTabID.removeValue(forKey: tabID)
         loadTasksByTabID[tabID]?.task.cancel()
         if case .close = reason {
             loadStateByTabID.removeValue(forKey: tabID)
@@ -3469,6 +3532,7 @@ public final class TabManager {
     public func cancelAllLoads() {
         for entry in loadTasksByTabID.values { entry.task.cancel() }
         loadTasksByTabID.removeAll()
+        pendingReloadRestoreByTabID.removeAll()
         pendingLoadSwitchTabID = nil
     }
 
@@ -3528,7 +3592,11 @@ public final class TabManager {
                 if isIdleForTabSwitch?() ?? true {
                     pendingLoadSwitchTabID = nil
                     switchToTab(at: idx)
-                    onDocumentLoadCommitted?(pendingID)
+                    // Reloads keep the restored framing instead of the
+                    // engine's initial-view framing.
+                    if pendingReloadRestoreByTabID.removeValue(forKey: pendingID) == nil {
+                        onDocumentLoadCommitted?(pendingID)
+                    }
                     changed = true
                 }
             } else {
@@ -3684,6 +3752,35 @@ public final class TabManager {
         tabs[idx].customScaleFactors = built.customScaleFactors
         tabs[idx].initialModelView = built.initialModelView
         tabs[idx].isDocumentLoading = false
+        // Reload commit: carry the pre-reload per-view cameras and the
+        // active view over to the fresh views so the user's framing
+        // survives the content swap. The restore entry remains
+        // (cameras nilled) as the skip-initial-framing marker until
+        // the tab switch below (or its deferred twin) completes.
+        let isReload = pendingReloadRestoreByTabID[tabID] != nil
+        if var restore = pendingReloadRestoreByTabID[tabID] {
+            floatingViewportID = nil
+            clearFloatingState()
+            if let cameras = restore.cameras {
+                for (viewIndex, camera) in cameras.enumerated()
+                where viewIndex < tabs[idx].drawingViews.count {
+                    tabs[idx].drawingViews[viewIndex].cameraState = camera
+                }
+            }
+            if !tabs[idx].drawingViews.isEmpty {
+                tabs[idx].activeViewIndex = min(
+                    max(restore.activeViewIndex, 0),
+                    tabs[idx].drawingViews.count - 1)
+            }
+            restore.cameras = nil
+            pendingReloadRestoreByTabID[tabID] = restore
+            // The live camera never moved for the already-active tab;
+            // record it as the active view's stored camera so a later
+            // tab switch restores what the user is actually seeing.
+            if idx == activeIndex, let capture = captureCameraState {
+                tabs[idx].cameraState = capture()
+            }
+        }
         if let payload = built.drawingViews.compactMap({ $0.document.dxfRoundTripPayload }).first {
             tabs[idx].dxfRoundTripPayload = payload
             if let rawVersion = payload.sourceAcadVersion,
@@ -3701,7 +3798,13 @@ public final class TabManager {
         // command is active so the switch cannot strand in-progress input.
         if isIdleForTabSwitch?() ?? true {
             switchToTab(at: idx)
-            onDocumentLoadCommitted?(tabID)
+            if isReload {
+                // Reloads keep the restored framing instead of the
+                // engine's initial-view framing.
+                pendingReloadRestoreByTabID.removeValue(forKey: tabID)
+            } else {
+                onDocumentLoadCommitted?(tabID)
+            }
         } else {
             pendingLoadSwitchTabID = tabID
         }
@@ -3712,6 +3815,16 @@ public final class TabManager {
         guard loadStateByTabID[tabID]?.loadID == loadID,
               tabs.firstIndex(where: { $0.id == tabID }) != nil else { return }
         loadTasksByTabID.removeValue(forKey: tabID)
+        // A failed RELOAD leaves the pre-reload content in place:
+        // un-gate the tab so it stays editable instead of showing a
+        // failed placeholder over a good document.
+        if pendingReloadRestoreByTabID.removeValue(forKey: tabID) != nil,
+           let idx = tabs.firstIndex(where: { $0.id == tabID }) {
+            tabs[idx].isDocumentLoading = false
+            loadStateByTabID.removeValue(forKey: tabID)
+            print("[TabManager] Reload failed for \(tabID), keeping current content: \(message)")
+            return
+        }
         // The placeholder stays (still gated via `isDocumentLoading`) so the
         // failure is visible in the tab bar instead of silently vanishing.
         loadStateByTabID[tabID]?.status = .failed(message)

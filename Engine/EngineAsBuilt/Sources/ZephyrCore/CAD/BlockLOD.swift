@@ -1113,7 +1113,10 @@ public enum TextLOD: Sendable {
         var inputs: [FormattedParagraphInput] = []
         inputs.reserveCapacity(formatted.paragraphs.count)
         for paragraph in formatted.paragraphs {
-            let unit = scaledDefault
+            // \p indents/tab stops are drawing units at snapshot scale,
+            // so they scale with worldScale like the run heights (not
+            // by the height itself).
+            let unit = worldScale
             var runs: [FormattedRunInput] = []
             runs.reserveCapacity(paragraph.runs.count)
             for run in paragraph.runs {

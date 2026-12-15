@@ -20,8 +20,29 @@ public enum DWGBackend: String, Sendable, CaseIterable {
 
     private static let defaultsKey = "Zephyr.DWGBackend"
 
+    /// Environment override for manual testing. The in-app toggle is
+    /// the DWGBACKEND command; this variable still pins the backend
+    /// for the whole process when set (UserDefaults.standard does not
+    /// persist across process launches with corelibs Foundation on
+    /// Windows, so the pin is also the durable way to test native):
+    ///   $env:ZEPHYR_DWG_BACKEND = 'native'   (or 'oda')
+    private static let environmentKey = "ZEPHYR_DWG_BACKEND"
+
+    /// The backend pinned by `ZEPHYR_DWG_BACKEND`, when set and valid.
+    /// While pinned, writes to `current` have no effect — the toggle
+    /// command surfaces this instead of silently doing nothing.
+    public static var environmentOverride: DWGBackend? {
+        guard let raw = ProcessInfo.processInfo.environment[environmentKey] else {
+            return nil
+        }
+        return DWGBackend(rawValue: raw.lowercased())
+    }
+
     public static var current: DWGBackend {
         get {
+            if let backend = environmentOverride {
+                return backend
+            }
             guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
                   let backend = DWGBackend(rawValue: raw) else {
                 return .oda

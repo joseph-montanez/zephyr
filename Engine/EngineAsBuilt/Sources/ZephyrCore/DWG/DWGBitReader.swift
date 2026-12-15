@@ -628,14 +628,12 @@ public final class DWGBitReader: @unchecked Sendable {
             let b1 = UInt8(truncatingIfNeeded: rgb >> 8)
             let b2 = UInt8(truncatingIfNeeded: rgb >> 16)
             let color: DWGColorValue
-            if rgb == 0xC0000000 {
-                color = .byLayer
-            } else if rgb == 0xC8000000 {
-                color = .none
-            } else if rgb & 0x01000000 != 0 {
-                color = .index(Int16(b0))
-            } else {
-                color = .rgb(r: b2, g: b1, b: b0)
+            switch rgb >> 24 {
+            case 0xC0: color = .byLayer
+            case 0xC1: color = .byBlock
+            case 0xC8: color = .none
+            case 0xC3: color = .index(Int16(b0))
+            default: color = .rgb(r: b2, g: b1, b: b0)
             }
             let flags = readByte()
             if flags & 1 == 1 { _ = readVariableText() }
@@ -655,8 +653,16 @@ public final class DWGBitReader: @unchecked Sendable {
 
     public func readEnColorValue() -> (word: UInt16, color: DWGColorValue, hasBook: Bool) {
         let word = readBitShort()
+        // ACI sentinels: 256 = ByLayer, 0 = ByBlock.
+        func indexed(_ raw: Int16) -> DWGColorValue {
+            switch raw {
+            case 256: return .byLayer
+            case 0: return .byBlock
+            default: return .index(raw)
+            }
+        }
         guard isAtLeast("AC1018") else {
-            return (0, .index(word), false)
+            return (0, indexed(word), false)
         }
         let w = UInt16(bitPattern: word)
         let hasBook = w & 0x4000 != 0
@@ -672,9 +678,9 @@ public final class DWGBitReader: @unchecked Sendable {
             default: color = .trueColor(packed)
             }
         } else if hasBook {
-            color = .index(Int16(w & 0x1FFF & ~Self.enColorNames(word: w)))
+            color = indexed(Int16(bitPattern: w & 0x1FFF & ~Self.enColorNames(word: w)))
         } else {
-            color = .index(Int16(w & 0x1FFF))
+            color = indexed(Int16(bitPattern: w & 0x1FFF))
         }
         return (w, color, hasBook)
     }

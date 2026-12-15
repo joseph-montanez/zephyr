@@ -712,4 +712,45 @@ final class TextMirroringTests: XCTestCase {
             }
         }
     }
+
+    func testParagraphIndentsAreDrawingUnits() throws {
+        // MTEXT `\pi` indents are drawing units, not multiples of the
+        // text height. Real-world title blocks center labels with a
+        // negative first-line indent of half the measured text width
+        // (e.g. `\pi-0.63499;E-01` at height 0.6); multiplying by the
+        // height shifted those labels right by ~40% of the indent.
+        // Differential: ink must move by exactly the indent at two
+        // very different heights.
+        let font = try shxFont()
+        func inkMinX(_ raw: String, height: Double) -> Double {
+            let formatted = MTEXTFormatter.parse(
+                raw, defaultFont: "simplex.shx", defaultHeight: height)
+            let prims = font.renderFormattedText(
+                formatted, origin: Vector3(x: 100, y: 0, z: 0),
+                alignH: 0, alignV: 2)
+            var minX = Double.infinity
+            for prim in prims {
+                switch prim {
+                case .line(let s, let e, _):
+                    minX = min(minX, s.x, e.x)
+                case .fillPolygon(let pts, _):
+                    minX = min(minX, pts.map(\.x).min() ?? .infinity)
+                case .fillComplexPolygon(let outer, _, _):
+                    minX = min(minX, outer.map(\.x).min() ?? .infinity)
+                default:
+                    break
+                }
+            }
+            return minX
+        }
+        for height in [0.6, 2.5] {
+            let base = inkMinX("E-01", height: height)
+            let indented = inkMinX("\\pi-0.63499;E-01", height: height)
+            XCTAssertTrue(base.isFinite && indented.isFinite, "ink expected")
+            XCTAssertEqual(base - 100, 0, accuracy: 0.05,
+                "unindented label must start at the anchor (height \(height))")
+            XCTAssertEqual(indented - base, -0.63499, accuracy: 0.02,
+                "indent must shift ink by the raw drawing-unit value at height \(height)")
+        }
+    }
 }

@@ -270,7 +270,8 @@ final class PDFExportTextTests: XCTestCase {
             "{\\H0.8x;1. ALL SEWER PIPE SHALL BE ASTM 3034 SDR 35.}",
             defaultFont: "F", defaultHeight: 0.1)
         let full = CADTextFormatter.layout(
-            formatted: formatted, maxWidth: 3.30952380952381,
+            formatted: formatted, defaultHeightMeasure: 0.1,
+            maxWidth: 3.30952380952381,
             measure: { Double($0.count) * 0.084 })
         XCTAssertEqual(full.count, 1, "scaled run must fit: \(full.map { $0.text })")
         let unscaled = CADTextFormatter.layout(

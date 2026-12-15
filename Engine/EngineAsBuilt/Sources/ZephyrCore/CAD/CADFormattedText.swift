@@ -108,6 +108,9 @@ public struct FormattedParagraph: Codable, Sendable, Hashable {
     /// 2 = top), or nil when the paragraph carries no `\A` marker.
     /// `nil` renders and serializes as the AutoCAD default (center).
     public var stackAlignment: Int? = nil
+    /// Paragraph indents and tab stops are drawing units (the `\p`
+    /// values as written in the MTEXT string), in the same space as
+    /// `FormattedText.defaultHeight` — never height multiples.
     public var firstLineIndent: Double?
     public var leftIndent: Double?
     public var rightIndent: Double?

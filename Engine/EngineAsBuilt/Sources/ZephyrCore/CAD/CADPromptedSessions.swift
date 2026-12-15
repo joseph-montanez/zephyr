@@ -420,6 +420,10 @@ extension CADCommandProcessor {
             return [PendingPromptPhase(
                 prompt: "Enter TrueColor auto-contrast [ON/OFF] (empty = toggle):",
                 kind: .token, emptyFinishes: true)]
+        case "DWGBACKEND":
+            return [PendingPromptPhase(
+                prompt: "Enter DWG backend [ODA/Native] (empty = toggle):",
+                kind: .token, emptyFinishes: true)]
         case "SIMPLIFY":
             return [PendingPromptPhase(
                 prompt: "Enter complex-block simplification [ON/OFF] (empty = toggle):",

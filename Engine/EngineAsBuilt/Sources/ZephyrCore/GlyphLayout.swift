@@ -285,7 +285,8 @@ extension EngineTextManager {
     /// solid-block layout so both place lines identically.
     private func horizontalOffset(
         lineWidthWorld: Double, alignment: Int, maxWidth: Double?,
-        specAlignH: Int, specFitWidth: Double?
+        specAlignH: Int, specFitWidth: Double?,
+        leftIndentWorld: Double, rightIndentWorld: Double
     ) -> Double {
         if alignment != 0, let maxWidth, maxWidth > 0 {
             let referenceBoxLeft: Double
@@ -294,10 +295,13 @@ extension EngineTextManager {
             case 2: referenceBoxLeft = -maxWidth
             default: referenceBoxLeft = 0
             }
+            // Paragraph indents inset the reference box (SHX parity).
+            let contentLeft = referenceBoxLeft + leftIndentWorld
+            let contentWidth = maxWidth - leftIndentWorld - rightIndentWorld
             switch alignment == 5 ? 0 : alignment {
-            case 1, 4: return referenceBoxLeft + (maxWidth - lineWidthWorld) * 0.5
-            case 2: return referenceBoxLeft + maxWidth - lineWidthWorld
-            default: return referenceBoxLeft
+            case 1, 4: return contentLeft + (contentWidth - lineWidthWorld) * 0.5
+            case 2: return contentLeft + contentWidth - lineWidthWorld
+            default: return contentLeft
             }
         }
         let effectiveAlignment: Int
@@ -311,7 +315,7 @@ extension EngineTextManager {
         switch effectiveAlignment {
         case 1, 4: return -lineWidthWorld * 0.5
         case 2: return -lineWidthWorld
-        default: return 0
+        default: return leftIndentWorld
         }
     }
 
@@ -380,7 +384,8 @@ extension EngineTextManager {
         let lines: [CADTextFormatter.Line]
         if let formatted = spec.formattedText {
             lines = CADTextFormatter.layout(
-                formatted: formatted, maxWidth: maxWidthCanon, measure: measure)
+                formatted: formatted, defaultHeightMeasure: base.capHeightPx,
+                maxWidth: maxWidthCanon, measure: measure)
         } else {
             lines = CADTextFormatter.layout(
                 spec.text, maxWidth: maxWidthCanon, measure: measure)
@@ -566,7 +571,9 @@ extension EngineTextManager {
                 alignment: line.alignment,
                 maxWidth: spec.maxWidth,
                 specAlignH: spec.alignH,
-                specFitWidth: spec.fitWidth)
+                specFitWidth: spec.fitWidth,
+                leftIndentWorld: line.leftIndent * horizontalWpp,
+                rightIndentWorld: line.rightIndent * horizontalWpp)
             let lineScale = lineMaxScales[li]
             let lineHeightActual = max(base.lineHeightPx * lineScale, 1.0) * wppEff
             let offsetY = baseY + Double(li) * lineHeightWorld
@@ -703,7 +710,8 @@ extension EngineTextManager {
         let lines: [CADTextFormatter.Line]
         if let formatted = spec.formattedText {
             lines = CADTextFormatter.layout(
-                formatted: formatted, maxWidth: maxWidthCanon, measure: measure)
+                formatted: formatted, defaultHeightMeasure: base.capHeightPx,
+                maxWidth: maxWidthCanon, measure: measure)
         } else {
             lines = CADTextFormatter.layout(
                 spec.text, maxWidth: maxWidthCanon, measure: measure)
@@ -807,7 +815,9 @@ extension EngineTextManager {
                 alignment: lines[li].alignment,
                 maxWidth: spec.maxWidth,
                 specAlignH: spec.alignH,
-                specFitWidth: spec.fitWidth)
+                specFitWidth: spec.fitWidth,
+                leftIndentWorld: lines[li].leftIndent * horizontalWpp,
+                rightIndentWorld: lines[li].rightIndent * horizontalWpp)
             let lineScale = lineMaxScales[li]
             let offsetY = baseY + Double(li) * lineHeightWorld
             let baselineLocalY = offsetY + base.ascentPx * lineScale * wppEff

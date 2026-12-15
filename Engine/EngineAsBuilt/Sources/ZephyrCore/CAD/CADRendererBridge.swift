@@ -2361,13 +2361,28 @@ public final class CADRendererBridge {
                                 let textPrims: [CADPrimitive]
                                 if var formatted = vt.formattedText, !(vt.mirrorX || vt.mirrorY || vt.textVertical) {
                                     let localHeightScale = effectiveHeight / max(vt.height, 1e-12)
+                                    let formattedScale = localHeightScale * heightScale
                                     formatted.styleName = textStyle.name
                                     formatted.defaultFont = fontFile
-                                    formatted.defaultHeight *= localHeightScale * heightScale
+                                    formatted.defaultHeight *= formattedScale
                                     for paragraphIndex in formatted.paragraphs.indices {
+                                        // \p indents/tab stops are drawing units in
+                                        // the same space as the heights: rescale with them.
+                                        if let indent = formatted.paragraphs[paragraphIndex].firstLineIndent {
+                                            formatted.paragraphs[paragraphIndex].firstLineIndent = indent * formattedScale
+                                        }
+                                        if let indent = formatted.paragraphs[paragraphIndex].leftIndent {
+                                            formatted.paragraphs[paragraphIndex].leftIndent = indent * formattedScale
+                                        }
+                                        if let indent = formatted.paragraphs[paragraphIndex].rightIndent {
+                                            formatted.paragraphs[paragraphIndex].rightIndent = indent * formattedScale
+                                        }
+                                        if let stops = formatted.paragraphs[paragraphIndex].tabStops {
+                                            formatted.paragraphs[paragraphIndex].tabStops = stops.map { $0 * formattedScale }
+                                        }
                                         for runIndex in formatted.paragraphs[paragraphIndex].runs.indices {
                                             if let runHeight = formatted.paragraphs[paragraphIndex].runs[runIndex].height {
-                                                formatted.paragraphs[paragraphIndex].runs[runIndex].height = runHeight * localHeightScale * heightScale
+                                                formatted.paragraphs[paragraphIndex].runs[runIndex].height = runHeight * formattedScale
                                             }
                                             if formatted.paragraphs[paragraphIndex].runs[runIndex].oblique == nil {
                                                 formatted.paragraphs[paragraphIndex].runs[runIndex].oblique =

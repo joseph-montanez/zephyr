@@ -475,6 +475,42 @@ final class GlyphLayoutTests: XCTestCase {
             renderOrigin: .zero, minWorld: 0), "SHX styles never take this path")
     }
 
+    func testParagraphIndentShiftsGlyphQuads() throws {
+        // MTEXT `\pi` first-line indents are drawing units. Title-block
+        // labels center themselves with a negative indent of half the
+        // text width; the glyph path must shift ink by the raw value
+        // at any text height (regression: CADTextFormatter dropped
+        // indents entirely, so such labels rendered left-aligned from
+        // the anchor instead of centered on it).
+        XCTAssertTrue(TTF_Init())
+        let url = try arialURL()
+        let tm = EngineTextManager()
+        func inkMinX(raw: String, height: Double) throws -> Double {
+            let formatted = MTEXTFormatter.parse(
+                raw, defaultFont: "arial.ttf", defaultHeight: height)
+            let s = TextSpriteSpec(
+                text: formatted.toPlainText(), fontPath: url.path, fontSize: 48,
+                x: 100, y: 20, z: 0, rotation: 0, height: height,
+                maxWidth: nil, alignH: 0, alignV: 2,
+                color: (255, 0, 0, 255), formattedText: formatted)
+            let outcome = tm.layoutGlyphQuads(
+                spec: s, entityIndex: 7, atlas: UnifiedAtlas(),
+                renderOrigin: .zero, viewportBackground: (255, 255, 255, 255))
+            guard case .quads(let laid) = outcome else {
+                XCTFail("expected quads, got \(outcome)")
+                return .nan
+            }
+            return laid.quads.flatMap(\.corners).map { Double($0.x) }.min() ?? .nan
+        }
+        for height in [0.6, 2.5] {
+            let base = try inkMinX(raw: "E-01", height: height)
+            let indented = try inkMinX(raw: "\\pi-0.63499;E-01", height: height)
+            XCTAssertTrue(base.isFinite && indented.isFinite, "ink expected")
+            XCTAssertEqual(indented - base, -0.63499, accuracy: 0.02,
+                "indent must shift glyph ink by the raw drawing-unit value at height \(height)")
+        }
+    }
+
     private func inkBoundsByChar(
         text: String,
         fontPath: String,

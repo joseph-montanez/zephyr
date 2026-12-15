@@ -36,10 +36,20 @@ public enum CADTextFormatter {
     public struct Line: Sendable {
         public let glyphs: [Glyph]
         public let alignment: Int
+        /// Paragraph indents for this line, in the caller's measure
+        /// units. The first line of a paragraph carries the left +
+        /// first-line indent; continuation lines carry the left indent.
+        public let leftIndent: Double
+        public let rightIndent: Double
 
-        public init(glyphs: [Glyph], alignment: Int = 0) {
+        public init(
+            glyphs: [Glyph], alignment: Int = 0,
+            leftIndent: Double = 0, rightIndent: Double = 0
+        ) {
             self.glyphs = glyphs
             self.alignment = alignment
+            self.leftIndent = leftIndent
+            self.rightIndent = rightIndent
         }
 
         public var text: String {
@@ -53,9 +63,19 @@ public enum CADTextFormatter {
 
     public static func layout(
         formatted: FormattedText,
+        /// Measure-space size of `formatted.defaultHeight` (e.g. the
+        /// measure font's cap height). `\p` indents are drawing units
+        /// at defaultHeight scale and convert through this.
+        defaultHeightMeasure: Double,
         maxWidth: Double?,
         measure: (String) -> Double
     ) -> [Line] {
+        let indentScale: Double = {
+            guard formatted.defaultHeight.isFinite, formatted.defaultHeight > 0,
+                  defaultHeightMeasure.isFinite, defaultHeightMeasure > 0
+            else { return 0 }
+            return defaultHeightMeasure / formatted.defaultHeight
+        }()
         let paragraphs = formatted.paragraphs.map { paragraph in
             (
                 glyphs: paragraph.runs.flatMap { run -> [Glyph] in
@@ -90,7 +110,11 @@ public enum CADTextFormatter {
                     }
                     */
                 },
-                alignment: paragraph.alignment
+                alignment: paragraph.alignment,
+                firstLineLeft: ((paragraph.leftIndent ?? 0)
+                    + (paragraph.firstLineIndent ?? 0)) * indentScale,
+                continuationLeft: (paragraph.leftIndent ?? 0) * indentScale,
+                rightIndent: max(0.0, (paragraph.rightIndent ?? 0) * indentScale)
             )
         }
         return layoutParagraphs(paragraphs, maxWidth: maxWidth, measure: measure)
@@ -102,7 +126,9 @@ public enum CADTextFormatter {
         measure: (String) -> Double
     ) -> [Line] {
         layoutParagraphs(
-            parse(raw).map { (glyphs: $0, alignment: 0) },
+            parse(raw).map { (
+                glyphs: $0, alignment: 0,
+                firstLineLeft: 0.0, continuationLeft: 0.0, rightIndent: 0.0) },
             maxWidth: maxWidth,
             measure: measure)
     }
@@ -127,13 +153,16 @@ public enum CADTextFormatter {
     }
 
     private static func layoutParagraphs(
-        _ paragraphs: [(glyphs: [Glyph], alignment: Int)],
+        _ paragraphs: [(
+            glyphs: [Glyph], alignment: Int,
+            firstLineLeft: Double, continuationLeft: Double, rightIndent: Double)],
         maxWidth: Double?,
         measure: (String) -> Double
     ) -> [Line] {
         guard let maxWidth, maxWidth > 0 else {
             return paragraphs.map {
-                Line(glyphs: $0.glyphs, alignment: $0.alignment)
+                Line(glyphs: $0.glyphs, alignment: $0.alignment,
+                     leftIndent: $0.firstLineLeft, rightIndent: $0.rightIndent)
             }
         }
 
@@ -141,9 +170,12 @@ public enum CADTextFormatter {
 
         for paragraph in paragraphs {
             let runs = splitRuns(paragraph.glyphs)
+            var lineLeft = paragraph.firstLineLeft
 
             if runs.isEmpty {
-                lines.append(Line(glyphs: [], alignment: paragraph.alignment))
+                lines.append(Line(
+                    glyphs: [], alignment: paragraph.alignment,
+                    leftIndent: lineLeft, rightIndent: paragraph.rightIndent))
                 continue
             }
 
@@ -163,10 +195,14 @@ public enum CADTextFormatter {
                 let candidate = current + pendingWhitespace + run.glyphs
                 let currentHasText = current.contains { !isWhitespace($0) }
 
-                if currentHasText && widthOfGlyphs(candidate, measure: measure) > maxWidth {
+                if currentHasText && widthOfGlyphs(candidate, measure: measure)
+                    > maxWidth - lineLeft - paragraph.rightIndent {
                     lines.append(Line(
                         glyphs: current,
-                        alignment: paragraph.alignment))
+                        alignment: paragraph.alignment,
+                        leftIndent: lineLeft,
+                        rightIndent: paragraph.rightIndent))
+                    lineLeft = paragraph.continuationLeft
                     current = run.glyphs
                 } else {
                     current = candidate
@@ -180,7 +216,9 @@ public enum CADTextFormatter {
             if !current.isEmpty {
                 lines.append(Line(
                     glyphs: current,
-                    alignment: paragraph.alignment))
+                    alignment: paragraph.alignment,
+                    leftIndent: lineLeft,
+                    rightIndent: paragraph.rightIndent))
             }
         }
 

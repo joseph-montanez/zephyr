@@ -542,6 +542,7 @@ public struct CommandDescriptor: Sendable {
         CommandDescriptor(canonicalName: "SETUP",      aliases: [], category: .settings, syntax: "", description: "Re-open the Welcome to Zephyr setup (theme, workspace layout, DWG)"),
         CommandDescriptor(canonicalName: "FPS",        aliases: [],                        category: .settings, syntax: "", description: "Toggle FPS counter in the title bar"),
         CommandDescriptor(canonicalName: "AUTOCONTRAST", aliases: ["CONTRAST", "TRUECOLORCONTRAST"], category: .settings, syntax: "[ON|OFF]", description: "Toggle auto-contrast clamping for 24-bit TrueColors and gradients"),
+        CommandDescriptor(canonicalName: "DWGBACKEND", aliases: ["DWGIO"], category: .settings, syntax: "[ODA|Native]", description: "Switch DWG I/O between ODA FileConverter and the built-in codec (reloads the active DWG)"),
         CommandDescriptor(canonicalName: "SET-BACKGROUND", aliases: ["SETBG", "BACKGROUND"], category: .settings, syntax: "<index|hex>", description: "Set viewport background color (ACI index 1-255 or hex RRGGBB)"),
         CommandDescriptor(canonicalName: "GRID",            aliases: [],                category: .settings, syntax: "", description: "Toggle the background grid on/off"),
         CommandDescriptor(canonicalName: "STARFIELD",     aliases: ["STARS"],       category: .settings, syntax: "[ON|OFF]", description: "Toggle the Galactic Purple starfield panorama (blinking stars that drift like a panorama)"),
@@ -2431,6 +2432,32 @@ public final class CADCommandProcessor {
                 print("[CAD] TrueColor auto-contrast: \(doc.autoContrastTrueColor ? "ON" : "OFF")")
             default:
                 print("[CAD] Usage: AUTOCONTRAST [ON|OFF]")
+            }
+            clearCommand()
+        // --- DWG Backend ---
+        case "DWGBACKEND", "DWGIO":
+            if !_inPendingCompletion {
+                startPendingPrompt(command: "DWGBACKEND", engine: engine)
+                return
+            }
+            guard let engine = engine else { clearCommand(); return }
+            DWGBackendCommand.apply(DWGBackendCommand.toggled(), engine: engine)
+            clearCommand()
+        case _ where upper.hasPrefix("DWGBACKEND ") || upper.hasPrefix("DWGIO "):
+            guard let engine = engine else { clearCommand(); return }
+            let prefixLen = upper.hasPrefix("DWGBACKEND ") ? 11 : 6
+            let arg = String(upper.dropFirst(prefixLen)).trimmingCharacters(in: .whitespaces)
+            switch arg {
+            case "ODA":
+                DWGBackendCommand.apply(.oda, engine: engine)
+            case "NATIVE":
+                DWGBackendCommand.apply(.native, engine: engine)
+            case "TOGGLE":
+                DWGBackendCommand.apply(DWGBackendCommand.toggled(), engine: engine)
+            case "?", "STATUS":
+                print("[CAD] DWG backend: \(DWGBackend.current.displayName)")
+            default:
+                print("[CAD] Usage: DWGBACKEND [ODA|NATIVE|TOGGLE]")
             }
             clearCommand()
         // --- Simplify Complex Blocks ---
