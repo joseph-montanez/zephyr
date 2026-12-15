@@ -149,6 +149,11 @@ public enum CADFontManager {
 
     internal nonisolated static let cacheLock = NSRecursiveLock()
     internal static nonisolated(unsafe) var shxFontCache: [String: SHXShapeFont] = [:]
+    /// Normalized SHX names with no loadable file. Without this, every text
+    /// entity in a missing-font style re-walks every search directory on
+    /// every regen, all under `cacheLock`. Cleared when a search directory
+    /// is registered, mirroring the TTF miss cache policy.
+    internal static nonisolated(unsafe) var shxMiss: Set<String> = []
     internal static nonisolated(unsafe) var ttfFontCache: [String: CADTrueTypeFont] = [:]
     /// Resolved DXF-font-name → file-path cache for `getTTFEquivalent`.
     /// Path resolution walks several directories with `fileExists` per
@@ -193,6 +198,7 @@ public enum CADFontManager {
             $0.standardizedFileURL.path.lowercased() == key
         }) else { return }
         registeredFontDirectories.insert(url, at: 0)
+        shxMiss.removeAll()
     }
 
     /// Load (and cache) a TrueType font from a resolved file path.
@@ -318,6 +324,13 @@ public enum CADFontManager {
             return cached
         }
 
+        if shxMiss.contains(normName) {
+            if allowFallback && normName != "simplex.shx" {
+                return getOrLoadSHXFont(filename: "simplex.shx")
+            }
+            return nil
+        }
+
         let exeDir = URL(fileURLWithPath: Bundle.main.executablePath ?? ".")
             .deletingLastPathComponent()
 
@@ -377,6 +390,10 @@ public enum CADFontManager {
             }
         }
 
+        // Do not cache the fallback under this name: `allowFallback: false`
+        // callers must still learn the exact face is missing. The miss set
+        // above keeps repeat fallback lookups to one dictionary hit.
+        shxMiss.insert(normName)
         if allowFallback && normName != "simplex.shx" {
             return getOrLoadSHXFont(filename: "simplex.shx")
         }

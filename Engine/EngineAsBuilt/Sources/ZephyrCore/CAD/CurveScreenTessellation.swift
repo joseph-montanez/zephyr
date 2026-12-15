@@ -273,12 +273,30 @@ public struct ScreenTessellatedCurve: Sendable {
 
 public typealias SplineScreenTessellation = ScreenTessellatedCurve
 
-/// Accumulated tessellation accounting for one LOD refresh.
+/// Accumulated tessellation accounting for one LOD refresh. Hatch fields
+/// ride along because bulged hatch boundaries share this refresh path;
+/// times are summed CPU nanoseconds across parallel chunks, not wall time.
 public struct CurveTessellationDiagnostics: Sendable {
     public private(set) var curves: Int = 0
     public private(set) var clampedCurves: Int = 0
     public private(set) var requestedSegments: Int = 0
     public private(set) var emittedSegments: Int = 0
+    /// Patterned hatches that paid full line clipping in this build.
+    public private(set) var hatchPatternBuilds: Int = 0
+    /// Clipped pattern primitives emitted by those builds.
+    public private(set) var hatchPatternLines: Int = 0
+    public private(set) var hatchPatternCpuNs: UInt64 = 0
+    /// Patterned hatches that took the LOD solid route in this build.
+    public private(set) var hatchSolidBuilds: Int = 0
+    public private(set) var hatchSolidCpuNs: UInt64 = 0
+    /// Summed CPU time of geometry chunks in one spec build.
+    public private(set) var geometryChunkCpuNs: UInt64 = 0
+    /// Summed CPU time of top-level text chunks in one spec build.
+    public private(set) var textChunkCpuNs: UInt64 = 0
+    /// Slowest single chunk; near the detached wall time means imbalance.
+    public private(set) var maxChunkNs: UInt64 = 0
+
+    public enum ChunkKind: Sendable { case geometry, text }
 
     public init() {}
 
@@ -293,11 +311,38 @@ public struct CurveTessellationDiagnostics: Sendable {
         if didHitMaximumSegments { clampedCurves += 1 }
     }
 
+    public mutating func recordHatchPattern(lines: Int, cpuNs: UInt64) {
+        hatchPatternBuilds += 1
+        hatchPatternLines += max(0, lines)
+        hatchPatternCpuNs &+= cpuNs
+    }
+
+    public mutating func recordHatchSolid(cpuNs: UInt64) {
+        hatchSolidBuilds += 1
+        hatchSolidCpuNs &+= cpuNs
+    }
+
+    public mutating func recordChunk(_ kind: ChunkKind, cpuNs: UInt64) {
+        switch kind {
+        case .geometry: geometryChunkCpuNs &+= cpuNs
+        case .text: textChunkCpuNs &+= cpuNs
+        }
+        maxChunkNs = max(maxChunkNs, cpuNs)
+    }
+
     public mutating func merge(_ other: CurveTessellationDiagnostics) {
         curves += other.curves
         requestedSegments += other.requestedSegments
         emittedSegments += other.emittedSegments
         clampedCurves += other.clampedCurves
+        hatchPatternBuilds += other.hatchPatternBuilds
+        hatchPatternLines += other.hatchPatternLines
+        hatchPatternCpuNs &+= other.hatchPatternCpuNs
+        hatchSolidBuilds += other.hatchSolidBuilds
+        hatchSolidCpuNs &+= other.hatchSolidCpuNs
+        geometryChunkCpuNs &+= other.geometryChunkCpuNs
+        textChunkCpuNs &+= other.textChunkCpuNs
+        maxChunkNs = max(maxChunkNs, other.maxChunkNs)
     }
 }
 

@@ -134,14 +134,11 @@ final class GatherSnapshotTests: XCTestCase {
         XCTAssertEqual(inputs[0].pointSize, 2.5)
     }
 
-    /// The grid path (buffer iteration) must agree with the fallback loop.
-    ///
-    /// Note the two paths legitimately differ: the fallback gathers every
-    /// primitive (no culling), while the grid gathers the culled candidate
-    /// set (exact matches plus the query's 1-cell margin). The invariants are
-    /// no false negatives and preserved z-order (grid output is a subsequence
-    /// of the full-order output).
-    func testGridAndFallbackAgree() {
+    /// The grid gather must have no false negatives and must preserve
+    /// render-list order (its output is a subsequence of the full order).
+    /// Both sides read one manager: two managers sort equal-z primitives
+    /// in unrelated tie orders, which made cross-instance comparison flaky.
+    func testGridGatherCompleteAndOrdered() {
         let total = 4100
         func build(useGrid: Bool) -> GeometryManager {
             let geometry = GeometryManager()
@@ -164,17 +161,15 @@ final class GatherSnapshotTests: XCTestCase {
             return "\(p.x.bitPattern),\(p.y.bitPattern)"
         }
         let region = (minX: 200.0, minY: 100.0, maxX: 500.0, maxY: 300.0)
-        let grid = build(useGrid: true)
-            .gatherTessInputs(
-                region: region, useLightDisplayPalette: false,
-                viewportBackground: background)
-        let fallback = build(useGrid: false)
-            .gatherTessInputs(
-                region: region, useLightDisplayPalette: false,
-                viewportBackground: background)
+        let manager = build(useGrid: true)
+        let fullOrderKeys = manager.getPrimitivesForRendering().map { prim in
+            prim.points.first.map { "\($0.x.bitPattern),\($0.y.bitPattern)" } ?? "empty"
+        }
+        XCTAssertEqual(fullOrderKeys.count, total)
+        let grid = manager.gatherTessInputs(
+            region: region, useLightDisplayPalette: false,
+            viewportBackground: background)
         XCTAssertTrue(grid.usedGrid)
-        XCTAssertFalse(fallback.usedGrid)
-        XCTAssertEqual(fallback.inputs.count, total)
         XCTAssertGreaterThan(grid.inputs.count, 0)
 
         // Exact in-region set from the generation pattern: no false negatives.
@@ -195,9 +190,8 @@ final class GatherSnapshotTests: XCTestCase {
         }
 
         // Z-order preserved: grid output is a subsequence of full-order output.
-        let fallbackKeys = fallback.inputs.map(key)
         var positions: [String: Int] = [:]
-        for (index, k) in fallbackKeys.enumerated() { positions[k] = index }
+        for (index, k) in fullOrderKeys.enumerated() { positions[k] = index }
         var last = -1
         for k in gridKeys {
             guard let position = positions[k] else {
@@ -207,6 +201,57 @@ final class GatherSnapshotTests: XCTestCase {
             XCTAssertGreaterThan(position, last, "z-order violated at \(k)")
             last = position
         }
+    }
+
+    private func gridManagerWithAnchor() -> (GeometryManager, SpriteID) {
+        let geometry = GeometryManager()
+        var anchor = SpriteID(id1: 0, id2: 0)
+        for i in 0..<4100 {
+            let gx = Float((i % 100) * 10)
+            let gy = Float((i / 100) * 10)
+            let id = geometry.addLine(x1: gx, y1: gy, x2: gx + 8, y2: gy + 3)
+            if i == 0 { anchor = id }
+        }
+        _ = geometry.getPrimitivesForRendering()
+        geometry.buildSpatialGridIfNeeded()
+        return (geometry, anchor)
+    }
+
+    /// An invalidated grid rebuilds on the next query instead of degrading
+    /// every later gather to a full scan.
+    func testInvalidatedGridRebuildsLazily() {
+        let (geometry, _) = gridManagerWithAnchor()
+        geometry.invalidateGrid()
+        let result = geometry.gatherTessInputs(
+            region: (minX: 0, minY: 0, maxX: 50, maxY: 50),
+            useLightDisplayPalette: false, viewportBackground: background)
+        XCTAssertTrue(result.usedGrid)
+        XCTAssertGreaterThan(result.inputs.count, 0)
+        XCTAssertLessThan(result.inputs.count, 4100)
+    }
+
+    /// In-place payload swaps keep identity and report grid-cell growth.
+    func testReplacePayloadInPlaceCellGuard() {
+        let (geometry, anchor) = gridManagerWithAnchor()
+        // Anchor sits at the origin corner; a slightly longer line stays
+        // inside its filed cells.
+        let within = geometry.replacePayloadInPlace(
+            id: anchor,
+            points: [SDL_FPoint(x: 0, y: 0), SDL_FPoint(x: 9, y: 4)],
+            rects: [], corners: [])
+        XCTAssertEqual(within, .swapped)
+        XCTAssertEqual(geometry.getPrimitive(id: anchor)?.points.last?.x, 9)
+        // Order-wide growth well past the filed cells must be reported so
+        // the caller can invalidate instead of clipping at viewport edges.
+        let beyond = geometry.replacePayloadInPlace(
+            id: anchor,
+            points: [SDL_FPoint(x: 0, y: 0), SDL_FPoint(x: 5000, y: 4)],
+            rects: [], corners: [])
+        XCTAssertEqual(beyond, .swappedBeyondFiledCells)
+        let missing = geometry.replacePayloadInPlace(
+            id: SpriteID(id1: 999_999, id2: 0),
+            points: [], rects: [], corners: [])
+        XCTAssertEqual(missing, .missing)
     }
 
     /// Cache: hit on identical keys and contained regions; miss on anything

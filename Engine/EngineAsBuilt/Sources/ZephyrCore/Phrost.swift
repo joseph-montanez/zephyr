@@ -629,19 +629,101 @@ public final class GeometryManager: @unchecked Sendable {
     }
 
     /// Invalidate spatial grid. Call after direct primitive moves.
-    /// Next frame falls back to full iteration until grid is rebuilt by regeneration.
+    /// The next viewport query rebuilds it lazily (one O(n) build) instead
+    /// of falling back to full scans until the next regeneration.
     public func invalidateGrid() {
         gridBuilt = false
         gridSeen.removeAll()
     }
 
+    /// Outcome of an in-place payload swap (`replacePayloadInPlace`).
+    public enum PayloadSwapResult: Sendable, Equatable {
+        /// Swapped; the new bounds still touch only cells the primitive was
+        /// already filed in (or no grid is built), so the grid stays valid.
+        case swapped
+        /// Swapped, but the new bounds reach cells the primitive was not
+        /// filed in. The caller must invalidate the grid.
+        case swappedBeyondFiledCells
+        /// No primitive with that ID exists.
+        case missing
+    }
+
+    /// Grid cell range an AABB is filed under, mirroring the filing math in
+    /// `buildSpatialGridIfNeeded`. Nil when no grid is built.
+    private func gridCellRange(
+        minX: Double, minY: Double, maxX: Double, maxY: Double
+    ) -> (cx1: Int, cy1: Int, cx2: Int, cy2: Int)? {
+        guard gridBuilt, gridCellSize > 0 else { return nil }
+        return (
+            cx1: max(0, Int((minX - gridOriginX) / gridCellSize)),
+            cy1: max(0, Int((minY - gridOriginY) / gridCellSize)),
+            cx2: min(gridCols - 1, Int((maxX - gridOriginX) / gridCellSize)),
+            cy2: min(gridRows - 1, Int((maxY - gridOriginY) / gridCellSize)))
+    }
+
+    /// Replace a primitive's geometry payload in place, preserving its ID,
+    /// z, style, and render-list position. The caller guarantees the new
+    /// payload matches the existing primitive's type and style; only the
+    /// point/rect/corner arrays change. Refinement pushes chords toward
+    /// the true curve, so bounds can grow: when growth reaches grid cells
+    /// the primitive was not filed in, the result says so and the caller
+    /// invalidates the grid rather than risk viewport-edge clipping.
+    @discardableResult
+    public func replacePayloadInPlace(
+        id: SpriteID,
+        points: [SDL_FPoint],
+        rects: [SDL_FRect],
+        corners: [SDL_FPoint]
+    ) -> PayloadSwapResult {
+        guard let prim = primitives[id] else { return .missing }
+        let oldRange: (cx1: Int, cy1: Int, cx2: Int, cy2: Int)?
+        if let minX = prim.worldMinX, let minY = prim.worldMinY,
+           let maxX = prim.worldMaxX, let maxY = prim.worldMaxY {
+            oldRange = gridCellRange(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+        } else {
+            oldRange = nil
+        }
+        prim.points = points
+        prim.rects = rects
+        prim.corners = corners
+        prim.cameraGenerationPoints = -1
+        prim.cameraGenerationRects = -1
+        prim.cameraGenerationCorners = -1
+        prim.worldMinX = nil
+        prim.worldMinY = nil
+        prim.worldMaxX = nil
+        prim.worldMaxY = nil
+        prim.computeWorldBounds(renderOrigin: renderOrigin)
+        mutationGeneration += 1
+
+        guard gridBuilt else { return .swapped }
+        // Unfiled before (no bounds) but bounded now: grid queries would
+        // miss it entirely, so force a rebuild. Bounded before and after:
+        // valid only while the new range stays inside the filed range.
+        guard let old = oldRange else {
+            return prim.worldMinX == nil ? .swapped : .swappedBeyondFiledCells
+        }
+        guard let minX = prim.worldMinX, let minY = prim.worldMinY,
+              let maxX = prim.worldMaxX, let maxY = prim.worldMaxY,
+              let new = gridCellRange(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+        else { return .swapped }
+        let contained = new.cx1 >= old.cx1 && new.cy1 >= old.cy1
+            && new.cx2 <= old.cx2 && new.cy2 <= old.cy2
+        return contained ? .swapped : .swappedBeyondFiledCells
+    }
+
     /// Returns indices into renderList for primitives potentially visible in the given world-space AABB.
-    /// Uses spatial grid if built, otherwise returns nil (caller falls back to full iteration).
+    /// Uses spatial grid if built, rebuilding it lazily when invalidated;
+    /// returns nil only when no grid applies (below threshold or no bounds),
+    /// in which case the caller falls back to full iteration.
     /// Includes a 1-cell safety margin (sufficient since grid building no longer over-pads).
     public func visiblePrimitiveIndices(
         inWorldRect minX: Double, minY: Double,
         maxX: Double, maxY: Double
     ) -> [Int]? {
+        if !gridBuilt {
+            buildSpatialGridIfNeeded()
+        }
         guard gridBuilt else { return nil }
         
         // 1 cell margin is sufficient since primitives are filed exactly into the cells they touch.

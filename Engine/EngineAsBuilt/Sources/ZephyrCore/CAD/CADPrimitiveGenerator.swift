@@ -1279,6 +1279,7 @@ public enum CADPrimitiveGenerator {
                 let nominalSpacing = DXFHatchGenerator.effectiveSpacing(patternName: pattern, scale: transformedHatchScale)
                 if let designZoom = curveTessellation?.designZoom,
                    HatchLOD.shouldSolidify(nominalSpacing: nominalSpacing, designZoom: designZoom) {
+                    let solidStart = DispatchTime.now().uptimeNanoseconds
                     specs.append(CADTessellator.computeMultiLoopFillSpecs(
                         outer: hatchLoops.outer,
                         holes: hatchLoops.holes,
@@ -1287,6 +1288,8 @@ public enum CADPrimitiveGenerator {
                         z: foregroundZ,
                         renderOrigin: renderOrigin,
                         isTrueColor: effectiveIsTrueColor))
+                    diagnostics.recordHatchSolid(
+                        cpuNs: DispatchTime.now().uptimeNanoseconds &- solidStart)
                     break
                 }
                 // Zoom-aware adaptive spacing for the readable case: scale up
@@ -1301,6 +1304,7 @@ public enum CADPrimitiveGenerator {
                 let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: polyPoints)
                 let spacing = max(nominalSpacing, adaptiveMinimumSpacing)
 
+                let patternStart = DispatchTime.now().uptimeNanoseconds
                 let hatchLines = DXFHatchGenerator.generatePatternHatch(
                     polygon: polyPoints,
                     patternName: pattern,
@@ -1308,6 +1312,9 @@ public enum CADPrimitiveGenerator {
                     angleDegrees: hatchAngle * 180.0 / .pi,
                     minimumSpacing: adaptiveMinimumSpacing
                 )
+                diagnostics.recordHatchPattern(
+                    lines: hatchLines.count,
+                    cpuNs: DispatchTime.now().uptimeNanoseconds &- patternStart)
 
                 for hline in hatchLines {
                     switch hline {
@@ -1401,6 +1408,7 @@ public enum CADPrimitiveGenerator {
                 let nominalSpacing = DXFHatchGenerator.effectiveSpacing(patternName: pattern, scale: transformedHatchScale)
                 if let designZoom = curveTessellation?.designZoom,
                    HatchLOD.shouldSolidify(nominalSpacing: nominalSpacing, designZoom: designZoom) {
+                    let solidStart = DispatchTime.now().uptimeNanoseconds
                     specs.append(CADTessellator.computeMultiLoopFillSpecs(
                         outer: outer,
                         holes: holes,
@@ -1409,6 +1417,8 @@ public enum CADPrimitiveGenerator {
                         z: foregroundZ,
                         renderOrigin: renderOrigin,
                         isTrueColor: effectiveIsTrueColor))
+                    diagnostics.recordHatchSolid(
+                        cpuNs: DispatchTime.now().uptimeNanoseconds &- solidStart)
                     break
                 }
                 let transformedOuter = outer.map { transform.transformPoint($0) }
@@ -1416,6 +1426,7 @@ public enum CADPrimitiveGenerator {
                 let adaptiveMinimumSpacing = DXFHatchGenerator.adaptiveMinimumSpacing(for: transformedOuter)
                 let spacing = max(nominalSpacing, adaptiveMinimumSpacing)
 
+                let patternStart = DispatchTime.now().uptimeNanoseconds
                 let hatchLines = DXFHatchGenerator.generatePatternHatch(
                     outer: transformedOuter,
                     holes: transformedHoles,
@@ -1424,6 +1435,9 @@ public enum CADPrimitiveGenerator {
                     angleDegrees: hatchAngle * 180.0 / .pi,
                     minimumSpacing: adaptiveMinimumSpacing
                 )
+                diagnostics.recordHatchPattern(
+                    lines: hatchLines.count,
+                    cpuNs: DispatchTime.now().uptimeNanoseconds &- patternStart)
 
                 for hline in hatchLines {
                     switch hline {

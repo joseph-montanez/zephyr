@@ -30,6 +30,8 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 ### Performance
 - **Faster zoom on text-heavy drawings** - zooming no longer rebuilds the whole drawing just because it has text. A rebuild now happens only when some text would actually change between the small solid block and readable glyphs. At normal working zoom, most zoom steps now skip the rebuild.
 - **Zoom timing logs** - new `[ZoomPerf]` log lines show where zoom time goes. They split background build time from main-thread time, so slow zoom is easier to find and fix.
+- **Much faster rebuilds on large sheets** - text no longer rebuilds on a single CPU core, and missing fonts are remembered instead of re-checked for every text item. On one large housing plan, rebuilds dropped from about 2.1 seconds to about 0.6 seconds.
+- **Smoother pan and zoom after curve updates** - curves now update in place and keep the fast viewport index. Panning no longer falls back to scanning the whole drawing after each curve refresh.
 
 ### Maintenance
 - **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.

@@ -24,6 +24,15 @@ final class FontResolutionCacheTests: XCTestCase {
             CADFontManager.getTTFEquivalent(filename: name))
     }
 
+    func testSHXMissIsNegativeCached() {
+        let name = "__no_such_shx_zz__.shx"
+        XCTAssertNil(CADFontManager.getOrLoadSHXFont(filename: name, allowFallback: false))
+        XCTAssertTrue(
+            CADFontManager.cacheLock.withLock { CADFontManager.shxMiss.contains(name) },
+            "missing SHX names must not rescan search directories per text entity")
+        XCTAssertNil(CADFontManager.getOrLoadSHXFont(filename: name, allowFallback: false))
+    }
+
     func testCaseVariantsAgree() {
         XCTAssertEqual(
             CADFontManager.getTTFEquivalent(filename: "ARIAL.TTF"),

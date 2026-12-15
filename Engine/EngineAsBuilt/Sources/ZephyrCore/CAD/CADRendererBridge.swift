@@ -388,6 +388,26 @@ public final class CADRendererBridge {
     /// Decide whether the applied curve tessellation is still valid for a new
     /// LOD key. Full-document work owns revision changes; this path only
     /// refreshes zoom-band and viewport-region staleness for the same revision.
+    /// Spec-build task split between geometry and top-level text. Text
+    /// entities cost several times a plain geometry entity (font route
+    /// resolution plus layout), so count-proportional splitting strands
+    /// all text on one core in text-heavy drawings. Weight 4 tracks the
+    /// measured per-entity cost ratio on housing-plan regens.
+    nonisolated static func specChunkCounts(
+        visibleCount: Int, textCount: Int, totalChunks: Int
+    ) -> (geometry: Int, text: Int) {
+        let total = max(1, totalChunks)
+        let weightedText = max(0, textCount) * 4
+        let weightedTotal = max(1, max(0, visibleCount) + weightedText)
+        let geometry = visibleCount > 0
+            ? max(1, total * max(0, visibleCount) / weightedTotal)
+            : 0
+        let text = textCount > 0
+            ? max(1, total * weightedText / weightedTotal)
+            : 0
+        return (geometry, text)
+    }
+
     static func isCurveLODContainedSatisfied(applied: CurveScreenTessellationContext, desired: CurveScreenTessellationContext) -> Bool {
         guard desired.band == applied.band else { return false }
         guard let appliedViewport = applied.viewport, let desiredViewport = desired.viewport else { return false }
@@ -462,15 +482,15 @@ public final class CADRendererBridge {
         }
         guard appliedRevision == revision, appliedGeneration == generation else { return }
         let applyStart = DispatchTime.now().uptimeNanoseconds
-        let appliedCount = Self.applyCurveLODUpdates(
+        let outcome = Self.applyCurveLODUpdates(
             updates,
             slots: &curveSlots,
             into: geometryManager,
             entityPrimitiveMap: &entityPrimitiveMap,
             viewportBackground: viewportBackground)
-        if appliedCount > 0 { geometryManager.invalidateGrid() }
+        if outcome.gridNeedsRebuild { geometryManager.invalidateGrid() }
         let applyMs = Double(DispatchTime.now().uptimeNanoseconds &- applyStart) / 1_000_000.0
-        print("[ZoomPerf] curve applyMs=\(String(format: "%.2f", applyMs)) gen=\(generation) applied=\(appliedCount) gridInvalidated=\(appliedCount > 0 ? 1 : 0)")
+        print("[ZoomPerf] curve applyMs=\(String(format: "%.2f", applyMs)) gen=\(generation) applied=\(outcome.applied) inPlace=\(outcome.inPlace) gridInvalidated=\(outcome.gridNeedsRebuild ? 1 : 0)")
         appliedCurveLOD = context
     }
 
@@ -565,6 +585,14 @@ public final class CADRendererBridge {
         if clamped > 0 {
             print("[CADBridge] curve LOD refresh clamped \(clamped) curves")
         }
+        let hatchPatterns = updates.reduce(0) { $0 + $1.diagnostics.hatchPatternBuilds }
+        let hatchSolids = updates.reduce(0) { $0 + $1.diagnostics.hatchSolidBuilds }
+        if hatchPatterns > 0 || hatchSolids > 0 {
+            let patternNs = updates.reduce(UInt64(0)) { $0 &+ $1.diagnostics.hatchPatternCpuNs }
+            let solidNs = updates.reduce(UInt64(0)) { $0 &+ $1.diagnostics.hatchSolidCpuNs }
+            let hatchLines = updates.reduce(0) { $0 + $1.diagnostics.hatchPatternLines }
+            print("[ZoomPerf] curve hatch patternCpuMs=\(String(format: "%.2f", Double(patternNs) / 1_000_000.0)) patterns=\(hatchPatterns) lines=\(hatchLines) solidCpuMs=\(String(format: "%.2f", Double(solidNs) / 1_000_000.0)) solids=\(hatchSolids)")
+        }
         return updates
     }
 
@@ -634,25 +662,159 @@ public final class CADRendererBridge {
             diagnostics: diagnostics)
     }
 
-    /// Replace whole-entity spec ranges for curve-bearing entities. Draw order
-    /// is preserved because the handle's map entry is replaced in place; z and
-    /// entity indices are reused from the full build rather than reallocated.
+    struct CurveApplyOutcome {
+        var applied: Int = 0
+        /// Updates swapped in place, keeping sprite IDs and grid filing.
+        var inPlace: Int = 0
+        /// An in-place swap grew past its filed grid cells (or any update
+        /// took the remove/add path): the spatial grid needs invalidation.
+        var gridNeedsRebuild: Bool = false
+    }
+
+    /// Geometry payload `PrimitiveSpec.addTo` would store for this spec,
+    /// without the post-creation style fields. Mirrors that switch exactly
+    /// so an in-place swap lands byte-identical primitive state.
+    static func specPayload(
+        for spec: PrimitiveSpec, renderOrigin: CADRenderOrigin
+    ) -> (type: PrimitiveType, points: [SDL_FPoint], rects: [SDL_FRect], corners: [SDL_FPoint]) {
+        let worldZero = SDL_FPoint(
+            x: renderOrigin.localX(0.0), y: renderOrigin.localY(0.0))
+        switch spec.type {
+        case .point:
+            return (.point, [spec.points.first ?? worldZero], [], [])
+        case .line:
+            if spec.points.count >= 2 {
+                return (.line, [spec.points[0], spec.points[1]], [], [])
+            }
+            return (.point, [worldZero], [], [])
+        case .lines:
+            return (.lines, spec.points, [], [])
+        case .fillRect:
+            if !spec.corners.isEmpty {
+                return (.fillRect, [], [], spec.corners)
+            }
+            if let rect = spec.rects.first {
+                return (.fillRect, [], [rect], [])
+            }
+            return (.point, [worldZero], [], [])
+        case .fillRects:
+            if let rect = spec.rects.first {
+                return (.fillRect, [], [rect], [])
+            }
+            return (.point, [worldZero], [], [])
+        case .rect:
+            if !spec.corners.isEmpty {
+                return (.lines, spec.corners, [], [])
+            }
+            if let rect = spec.rects.first {
+                return (.rect, [], [rect], [])
+            }
+            return (.point, [worldZero], [], [])
+        case .points, .rects:
+            return (.point, [worldZero], [], [])
+        }
+    }
+
+    /// True when an existing primitive already carries everything `addTo`
+    /// would set from this spec (type, z, color, and style fields), so only
+    /// the geometry payload may change in place.
+    static func specMatchesInPlace(
+        _ spec: PrimitiveSpec,
+        payloadType: PrimitiveType,
+        prim: RenderPrimitive,
+        viewportBackground: (UInt8, UInt8, UInt8, UInt8)
+    ) -> Bool {
+        guard !prim.isScreenSpace, prim.type == payloadType, prim.z == spec.z
+        else { return false }
+        let effectiveColor = spec.usesViewportBackground
+            ? viewportBackground
+            : spec.color
+        guard prim.color == effectiveColor
+        else { return false }
+        guard prim.lineWeight == spec.lineWeight,
+              prim.geomWidth == spec.geomWidth,
+              prim.segmentLineWeights == spec.segmentLineWeights,
+              prim.isHatchLine == spec.isHatchLine,
+              prim.hatchSpacing == spec.hatchSpacing,
+              prim.usesViewportBackgroundColor == spec.usesViewportBackground,
+              prim.isTrueColor == spec.isTrueColor,
+              prim.isDimensionDefpoint == spec.isDimensionDefpoint
+        else { return false }
+        switch (prim.gradientData, spec.gradientData) {
+        case (nil, nil):
+            return true
+        case let (old?, new?):
+            return old.color1 == new.color1 && old.color2 == new.color2
+                && old.angleCos == new.angleCos && old.angleSin == new.angleSin
+                && old.minX == new.minX && old.minY == new.minY
+                && old.diag == new.diag
+        default:
+            return false
+        }
+    }
+
+    /// Replace whole-entity spec ranges for curve-bearing entities. When an
+    /// update has the same spec count, types, and styles as the stored
+    /// primitives, payloads swap in place: sprite IDs, z order, and grid
+    /// filing survive. Any mismatch takes the remove/add path, which also
+    /// forces a grid rebuild (positions shift after re-sort).
     static func applyCurveLODUpdates(
         _ updates: [CurveLODUpdate],
         slots: inout [CurveLODSlot],
         into geometryManager: GeometryManager,
         entityPrimitiveMap: inout [UUID: [SpriteID]],
         viewportBackground: (UInt8, UInt8, UInt8, UInt8)
-    ) -> Int {
+    ) -> CurveApplyOutcome {
         var slotIndexesByHandle: [UUID: Int] = [:]
         slotIndexesByHandle.reserveCapacity(slots.count)
         for (index, slot) in slots.enumerated() {
             slotIndexesByHandle[slot.plan.handle] = index
         }
-        var applied = 0
+        var outcome = CurveApplyOutcome()
         for update in updates.sorted(by: { $0.orderIndex < $1.orderIndex }) {
             guard let slotIndex = slotIndexesByHandle[update.handle] else { continue }
-            for id in slots[slotIndex].ids {
+            let oldIDs = slots[slotIndex].ids
+
+            var payloads: [(points: [SDL_FPoint], rects: [SDL_FRect], corners: [SDL_FPoint])]?
+            if oldIDs.count == update.specs.count, !oldIDs.isEmpty {
+                var candidate: [(points: [SDL_FPoint], rects: [SDL_FRect], corners: [SDL_FPoint])] = []
+                candidate.reserveCapacity(oldIDs.count)
+                var compatible = true
+                for (id, spec) in zip(oldIDs, update.specs) {
+                    guard let prim = geometryManager.getPrimitive(id: id) else {
+                        compatible = false
+                        break
+                    }
+                    let payload = specPayload(
+                        for: spec, renderOrigin: geometryManager.renderOrigin)
+                    guard specMatchesInPlace(
+                        spec, payloadType: payload.type, prim: prim,
+                        viewportBackground: viewportBackground)
+                    else {
+                        compatible = false
+                        break
+                    }
+                    candidate.append(
+                        (payload.points, payload.rects, payload.corners))
+                }
+                if compatible { payloads = candidate }
+            }
+
+            if let payloads {
+                for (id, payload) in zip(oldIDs, payloads) {
+                    let result = geometryManager.replacePayloadInPlace(
+                        id: id, points: payload.points,
+                        rects: payload.rects, corners: payload.corners)
+                    if result == .swappedBeyondFiledCells {
+                        outcome.gridNeedsRebuild = true
+                    }
+                }
+                outcome.inPlace += 1
+                outcome.applied += 1
+                continue
+            }
+
+            for id in oldIDs {
                 geometryManager.removePrimitive(id: id)
             }
             var newIDs: [SpriteID] = []
@@ -668,9 +830,10 @@ public final class CADRendererBridge {
             }
             slots[slotIndex].ids = newIDs
             entityPrimitiveMap[update.handle] = newIDs
-            applied += 1
+            outcome.gridNeedsRebuild = true
+            outcome.applied += 1
         }
-        return applied
+        return outcome
     }
 
     private struct ResolvedPrimitiveStyle: Sendable {
@@ -1173,6 +1336,7 @@ public final class CADRendererBridge {
         unsupportedCurveEntities: Int,
         census: BlockLOD.ContentCensus
     ) {
+        let perfEntryNs = DispatchTime.now().uptimeNanoseconds
         var visible:
             [(
                 index: Int, handle: UUID,
@@ -1645,6 +1809,9 @@ public final class CADRendererBridge {
         let zBand: Double = 100.0
         let numProcessors = ProcessInfo.processInfo.activeProcessorCount
         let numChunks = max(1, min(visible.count + visibleText.count, numProcessors * 2))
+        let chunkSplit = Self.specChunkCounts(
+            visibleCount: visible.count, textCount: visibleText.count,
+            totalChunks: numChunks)
 
         var totalSpecs = 0
         var totalSprites = 0
@@ -1681,7 +1848,7 @@ public final class CADRendererBridge {
             // of small entities while other cores idle. (One entity is
             // never split: its Z progression is sequential.)
             if !visible.isEmpty {
-                let visibleChunks = max(1, numChunks * visible.count / (visible.count + visibleText.count))
+                let visibleChunks = max(1, chunkSplit.geometry)
                 let totalWeight = visible.reduce(0) { $0 + max(1, $1.geometry.count) }
                 let targetWeight = max(1, (totalWeight + visibleChunks - 1) / visibleChunks)
                 var chunkRanges: [Range<Int>] = []
@@ -1703,6 +1870,7 @@ public final class CADRendererBridge {
                     let chunk = Array(visible[range])
                     
                     group.addTask {
+                        let chunkStart = DispatchTime.now().uptimeNanoseconds
                         var chunkResults: [EntityResult] = []
                         var chunkCurvePlans: [CurveLODEntityPlan] = []
                         var chunkUnsupportedCurves = 0
@@ -2217,6 +2385,9 @@ public final class CADRendererBridge {
                                 v.handle, specs, textSprites, imageSpecs,
                                 clipPolygonWorld, clipInverted))
                         }
+                        chunkDiagnostics.recordChunk(
+                            .geometry,
+                            cpuNs: DispatchTime.now().uptimeNanoseconds &- chunkStart)
                         return (
                             results: chunkResults,
                             curvePlans: chunkCurvePlans,
@@ -2229,7 +2400,7 @@ public final class CADRendererBridge {
             
             // Chunk visibleText
             if !visibleText.isEmpty {
-                let textChunks = max(1, numChunks * visibleText.count / (visible.count + visibleText.count))
+                let textChunks = max(1, chunkSplit.text)
                 let chunkSize = (visibleText.count + textChunks - 1) / textChunks
                 for chunkIdx in 0..<textChunks {
                     let start = chunkIdx * chunkSize
@@ -2238,8 +2409,10 @@ public final class CADRendererBridge {
                     let chunk = Array(visibleText[start..<end])
                     
                     group.addTask {
+                        let chunkStart = DispatchTime.now().uptimeNanoseconds
                         var chunkResults: [EntityResult] = []
                         var chunkTextBoundary = TextLOD.FlipBoundary()
+                        var chunkDiagnostics = CurveTessellationDiagnostics()
                         for vt in chunk {
                             guard !hiddenHandles.contains(vt.handle) else { continue }
                             let baseZ = Double(vt.index) * zBand + 1000000.0
@@ -2539,11 +2712,14 @@ public final class CADRendererBridge {
                             }
                             chunkResults.append((vt.handle, specs, textSprites, [ImageSpec](), nil, false))
                         }
+                        chunkDiagnostics.recordChunk(
+                            .text,
+                            cpuNs: DispatchTime.now().uptimeNanoseconds &- chunkStart)
                         return (
                             results: chunkResults,
                             curvePlans: [],
                             unsupported: 0,
-                            diagnostics: CurveTessellationDiagnostics(),
+                            diagnostics: chunkDiagnostics,
                             textBoundary: chunkTextBoundary)
                     }
                 }
@@ -2581,6 +2757,19 @@ public final class CADRendererBridge {
             curvePlans = deduplicatedPlans
             if lodDiagnostics.clampedCurves > 0 {
                 print("[CADBridge] curve LOD budget clamped \(lodDiagnostics.clampedCurves)/\(lodDiagnostics.curves) curves (requested \(lodDiagnostics.requestedSegments), emitted \(lodDiagnostics.emittedSegments))")
+            }
+            if lodDiagnostics.hatchPatternBuilds > 0 || lodDiagnostics.hatchSolidBuilds > 0 {
+                let patternMs = Double(lodDiagnostics.hatchPatternCpuNs) / 1_000_000.0
+                let solidMs = Double(lodDiagnostics.hatchSolidCpuNs) / 1_000_000.0
+                print("[ZoomPerf] regen hatch patternCpuMs=\(String(format: "%.2f", patternMs)) patterns=\(lodDiagnostics.hatchPatternBuilds) lines=\(lodDiagnostics.hatchPatternLines) solidCpuMs=\(String(format: "%.2f", solidMs)) solids=\(lodDiagnostics.hatchSolidBuilds)")
+            }
+            do {
+                let splitWallMs = Double(DispatchTime.now().uptimeNanoseconds &- perfEntryNs) / 1_000_000.0
+                let geomMs = Double(lodDiagnostics.geometryChunkCpuNs) / 1_000_000.0
+                let textMs = Double(lodDiagnostics.textChunkCpuNs) / 1_000_000.0
+                let maxChunkMs = Double(lodDiagnostics.maxChunkNs) / 1_000_000.0
+                let serialMs = splitWallMs - maxChunkMs
+                print("[ZoomPerf] regen split wallMs=\(String(format: "%.2f", splitWallMs)) geometryCpuMs=\(String(format: "%.2f", geomMs)) textCpuMs=\(String(format: "%.2f", textMs)) maxChunkMs=\(String(format: "%.2f", maxChunkMs)) outsideChunksMs=\(String(format: "%.2f", serialMs)) chunks=\(numChunks) split=g\(chunkSplit.geometry)+t\(chunkSplit.text) curves=\(lodDiagnostics.curves)")
             }
             // Diagnostic: primitive counts
             let textEntityCount = visibleText.count
@@ -2763,23 +2952,31 @@ public final class CADRendererBridge {
                 // through as sprite specs so this decision matches
                 // the band that produced them. Clipped text keeps
                 // sprites (no clip for a bare fill here).
-                // Record the actual outcome (corners can fail after the
-                // height test) at the sprite's post-transform world height.
-                // Clipped text never solidifies here, so it stays out of the
-                // boundary entirely.
+                // Record boundary outcomes at the sprite's post-transform
+                // world height. Clipped text never solidifies here, so it
+                // stays out entirely. Text that wants solid but cannot
+                // produce corners (missing font, complex script — all
+                // deterministic per text) also stays out: recording it as
+                // legible below the threshold would invert the boundary
+                // and retrigger a regen at every band.
+                let wantsSolid: Bool = {
+                    guard let lod = curveLODContext, res.clipPolygon == nil else { return false }
+                    return TextLOD.shouldSolidify(
+                        worldHeight: ts.height, designZoom: lod.designZoom)
+                }()
                 let solidCorners: [SDL_FPoint]? = {
-                    guard let lod = curveLODContext, res.clipPolygon == nil,
-                          TextLOD.shouldSolidify(
-                              worldHeight: ts.height, designZoom: lod.designZoom)
-                    else { return nil }
+                    guard wantsSolid, let lod = curveLODContext else { return nil }
                     return engine.textManager.solidTextCorners(
                         spec: ts,
                         renderOrigin: geometryManager.renderOrigin,
                         minWorld: Self.textLODMinWorld(lod))
                 }()
                 if curveLODContext != nil, res.clipPolygon == nil {
-                    mergedTextBoundary.record(
-                        worldHeight: ts.height, drewSolid: solidCorners != nil)
+                    if solidCorners != nil {
+                        mergedTextBoundary.record(worldHeight: ts.height, drewSolid: true)
+                    } else if !wantsSolid {
+                        mergedTextBoundary.record(worldHeight: ts.height, drewSolid: false)
+                    }
                 }
                 if let corners = solidCorners {
                     let blockID = geometryManager.addFillCorners(

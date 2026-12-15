@@ -656,6 +656,24 @@ final class BlockLODTests: XCTestCase {
         XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: .infinity))
     }
 
+    func testSpecChunkSplitWeightsText() {
+        // Housing-plan shape: count-proportional splitting strands all
+        // 1,174 texts on one of 16 chunks; the weighted split must not.
+        let split = CADRendererBridge.specChunkCounts(
+            visibleCount: 9992, textCount: 1174, totalChunks: 16)
+        XCTAssertGreaterThanOrEqual(split.text, 4)
+        XCTAssertGreaterThanOrEqual(split.geometry, 8)
+        // Empty sides take no chunks; the other side still gets work.
+        let textOnly = CADRendererBridge.specChunkCounts(
+            visibleCount: 0, textCount: 10, totalChunks: 4)
+        XCTAssertEqual(textOnly.geometry, 0)
+        XCTAssertEqual(textOnly.text, 4)
+        let geometryOnly = CADRendererBridge.specChunkCounts(
+            visibleCount: 10, textCount: 0, totalChunks: 4)
+        XCTAssertEqual(geometryOnly.geometry, 4)
+        XCTAssertEqual(geometryOnly.text, 0)
+    }
+
     func testTextBandGateQuietBeforeFirstApply() {
         let bridge = CADRendererBridge()
         XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: 100.0),

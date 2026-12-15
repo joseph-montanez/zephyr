@@ -183,7 +183,7 @@ final class CurveLODE2EPerfTests: XCTestCase {
             applied = CADRendererBridge.applyCurveLODUpdates(
                 updates, slots: &slots, into: geometry,
                 entityPrimitiveMap: &entityPrimitiveMap,
-                viewportBackground: (0, 0, 0, 255))
+                viewportBackground: (0, 0, 0, 255)).applied
             curveComputeTimes.append(computeTime)
             curveApplyTimes.append(
                 Date().timeIntervalSinceReferenceDate - applyStart)

@@ -360,15 +360,21 @@ final class CurveLODTests: XCTestCase {
         var slots = [CADRendererBridge.CurveLODSlot(
             plan: plan, ids: legacyIDs, entityIndex: 7)]
         var map = [handle: legacyIDs]
-        let applied = CADRendererBridge.applyCurveLODUpdates(
+        let outcome = CADRendererBridge.applyCurveLODUpdates(
             updates,
             slots: &slots,
             into: geometry,
             entityPrimitiveMap: &map,
             viewportBackground: (0, 0, 0, 255))
-        XCTAssertEqual(applied, 1)
+        XCTAssertEqual(outcome.applied, 1)
+        // Same count, type, z, and style: payloads swap in place so the
+        // full-build sprite IDs (and grid filing) survive the refresh.
+        XCTAssertEqual(outcome.inPlace, 1)
+        XCTAssertFalse(outcome.gridNeedsRebuild)
         XCTAssertEqual(map[handle], slots[0].ids)
+        XCTAssertEqual(slots[0].ids, legacyIDs)
         XCTAssertEqual(slots[0].entityIndex, 7)
+        var refinedPoints = 0
         for id in slots[0].ids {
             guard let value = try? XCTUnwrap(geometry.getPrimitive(id: id)) else {
                 XCTFail("Expected replaced primitive")
@@ -376,9 +382,11 @@ final class CurveLODTests: XCTestCase {
             }
             XCTAssertEqual(value.z, 1_000_700.0, accuracy: 1e-9)
             XCTAssertEqual(value.entityIndex, 7)
+            refinedPoints += value.points.count
         }
-        for id in legacyIDs {
-            XCTAssertNil(geometry.getPrimitive(id: id))
-        }
+        XCTAssertGreaterThan(
+            refinedPoints,
+            legacy.reduce(0) { $0 + $1.points.count },
+            "in-place payloads must carry the refined tessellation")
     }
 }

@@ -98,6 +98,49 @@ final class HatchLODTests: XCTestCase {
                       "readable hatch without background must emit no fill specs")
     }
 
+    func testHatchDiagnosticsSplitPatternAndSolidCost() {
+        let prim = CADPrimitive.hatch(
+            boundary: square(10), pattern: "ANSI31",
+            scale: 1.0, angle: 0.0, color: nil, backgroundColor: nil)
+        var patternDiag = CurveTessellationDiagnostics()
+        _ = CADPrimitiveGenerator.computePrimitiveSpecs(
+            from: prim, transform: .identity, color: (255, 255, 255, 255), z: 0.0,
+            curveTessellation: lodContext(designZoom: 1024.0),
+            diagnostics: &patternDiag)
+        XCTAssertEqual(patternDiag.hatchPatternBuilds, 1)
+        XCTAssertGreaterThan(patternDiag.hatchPatternLines, 0)
+        XCTAssertEqual(patternDiag.hatchSolidBuilds, 0)
+
+        var solidDiag = CurveTessellationDiagnostics()
+        _ = CADPrimitiveGenerator.computePrimitiveSpecs(
+            from: prim, transform: .identity, color: (255, 255, 255, 255), z: 0.0,
+            curveTessellation: lodContext(designZoom: 16.0),
+            diagnostics: &solidDiag)
+        XCTAssertEqual(solidDiag.hatchSolidBuilds, 1)
+        XCTAssertEqual(solidDiag.hatchPatternBuilds, 0)
+
+        var merged = CurveTessellationDiagnostics()
+        merged.merge(patternDiag)
+        merged.merge(solidDiag)
+        XCTAssertEqual(merged.hatchPatternBuilds, 1)
+        XCTAssertEqual(merged.hatchSolidBuilds, 1)
+        XCTAssertEqual(merged.hatchPatternLines, patternDiag.hatchPatternLines)
+    }
+
+    func testDiagnosticsChunkMergeSumsAndKeepsMax() {
+        var first = CurveTessellationDiagnostics()
+        first.recordChunk(.geometry, cpuNs: 300)
+        var second = CurveTessellationDiagnostics()
+        second.recordChunk(.geometry, cpuNs: 100)
+        second.recordChunk(.text, cpuNs: 50)
+        var merged = CurveTessellationDiagnostics()
+        merged.merge(first)
+        merged.merge(second)
+        XCTAssertEqual(merged.geometryChunkCpuNs, 400)
+        XCTAssertEqual(merged.textChunkCpuNs, 50)
+        XCTAssertEqual(merged.maxChunkNs, 300)
+    }
+
     func testNilContextKeepsPatternForDenseHatch() {
         // Previews and callers without a zoom context keep the legacy
         // behavior: always generate the pattern.
