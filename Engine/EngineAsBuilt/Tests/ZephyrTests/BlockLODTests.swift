@@ -562,6 +562,106 @@ final class BlockLODTests: XCTestCase {
         XCTAssertFalse(TextLOD.shouldSolidify(worldHeight: 2.5, designZoom: 1.0, thresholdPx: 0.0))
     }
 
+    // MARK: TextLOD flip boundary
+
+    func testFlipBoundaryMatchesBruteForce() {
+        let heights = [0.25, 1.0, 2.0, 3.999, 4.0, 7.5, 40.0]
+        let appliedZoom = 1.0
+        var boundary = TextLOD.FlipBoundary()
+        for height in heights {
+            boundary.record(
+                worldHeight: height,
+                drewSolid: TextLOD.shouldSolidify(
+                    worldHeight: height, designZoom: appliedZoom))
+        }
+        for newZoom in [0.01, 0.1, 0.5, 0.99, 1.0, 1.01, 2.0, 16.0, 100.0] {
+            let bruteForce = heights.contains {
+                TextLOD.shouldSolidify(worldHeight: $0, designZoom: appliedZoom)
+                    != TextLOD.shouldSolidify(worldHeight: $0, designZoom: newZoom)
+            }
+            XCTAssertEqual(
+                boundary.wouldFlip(atDesignZoom: newZoom), bruteForce,
+                "boundary must match per-height flip scan at zoom \(newZoom)")
+        }
+    }
+
+    func testFlipBoundaryOneSidedCases() {
+        // All legible: zooming in can never flip, zooming out can.
+        var legibleOnly = TextLOD.FlipBoundary()
+        legibleOnly.record(worldHeight: 8.0, drewSolid: false)
+        XCTAssertFalse(legibleOnly.wouldFlip(atDesignZoom: 100.0))
+        XCTAssertTrue(legibleOnly.wouldFlip(atDesignZoom: 0.25))
+        // All solid: zooming out can never flip, zooming in can.
+        var solidOnly = TextLOD.FlipBoundary()
+        solidOnly.record(worldHeight: 2.0, drewSolid: true)
+        XCTAssertFalse(solidOnly.wouldFlip(atDesignZoom: 0.01))
+        XCTAssertTrue(solidOnly.wouldFlip(atDesignZoom: 2.0),
+                      "exactly 4px is legible (strict <), so equality flips")
+        // No text at all never flips; degenerate heights are ignored.
+        var empty = TextLOD.FlipBoundary()
+        empty.record(worldHeight: 0, drewSolid: true)
+        empty.record(worldHeight: .nan, drewSolid: false)
+        empty.record(worldHeight: -3, drewSolid: true)
+        XCTAssertFalse(empty.wouldFlip(atDesignZoom: 0.001))
+        XCTAssertFalse(empty.wouldFlip(atDesignZoom: 1000.0))
+        XCTAssertFalse(empty.wouldFlip(atDesignZoom: 0))
+        XCTAssertFalse(empty.wouldFlip(atDesignZoom: .nan))
+    }
+
+    func testFlipBoundaryMergeKeepsExtremes() {
+        let shxHalf = TextLOD.FlipBoundary(
+            largestSolidHeight: 1.0, smallestLegibleHeight: 20.0)
+        let ttfHalf = TextLOD.FlipBoundary(
+            largestSolidHeight: 3.0, smallestLegibleHeight: 9.0)
+        let merged = shxHalf.merged(with: ttfHalf)
+        XCTAssertEqual(merged.largestSolidHeight, 3.0)
+        XCTAssertEqual(merged.smallestLegibleHeight, 9.0)
+        let mergedReverse = ttfHalf.merged(with: shxHalf)
+        XCTAssertEqual(merged, mergedReverse)
+    }
+
+    // MARK: Zoom-band gates
+
+    func testBlockBandGateIgnoresTextOnlyCensus() {
+        let bridge = CADRendererBridge()
+        bridge.lastContentCensus = BlockLOD.ContentCensus(textEntities: 10)
+        bridge.appliedBlockLODBand = CurveScreenTessellation.zoomBand(for: 1.0)
+        XCTAssertNil(
+            bridge.desiredBlockLODBand(pixelsPerUnit: 64.0, autoEnabled: true),
+            "text alone must not arm the block collapse gate")
+    }
+
+    func testTextBandGateFiresOnlyOnProvenFlip() {
+        let bridge = CADRendererBridge()
+        // Applied at band 0 (designZoom 2): heights 0.5 (solid, 1px) and 10
+        // (legible, 20px). Band 1 designZoom is 4: still solid/legible.
+        bridge.appliedTextBand = CurveScreenTessellation.zoomBand(for: 1.0)
+        var boundary = TextLOD.FlipBoundary()
+        boundary.record(worldHeight: 0.5, drewSolid: true)
+        boundary.record(worldHeight: 10.0, drewSolid: false)
+        bridge.appliedTextFlipBoundary = boundary
+        XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: 2.0),
+                     "band 1 flips neither boundary height")
+        // Band 2 designZoom is 8: height 0.5 reaches exactly 4px (legible).
+        XCTAssertEqual(bridge.desiredTextBand(pixelsPerUnit: 4.0), 2)
+        // In-flight coverage silences the gate.
+        bridge.textBandInFlight = 2
+        XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: 4.0))
+        bridge.textBandInFlight = nil
+        // Far zoom-out flips the legible side solid.
+        XCTAssertNotNil(bridge.desiredTextBand(pixelsPerUnit: 0.01))
+        // Degenerate zooms never fire.
+        XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: 0))
+        XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: .nan))
+        XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: .infinity))
+    }
+
+    func testTextBandGateQuietBeforeFirstApply() {
+        let bridge = CADRendererBridge()
+        XCTAssertNil(bridge.desiredTextBand(pixelsPerUnit: 100.0),
+                     "no applied boundary yet; first regen arrives by generation")
+    }
+
     // MARK: TextLOD bounds (legacy tier, font: nil)
 
     private func legacyBounds(

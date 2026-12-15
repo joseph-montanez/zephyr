@@ -32,12 +32,14 @@ extension EngineRenderer {
         useLightDisplayPalette: Bool,
         viewportBackground: (UInt8, UInt8, UInt8, UInt8)
     ) -> [TessInput] {
+        let gatherStart = DispatchTime.now().uptimeNanoseconds
         // Pan/zoom relaunches builds against new regions while the document is
         // unchanged; inputs are zoom-independent, so a cached gather whose
         // region covers the request is reused verbatim (no per-primitive work).
         // The cache holds vectors only; raster images and glyph quads merge
         // in below (their changes always bump mutationGeneration via regen,
         // so the vector cache can never outlive them).
+        var gatherSource = "grid"
         let vectors: [TessInput]
         if let hit = ctx.gatherCache.lookup(
             region: region,
@@ -49,6 +51,7 @@ extension EngineRenderer {
             pointSize: geometryManager.pointDisplaySize,
             viewportBackground: viewportBackground)
         {
+            gatherSource = "cache"
             ctx.cachedUsingGrid = hit.usedGrid
             vectors = hit.inputs
         } else {
@@ -69,13 +72,17 @@ extension EngineRenderer {
                 viewportBackground: viewportBackground,
                 usedGrid: gathered.usedGrid)
             vectors = gathered.inputs
+            if !gathered.usedGrid { gatherSource = "fullScan" }
         }
-        return Self.mergeImageInputs(
+        let merged = Self.mergeImageInputs(
             vectors,
             region: region,
             bridge: ctx.bridge,
             origin: geometryManager.renderOrigin,
             useLightDisplayPalette: useLightDisplayPalette)
+        let gatherMs = Double(DispatchTime.now().uptimeNanoseconds &- gatherStart) / 1_000_000.0
+        print("[ZoomPerf] gather ms=\(String(format: "%.2f", gatherMs)) source=\(gatherSource) gridUsed=\(ctx.cachedUsingGrid ? 1 : 0) inputs=\(merged.count) primitives=\(geometryManager.primitiveCount)")
+        return merged
     }
 
     /// Merge raster-image tessellation inputs into the vector stream in draw
@@ -659,7 +666,11 @@ extension EngineRenderer {
         }
 
         let paletteGen = ctx.vbInFlightPaletteGen
-        if applyVertexBuild(result, paletteGen: paletteGen, ctx: ctx, deferSwap: true) {
+        let applyStart = DispatchTime.now().uptimeNanoseconds
+        let didApply = applyVertexBuild(result, paletteGen: paletteGen, ctx: ctx, deferSwap: true)
+        let applyMs = Double(DispatchTime.now().uptimeNanoseconds &- applyStart) / 1_000_000.0
+        print("[ZoomPerf] vertex applyMs=\(String(format: "%.2f", applyMs)) token=\(wantToken) verts=\(result.vertices.count) deferredSwap=1 applied=\(didApply ? 1 : 0)")
+        if didApply {
             engine._statAsyncApplied += 1
         }
 
@@ -694,6 +705,7 @@ extension EngineRenderer {
             " asyncLaunch:\(engine._statAsyncLaunches)" +
             " asyncApplied:\(engine._statAsyncApplied)" +
             " regen:\(engine._statRegensLaunched)" +
+            " gridUsed:\(actx.cachedUsingGrid ? 1 : 0)" +
             " unsupported:\(actx.bridge.curveUnsupportedCount)"
         engine._statSyncRebuilds = 0
         engine._statAsyncLaunches = 0

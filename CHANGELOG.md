@@ -27,6 +27,10 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Leader arrowheads inside blocks and `DIMCLRD` colors** - `LEADER` entities nested inside blocks now use their `DIMSTYLE` and per-entity `DSTYLE` overrides (`DIMASZ`, `DIMSCALE`, `DIMLDRBLK`, and `DIMCLRD`) instead of falling back to an oversized default arrowhead and layer color; `DIMCLRD` line/arrowhead colors also apply to Model-Space leaders, and native DWG import now preserves block-owned leaders and `DIMASZ`.
 - **Inactive-layout paper-space viewports** - AutoCAD DXF layouts whose floating `VIEWPORT` entities carry `69 = -1` (inactive viewport ID) no longer collide on `-1`, overwrite sibling viewport definitions, or drop projected model geometry on layout activation; floating viewports now receive distinct normalized IDs (`>= 2`) and fallback `stableID`s at import (preserving per-viewport layer overrides and independent editing), and unselected non-rectangular clipped viewports (`90` bit `0x10000` / `340` clip boundary) no longer draw an overlapping bounding rectangle over adjacent viewports.
 
+### Performance
+- **Faster zoom on text-heavy drawings** - zooming no longer rebuilds the whole drawing just because it has text. A rebuild now happens only when some text would actually change between the small solid block and readable glyphs. At normal working zoom, most zoom steps now skip the rebuild.
+- **Zoom timing logs** - new `[ZoomPerf]` log lines show where zoom time goes. They split background build time from main-thread time, so slow zoom is easier to find and fix.
+
 ### Maintenance
 - **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.
 - **SDL3 3.4.22** - bumped the SDL3 dependency from `3.4.18` to `3.4.22` across GitHub Actions workflows (Windows, macOS, Linux), Snap packaging, and dev setup scripts.

@@ -673,6 +673,8 @@ public final class EngineRenderer {
 
 
 
+        let syncStart = DispatchTime.now().uptimeNanoseconds
+
         // Let tessellate handle empty inputs cleanly — returns empty VertexBuildResult
 
         // so applyVertexBuild writes metadata atomically and cache hits next frame.
@@ -703,9 +705,15 @@ public final class EngineRenderer {
 
         }
 
+        let tessMs = Double(DispatchTime.now().uptimeNanoseconds &- syncStart) / 1_000_000.0
 
+        let syncApplyStart = DispatchTime.now().uptimeNanoseconds
 
         applyVertexBuild(result, paletteGen: paletteGen, ctx: ctx)
+
+        let syncApplyMs = Double(DispatchTime.now().uptimeNanoseconds &- syncApplyStart) / 1_000_000.0
+
+        print("[ZoomPerf] vertex sync tessMs=\(String(format: "%.2f", tessMs)) applyMs=\(String(format: "%.2f", syncApplyMs)) inputs=\(inputs.count) verts=\(result.vertices.count)")
 
     }
 
@@ -1009,6 +1017,21 @@ public final class EngineRenderer {
 
         }
 
+        // Zoom-gated far-text solidification: the exact flip boundary from
+        // the last applied regen proves some text changes solid state at the
+        // wanted band; otherwise no regen. Independent of block
+        // auto-collapse so `BLOCKLOD OFF` cannot strand solid text.
+
+        if !engine.commandProcessor.isLispActivelyEvaluating,
+
+           cameraSettled, ctx.bridge.desiredTextBand(pixelsPerUnit: pixelsPerUnit) != nil
+
+        {
+
+            ctx.regenGeneration &+= 1
+
+        }
+
         let wantGen = ctx.regenGeneration
 
         let desiredCurveLOD = ctx.bridge.desiredCurveLOD(
@@ -1078,6 +1101,8 @@ public final class EngineRenderer {
             ctx.bridge.blockLODBandInFlight = blockLODForRegen?.band
 
             ctx.bridge.hatchBandInFlight = desiredCurveLOD?.band
+
+            ctx.bridge.textBandInFlight = desiredCurveLOD?.band
 
             engine._statRegensLaunched += 1
 

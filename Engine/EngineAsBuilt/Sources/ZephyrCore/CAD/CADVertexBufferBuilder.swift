@@ -1351,6 +1351,7 @@ public final class CADVertexBufferBuilder {
         mutationGen: Int,
         atlasGeneration: Int = 0
     ) async {
+        let perfStart = DispatchTime.now().uptimeNanoseconds
         guard let result = Self.tessellate(
             inputs, cameraZoom: cameraZoom, pixelScale: pixelScale, displayScale: displayScale,
             antiAliasLines: antiAliasLines, hairlineQuads: hairlineQuads, region: region,
@@ -1359,6 +1360,8 @@ public final class CADVertexBufferBuilder {
             // Cancelled mid-loop — don't stash anything.
             return
         }
+        let detachedMs = Double(DispatchTime.now().uptimeNanoseconds &- perfStart) / 1_000_000.0
+        print("[ZoomPerf] vertex detachedMs=\(String(format: "%.2f", detachedMs)) token=\(token) inputs=\(inputs.count) verts=\(result.vertices.count) batches=\(result.batches.count)")
 
         pendingLock.withLock {
             // Never let an older build overwrite a newer one that already landed.

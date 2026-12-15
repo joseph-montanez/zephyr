@@ -129,24 +129,28 @@ public enum BlockLOD: Sendable {
     }
 
     /// Per-regen content census: what the drawing is made of. Drives the
-    /// zoom-band regen gate (only regen-dependent content — collapsed
-    /// blocks and culled text — can flip a band decision) and the
-    /// `PerfStats` breakdown.
+    /// zoom-band regen gates (collapsed blocks by count, hatches by count,
+    /// text by exact flip boundary) and the `PerfStats` breakdown.
     public struct ContentCensus: Sendable, Hashable {
         public var blockInserts: Int = 0
         public var textEntities: Int = 0
         public var hatchEntities: Int = 0
         public var dashedEntities: Int = 0
+        /// Detached-pass (SHX) text flip boundary for this regen. The TTF
+        /// half is merged later during `applySpecs`.
+        public var detachedTextFlipBoundary = TextLOD.FlipBoundary()
         public init(
             blockInserts: Int = 0,
             textEntities: Int = 0,
             hatchEntities: Int = 0,
-            dashedEntities: Int = 0
+            dashedEntities: Int = 0,
+            detachedTextFlipBoundary: TextLOD.FlipBoundary = TextLOD.FlipBoundary()
         ) {
             self.blockInserts = blockInserts
             self.textEntities = textEntities
             self.hatchEntities = hatchEntities
             self.dashedEntities = dashedEntities
+            self.detachedTextFlipBoundary = detachedTextFlipBoundary
         }
     }
 
@@ -476,8 +480,8 @@ public enum HatchLOD: Sendable {
 // footprint at every zoom.
 //
 // The decision is anchored at the curve band's `designZoom` (stable within
-// the band), so it cannot flap mid-band; band regens are already gated on
-// `census.textEntities`, so no new regen plumbing is needed. Nil LOD context
+// the band), so it cannot flap mid-band; a band regen fires only when the
+// recorded `FlipBoundary` proves some height flips there. Nil LOD context
 // (export, PDF, thumbnails, tests) never solidifies, exactly as it never
 // culled.
 //
@@ -517,6 +521,66 @@ public enum TextLOD: Sendable {
         guard worldHeight.isFinite, designZoom.isFinite, thresholdPx.isFinite,
               worldHeight > 0, designZoom > 0, thresholdPx > 0 else { return false }
         return worldHeight * designZoom < thresholdPx
+    }
+
+    /// Nearest solid/legible heights at the applied band. Because the solid
+    /// decision is a pure function of world height and design zoom, a new
+    /// band flips some text exactly when it flips one of these boundaries.
+    /// Nil sides mean no text on that side, so moves that way never flip.
+    public struct FlipBoundary: Sendable, Hashable {
+        /// Largest recorded post-transform world height that drew solid.
+        public private(set) var largestSolidHeight: Double?
+        /// Smallest recorded post-transform world height that drew legible.
+        public private(set) var smallestLegibleHeight: Double?
+        public init(
+            largestSolidHeight: Double? = nil,
+            smallestLegibleHeight: Double? = nil
+        ) {
+            self.largestSolidHeight = largestSolidHeight
+            self.smallestLegibleHeight = smallestLegibleHeight
+        }
+
+        public mutating func record(worldHeight: Double, drewSolid: Bool) {
+            guard worldHeight.isFinite, worldHeight > 0 else { return }
+            if drewSolid {
+                largestSolidHeight = max(largestSolidHeight ?? worldHeight, worldHeight)
+            } else {
+                smallestLegibleHeight = min(smallestLegibleHeight ?? worldHeight, worldHeight)
+            }
+        }
+
+        public mutating func merge(_ other: FlipBoundary) {
+            if let height = other.largestSolidHeight {
+                record(worldHeight: height, drewSolid: true)
+            }
+            if let height = other.smallestLegibleHeight {
+                record(worldHeight: height, drewSolid: false)
+            }
+        }
+
+        public func merged(with other: FlipBoundary) -> FlipBoundary {
+            var out = self
+            out.merge(other)
+            return out
+        }
+
+        /// True when any recorded text would change solid state at a new
+        /// design zoom. Matches `shouldSolidify` exactly, including the
+        /// strict comparison at the threshold.
+        public func wouldFlip(
+            atDesignZoom newDesignZoom: Double,
+            thresholdPx: Double = solidifyThresholdPx
+        ) -> Bool {
+            guard newDesignZoom.isFinite, newDesignZoom > 0,
+                  thresholdPx.isFinite, thresholdPx > 0 else { return false }
+            if let solid = largestSolidHeight, solid * newDesignZoom >= thresholdPx {
+                return true
+            }
+            if let legible = smallestLegibleHeight, legible * newDesignZoom < thresholdPx {
+                return true
+            }
+            return false
+        }
     }
 
     /// Local-frame solid box in world units: insertion point, unrotated, x

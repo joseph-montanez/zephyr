@@ -538,6 +538,7 @@ public final class GeometryManager: @unchecked Sendable {
     /// Only built when primitiveCount >= threshold.
     /// Must be called after renderList is sorted (call getPrimitivesForRendering first).
     public func buildSpatialGridIfNeeded() {
+        let perfStart = DispatchTime.now().uptimeNanoseconds
         guard primitives.count >= Self.spatialGridThreshold else {
             gridBuilt = false
             return
@@ -623,6 +624,8 @@ public final class GeometryManager: @unchecked Sendable {
             }
         }
         gridBuilt = true
+        let gridMs = Double(DispatchTime.now().uptimeNanoseconds &- perfStart) / 1_000_000.0
+        print("[ZoomPerf] grid buildMs=\(String(format: "%.2f", gridMs)) primitives=\(primitives.count) cells=\(gridCols)x\(gridRows) gridUsed=1")
     }
 
     /// Invalidate spatial grid. Call after direct primitive moves.

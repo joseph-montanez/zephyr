@@ -93,18 +93,46 @@ public final class CADRendererBridge {
     /// skipped while no zoom-dependent content exists. Main-thread only.
     var lastContentCensus = BlockLOD.ContentCensus()
 
-    /// Band key for zoom-gated LOD (block collapse, SHX text cull), with
-    /// hysteresis against the applied or in-flight band. Returns nil when
-    /// no regen is needed: auto is off, the drawing has no zoom-dependent
-    /// content, or the band matches.
+    /// Band applied for text solid decisions by the last full regen, with
+    /// the merged SHX (detached) + TTF (apply) flip boundary at that band.
+    /// Main-thread only, like `appliedBlockLODBand`.
+    var appliedTextBand: Int?
+    /// Text band of the regen currently in flight (optimistic; cleared on apply).
+    /// Main-thread only.
+    var textBandInFlight: Int?
+    /// Merged flip boundary from the last applied regen. Written at the end
+    /// of `applySpecs` so the TTF pass is included. Main-thread only.
+    var appliedTextFlipBoundary = TextLOD.FlipBoundary()
+
+    /// Band key for zoom-gated block collapse, with hysteresis against the
+    /// applied or in-flight band. Returns nil when no regen is needed: auto
+    /// is off, the drawing has no block inserts, or the band matches. Text
+    /// solid flips have their own exact gate (`desiredTextBand`).
     func desiredBlockLODBand(pixelsPerUnit: Double, autoEnabled: Bool) -> Int? {
-        guard autoEnabled,
-              lastContentCensus.blockInserts > 0 || lastContentCensus.textEntities > 0
+        guard autoEnabled, lastContentCensus.blockInserts > 0
         else { return nil }
         let want = BlockLOD.stickyBand(
             pixelsPerUnit: pixelsPerUnit,
             current: blockLODBandInFlight ?? appliedBlockLODBand)
         if want == appliedBlockLODBand || want == blockLODBandInFlight { return nil }
+        return want
+    }
+
+    /// Band that needs a full regen because some text would flip between
+    /// solid and legible at that band's design zoom. Nil while no regen has
+    /// applied a boundary, while the wanted band is applied or in flight,
+    /// or while no recorded height crosses the 4px threshold there.
+    /// Independent of block auto-collapse, like the hatch gate.
+    func desiredTextBand(pixelsPerUnit: Double) -> Int? {
+        guard appliedTextBand != nil else { return nil }
+        guard pixelsPerUnit.isFinite, pixelsPerUnit > 0 else { return nil }
+        let want = BlockLOD.stickyBand(
+            pixelsPerUnit: pixelsPerUnit,
+            current: textBandInFlight ?? appliedTextBand)
+        if want == appliedTextBand || want == textBandInFlight { return nil }
+        let designZoom = CurveScreenTessellation.designZoom(for: want)
+        guard appliedTextFlipBoundary.wouldFlip(atDesignZoom: designZoom)
+        else { return nil }
         return want
     }
 
@@ -176,6 +204,7 @@ public final class CADRendererBridge {
         curveTessellation: CurveScreenTessellationContext? = nil,
         blockLOD: BlockLODContext? = nil
     ) async {
+        let perfStart = DispatchTime.now().uptimeNanoseconds
         let plan = await Self.computeSpecsWithCurvePlan(
             fromSnapshot: snapshot,
             simplifyComplexBlocks: simplifyComplexBlocks,
@@ -184,7 +213,8 @@ public final class CADRendererBridge {
             curveTessellation: curveTessellation,
             blockLOD: blockLOD,
             splineDecompositionCache: splineDecompositionCache)
-        print("[CADBridge] computeSpecs (gen \(generation)) returned \(plan.results.count) entity results")
+        let detachedMs = Double(DispatchTime.now().uptimeNanoseconds &- perfStart) / 1_000_000.0
+        print("[ZoomPerf] regen detachedMs=\(String(format: "%.2f", detachedMs)) gen=\(generation) entities=\(plan.results.count) census:b\(plan.census.blockInserts)t\(plan.census.textEntities)h\(plan.census.hatchEntities)")
         // Best-effort early-out: if a newer tab/edit cancelled this task, don't publish.
         // The generation guards below + in applyPendingIfNeeded are the authoritative checks.
         if Task.isCancelled { return }
@@ -245,10 +275,14 @@ public final class CADRendererBridge {
         geometryManager.pointDisplayMode = pointDisplayMode
         geometryManager.pointDisplaySize = pointDisplaySize
         cancelCurveTask()
+        let applyStart = DispatchTime.now().uptimeNanoseconds
         let handleToEntityIndex = applySpecs(
             results, into: geometryManager, spriteManager: spriteManager,
             imageStore: imageStore, viewportBackground: viewportBackground,
-            engine: engine, curveLODContext: curveLOD)
+            engine: engine, curveLODContext: curveLOD,
+            detachedTextBoundary: census.detachedTextFlipBoundary)
+        let applyMs = Double(DispatchTime.now().uptimeNanoseconds &- applyStart) / 1_000_000.0
+        print("[ZoomPerf] regen applyMs=\(String(format: "%.2f", applyMs)) gen=\(wantGen) primitives=\(geometryManager.primitiveCount) textBoundary:solid=\(appliedTextFlipBoundary.largestSolidHeight.map { String(format: "%.4f", $0) } ?? "none") legible=\(appliedTextFlipBoundary.smallestLegibleHeight.map { String(format: "%.4f", $0) } ?? "none")")
         curveSlots = curvePlans.compactMap { plan in
             guard let ids = entityPrimitiveMap[plan.handle], !ids.isEmpty,
                   let entityIndex = handleToEntityIndex[plan.handle] else { return nil }
@@ -263,6 +297,8 @@ public final class CADRendererBridge {
         blockLODBandInFlight = nil
         appliedHatchBand = hatchLODBand
         hatchBandInFlight = nil
+        appliedTextBand = curveLOD?.band
+        textBandInFlight = nil
         lastContentCensus = census
         print("[CADBridge] applySpecs (gen \(wantGen)) done, geomMgr has \(geometryManager.primitiveCount) primitives")
         return true
@@ -293,6 +329,7 @@ public final class CADRendererBridge {
         pendingLock.withLock { pendingResults = nil }
         blockLODBandInFlight = nil
         hatchBandInFlight = nil
+        textBandInFlight = nil
         cancelCurveTask()
     }
 
@@ -310,6 +347,9 @@ public final class CADRendererBridge {
         blockLODBandInFlight = nil
         appliedHatchBand = nil
         hatchBandInFlight = nil
+        appliedTextBand = nil
+        textBandInFlight = nil
+        appliedTextFlipBoundary = TextLOD.FlipBoundary()
         lastContentCensus = BlockLOD.ContentCensus()
     }
 
@@ -390,9 +430,12 @@ public final class CADRendererBridge {
         curveInFlight = desired
         let plans = curveSlots.map(\.plan)
         curveTask = Task { [weak self] in
+            let perfStart = DispatchTime.now().uptimeNanoseconds
             let splineCache = self?.splineDecompositionCache
             let updates = await Self.computeCurveLODUpdates(
                 plans: plans, context: desired, cache: splineCache)
+            let detachedMs = Double(DispatchTime.now().uptimeNanoseconds &- perfStart) / 1_000_000.0
+            print("[ZoomPerf] curve detachedMs=\(String(format: "%.2f", detachedMs)) gen=\(generation) plans=\(plans.count) updates=\(updates.count) band=\(desired.band)")
             guard !Task.isCancelled else { return }
             self?.publishCurveLODUpdates(
                 updates,
@@ -418,14 +461,16 @@ public final class CADRendererBridge {
             curveTask = nil
         }
         guard appliedRevision == revision, appliedGeneration == generation else { return }
+        let applyStart = DispatchTime.now().uptimeNanoseconds
         let appliedCount = Self.applyCurveLODUpdates(
             updates,
             slots: &curveSlots,
             into: geometryManager,
             entityPrimitiveMap: &entityPrimitiveMap,
             viewportBackground: viewportBackground)
-        _ = appliedCount // empty refresh still settles the LOD key; prevents relaunch spin
         if appliedCount > 0 { geometryManager.invalidateGrid() }
+        let applyMs = Double(DispatchTime.now().uptimeNanoseconds &- applyStart) / 1_000_000.0
+        print("[ZoomPerf] curve applyMs=\(String(format: "%.2f", applyMs)) gen=\(generation) applied=\(appliedCount) gridInvalidated=\(appliedCount > 0 ? 1 : 0)")
         appliedCurveLOD = context
     }
 
@@ -1628,7 +1673,8 @@ public final class CADRendererBridge {
             results: [EntityResult],
             curvePlans: [CurveLODEntityPlan],
             unsupported: Int,
-            diagnostics: CurveTessellationDiagnostics
+            diagnostics: CurveTessellationDiagnostics,
+            textBoundary: TextLOD.FlipBoundary
         ).self) { group in
             // Chunk visible entities, balanced by primitive count so a
             // single huge block/xref doesn't share its core with a pile
@@ -1661,6 +1707,7 @@ public final class CADRendererBridge {
                         var chunkCurvePlans: [CurveLODEntityPlan] = []
                         var chunkUnsupportedCurves = 0
                         var chunkDiagnostics = CurveTessellationDiagnostics()
+                        var chunkTextBoundary = TextLOD.FlipBoundary()
                         for v in chunk {
                             guard !hiddenHandles.contains(v.handle) else { continue }
                             let baseZ = Double(v.index) * zBand
@@ -1858,18 +1905,27 @@ public final class CADRendererBridge {
                                         : nil
                                     let willSprite = (formattedTTFPath ?? styleTTFPath) != nil
                                         && !(primitiveMirrorX || primitiveMirrorY || primitiveVertical)
+                                    // Text flip boundary: SHX-regulated text is
+                                    // recorded here at its post-transform world
+                                    // height; TTF (`willSprite`) text records at
+                                    // apply time and the two halves merge there.
+                                    let solidifiesHere = curveTessellation.map {
+                                        !willSprite && TextLOD.shouldSolidify(
+                                            worldHeight: worldHeight,
+                                            designZoom: $0.designZoom)
+                                    } ?? false
+                                    if !willSprite, curveTessellation != nil {
+                                        chunkTextBoundary.record(
+                                            worldHeight: worldHeight,
+                                            drewSolid: solidifiesHere)
+                                    }
                                     // Text LOD: sub-legible glyphs render as
                                     // one AutoCAD-style solid block instead of
-                                    // nothing (regen re-evaluates per band via
-                                    // the content-census gate). Skips sprite
-                                    // emission and stroke vectorization; the
-                                    // text-background mask is subsumed. The
-                                    // block keeps the text-band Z so draw
-                                    // order vs siblings is unchanged.
-                                    if let lod = curveTessellation, !willSprite,
-                                       TextLOD.shouldSolidify(
-                                           worldHeight: worldHeight,
-                                           designZoom: lod.designZoom) {
+                                    // nothing. Skips sprite emission and stroke
+                                    // vectorization; the text-background mask is
+                                    // subsumed. The block keeps the text-band Z
+                                    // so draw order vs siblings is unchanged.
+                                    if solidifiesHere {
                                         if let block = TextLOD.solidSpec(
                                             text: text,
                                             height: worldHeight,
@@ -2165,7 +2221,8 @@ public final class CADRendererBridge {
                             results: chunkResults,
                             curvePlans: chunkCurvePlans,
                             unsupported: chunkUnsupportedCurves,
-                            diagnostics: chunkDiagnostics)
+                            diagnostics: chunkDiagnostics,
+                            textBoundary: chunkTextBoundary)
                     }
                 }
             }
@@ -2182,6 +2239,7 @@ public final class CADRendererBridge {
                     
                     group.addTask {
                         var chunkResults: [EntityResult] = []
+                        var chunkTextBoundary = TextLOD.FlipBoundary()
                         for vt in chunk {
                             guard !hiddenHandles.contains(vt.handle) else { continue }
                             let baseZ = Double(vt.index) * zBand + 1000000.0
@@ -2237,6 +2295,16 @@ public final class CADRendererBridge {
                                     ? CADFontManager.getOrLoadSHXFont(filename: "simplex.shx")
                                     : nil)
                             let isTTFRoute = shapeFont == nil && ttfPath != nil
+                            // Text flip boundary: SHX heights record here at
+                            // post-transform world height; TTF records at
+                            // apply time and merges there.
+                            if !isTTFRoute, let lod = curveTessellation {
+                                chunkTextBoundary.record(
+                                    worldHeight: worldHeight,
+                                    drewSolid: TextLOD.shouldSolidify(
+                                        worldHeight: worldHeight,
+                                        designZoom: lod.designZoom))
+                            }
                             // Text LOD: sub-legible glyphs render as one
                             // AutoCAD-style solid block instead of nothing
                             // (see the block-geometry path); the background
@@ -2475,7 +2543,8 @@ public final class CADRendererBridge {
                             results: chunkResults,
                             curvePlans: [],
                             unsupported: 0,
-                            diagnostics: CurveTessellationDiagnostics())
+                            diagnostics: CurveTessellationDiagnostics(),
+                            textBoundary: chunkTextBoundary)
                     }
                 }
             }
@@ -2497,6 +2566,7 @@ public final class CADRendererBridge {
                 curvePlans.append(contentsOf: chunkOutput.curvePlans)
                 unsupportedCurveEntities += chunkOutput.unsupported
                 lodDiagnostics.merge(chunkOutput.diagnostics)
+                census.detachedTextFlipBoundary.merge(chunkOutput.textBoundary)
             }
             var deduplicatedPlans: [CurveLODEntityPlan] = []
             deduplicatedPlans.reserveCapacity(curvePlans.count)
@@ -2576,7 +2646,8 @@ public final class CADRendererBridge {
         splineTessellationDivisor: Double = 5000.0,
         engine: PhrostEngine,
         curveLODContext: CurveScreenTessellationContext? = nil,
-        glyphResetUsed: Bool = false
+        glyphResetUsed: Bool = false,
+        detachedTextBoundary: TextLOD.FlipBoundary = TextLOD.FlipBoundary()
     ) -> [UUID: UInt32] {
         // Clear old primitives atomically
         geometryManager.clearAll()
@@ -2598,6 +2669,10 @@ public final class CADRendererBridge {
         // once below as the `[CADBridge] textRoutes` line; the Issue 3
         // decision reads the fallback buckets off that line.
         var textSpriteTotal = 0
+        // Start from the detached SHX boundary; TTF outcomes below merge in
+        // post-transform sprite heights. Published to the bridge at the end
+        // of apply so the gate never sees a half-merged boundary.
+        var mergedTextBoundary = detachedTextBoundary
         var solidifiedTexts = 0
         var clippedTexts = 0
         var noGlyphPathTexts = 0
@@ -2688,13 +2763,25 @@ public final class CADRendererBridge {
                 // through as sprite specs so this decision matches
                 // the band that produced them. Clipped text keeps
                 // sprites (no clip for a bare fill here).
-                if let lod = curveLODContext, res.clipPolygon == nil,
-                   TextLOD.shouldSolidify(
-                       worldHeight: ts.height, designZoom: lod.designZoom),
-                   let corners = engine.textManager.solidTextCorners(
-                       spec: ts,
-                       renderOrigin: geometryManager.renderOrigin,
-                       minWorld: Self.textLODMinWorld(lod)) {
+                // Record the actual outcome (corners can fail after the
+                // height test) at the sprite's post-transform world height.
+                // Clipped text never solidifies here, so it stays out of the
+                // boundary entirely.
+                let solidCorners: [SDL_FPoint]? = {
+                    guard let lod = curveLODContext, res.clipPolygon == nil,
+                          TextLOD.shouldSolidify(
+                              worldHeight: ts.height, designZoom: lod.designZoom)
+                    else { return nil }
+                    return engine.textManager.solidTextCorners(
+                        spec: ts,
+                        renderOrigin: geometryManager.renderOrigin,
+                        minWorld: Self.textLODMinWorld(lod))
+                }()
+                if curveLODContext != nil, res.clipPolygon == nil {
+                    mergedTextBoundary.record(
+                        worldHeight: ts.height, drewSolid: solidCorners != nil)
+                }
+                if let corners = solidCorners {
                     let blockID = geometryManager.addFillCorners(
                         corners, z: ts.z, color: ts.color)
                     if let prim = geometryManager.getPrimitive(id: blockID) {
@@ -2770,7 +2857,8 @@ public final class CADRendererBridge {
                                 splineTessellationDivisor: splineTessellationDivisor,
                                 engine: engine,
                                 curveLODContext: curveLODContext,
-                                glyphResetUsed: true)
+                                glyphResetUsed: true,
+                                detachedTextBoundary: detachedTextBoundary)
                         }
                         atlasOverflowSprites += 1
                         break
@@ -2923,6 +3011,9 @@ public final class CADRendererBridge {
 
         // Build spatial grid for large datasets
         geometryManager.buildSpatialGridIfNeeded()
+        // Publish the merged SHX+TTF boundary only after the full apply, so
+        // the zoom gate never evaluates against a detached-only half.
+        appliedTextFlipBoundary = mergedTextBoundary
         return newHandleToEntityIndex
     }
 
