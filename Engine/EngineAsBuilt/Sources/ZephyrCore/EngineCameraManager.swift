@@ -30,17 +30,26 @@ public final class EngineCameraManager {
     
     /// Camera world position (what point is at the center of the screen)
     public var offset: (x: Double, y: Double) = (0.0, 0.0) {
-        didSet { renderGeneration &+= 1 }
+        didSet {
+            if !isSteppingAnimation { activeAnimation = nil }
+            renderGeneration &+= 1
+        }
     }
     
     /// Camera zoom (1.0 = no zoom, >1 = zoom in, <1 = zoom out)
     public var zoom: Double = 1.0 {
-        didSet { renderGeneration &+= 1 }
+        didSet {
+            if !isSteppingAnimation { activeAnimation = nil }
+            renderGeneration &+= 1
+        }
     }
     
     /// Camera rotation in radians
     public var rotation: Double = 0.0 {
-        didSet { renderGeneration &+= 1 }
+        didSet {
+            if !isSteppingAnimation { activeAnimation = nil }
+            renderGeneration &+= 1
+        }
     }
     
     /// Optional sprite to follow; camera will center on this sprite each frame
@@ -49,6 +58,55 @@ public final class EngineCameraManager {
     /// Incremented when camera or window size changes. Primitives cache screen-space
     /// vertices keyed to this generation to avoid per-frame world→screen transform.
     public internal(set) var renderGeneration: Int = 0
+
+    // MARK: - Smooth Zoom Animation
+
+    /// Environment default for smooth zoom animations (`ZEPHYR_SMOOTH_ZOOM=0` disables).
+    public static let envSmoothZoomEnabled: Bool =
+        (ProcessInfo.processInfo.environment["ZEPHYR_SMOOTH_ZOOM"] != "0")
+
+    /// Whether mouse-wheel zoom and discrete `ZOOM` transitions animate smoothly.
+    public var smoothZoomEnabled: Bool = EngineCameraManager.envSmoothZoomEnabled
+
+    /// Exponential smoothing time constant (seconds) for cursor-anchored wheel zoom.
+    public var wheelZoomTimeConstant: Double = 0.075
+
+    /// Cubic ease-out duration (seconds) for discrete camera transitions (`ZOOM Window`, etc.).
+    public var zoomTransitionDuration: Double = 0.25
+
+    private var isSteppingAnimation: Bool = false
+
+    private enum ActiveAnimation {
+        case wheel(
+            targetZoom: Double,
+            anchorScreenX: Float,
+            anchorScreenY: Float,
+            anchorWorldX: Double,
+            anchorWorldY: Double,
+            windowWidth: Int32,
+            windowHeight: Int32,
+            justStarted: Bool)
+        case transition(
+            startOffsetX: Double,
+            startOffsetY: Double,
+            startZoom: Double,
+            targetOffsetX: Double,
+            targetOffsetY: Double,
+            targetZoom: Double,
+            elapsed: Double,
+            duration: Double,
+            justStarted: Bool)
+    }
+
+    private var activeAnimation: ActiveAnimation? = nil
+
+    /// `true` while a smooth zoom or view transition animation is in progress.
+    public var isAnimating: Bool { activeAnimation != nil }
+
+    /// Immediately stops any in-progress zoom or transition animation at the current camera state.
+    public func cancelAnimation() {
+        activeAnimation = nil
+    }
 
     // MARK: - View History (for ZOOM Previous)
 
@@ -70,13 +128,18 @@ public final class EngineCameraManager {
     }
 
     /// Pops the most recent `CameraState` from the view history and restores it.
+    /// - Parameter animated: When `true` and rotation is unchanged, animates smoothly if `smoothZoomEnabled`.
     /// - Returns: `true` if a state was restored, `false` if history is empty.
     @discardableResult
-    public func popViewState() -> Bool {
+    public func popViewState(animated: Bool = false) -> Bool {
         guard let state = viewHistory.popLast() else { return false }
-        offset = (state.offsetX, state.offsetY)
-        zoom = state.zoom
-        rotation = state.rotation
+        if animated && smoothZoomEnabled && abs(state.rotation - rotation) < 1e-9 {
+            animateTo(offsetX: state.offsetX, offsetY: state.offsetY, zoom: state.zoom)
+        } else {
+            offset = (state.offsetX, state.offsetY)
+            zoom = state.zoom
+            rotation = state.rotation
+        }
         return true
     }
 
@@ -341,5 +404,176 @@ public final class EngineCameraManager {
         let oldZoom = zoom
         zoom = max(0.000001, min(zoom * factor, 1e15))
         guard abs(zoom - oldZoom) > 1e-9 else { return }
+    }
+
+    /// Accumulates a cursor-anchored mouse-wheel / keyboard zoom step and smoothly eases toward it in log-zoom space.
+    public func smoothZoomView(factor: Double, screenX: Float, screenY: Float, windowWidth: Int32, windowHeight: Int32) {
+        guard factor.isFinite, factor > 0 else { return }
+        if !smoothZoomEnabled {
+            zoomView(factor: factor, screenX: screenX, screenY: screenY, windowWidth: windowWidth, windowHeight: windowHeight)
+            return
+        }
+
+        let baseZoom: Double
+        let anchorWX: Double
+        let anchorWY: Double
+
+        if case .wheel(let prevTarget, let prevSX, let prevSY, let prevWX, let prevWY, let prevW, let prevH, _) = activeAnimation {
+            let reversed = (factor > 1.0 && prevTarget < zoom) || (factor < 1.0 && prevTarget > zoom)
+            baseZoom = reversed ? zoom : prevTarget
+            let cursorMoved = hypot(Double(screenX - prevSX), Double(screenY - prevSY)) > 1.0
+            if !cursorMoved && prevW == windowWidth && prevH == windowHeight {
+                anchorWX = prevWX
+                anchorWY = prevWY
+            } else {
+                (anchorWX, anchorWY) = screenToWorld(screenX: screenX, screenY: screenY, windowWidth: windowWidth, windowHeight: windowHeight)
+            }
+        } else {
+            baseZoom = zoom
+            (anchorWX, anchorWY) = screenToWorld(screenX: screenX, screenY: screenY, windowWidth: windowWidth, windowHeight: windowHeight)
+        }
+
+        let targetZoom = max(0.000001, min(baseZoom * factor, 1e15))
+        if abs(log(targetZoom / max(zoom, 1e-9))) < 0.0005 {
+            activeAnimation = nil
+            return
+        }
+
+        activeAnimation = .wheel(
+            targetZoom: targetZoom,
+            anchorScreenX: screenX,
+            anchorScreenY: screenY,
+            anchorWorldX: anchorWX,
+            anchorWorldY: anchorWY,
+            windowWidth: windowWidth,
+            windowHeight: windowHeight,
+            justStarted: true)
+    }
+
+    /// Smoothly transitions the camera to `(offsetX, offsetY, targetZoom)` using log-zoom cubic ease-out
+    /// and perspective-linear pan coupling so points move in straight lines on screen.
+    public func animateTo(offsetX: Double, offsetY: Double, zoom targetZoomRaw: Double, duration: Double? = nil) {
+        let targetZoom = max(0.000001, min(targetZoomRaw, 1e15))
+        guard offsetX.isFinite, offsetY.isFinite, targetZoom.isFinite else { return }
+        let dur = duration ?? zoomTransitionDuration
+        if !smoothZoomEnabled || dur <= 0 {
+            activeAnimation = nil
+            zoom = targetZoom
+            offset = (offsetX, offsetY)
+            return
+        }
+        if abs(log(targetZoom / max(zoom, 1e-9))) < 1e-6
+            && abs(offsetX - offset.x) < 1e-9
+            && abs(offsetY - offset.y) < 1e-9 {
+            activeAnimation = nil
+            zoom = targetZoom
+            offset = (offsetX, offsetY)
+            return
+        }
+        activeAnimation = .transition(
+            startOffsetX: offset.x,
+            startOffsetY: offset.y,
+            startZoom: zoom,
+            targetOffsetX: offsetX,
+            targetOffsetY: offsetY,
+            targetZoom: targetZoom,
+            elapsed: 0.0,
+            duration: dur,
+            justStarted: true)
+    }
+
+    /// Advances the active zoom or view transition animation by `deltaSec`.
+    /// - Returns: `true` if the camera was updated on this frame (including the final snap frame).
+    @discardableResult
+    public func stepAnimation(deltaSec: Double) -> Bool {
+        guard let anim = activeAnimation else { return false }
+
+        isSteppingAnimation = true
+        defer { isSteppingAnimation = false }
+
+        switch anim {
+        case .wheel(let targetZoom, let anchorSX, let anchorSY, let anchorWX, let anchorWY, let winW, let winH, let justStarted):
+            let dt = justStarted
+                ? min(max(deltaSec, 0.0), 1.0 / 60.0)
+                : min(max(deltaSec, 0.0), 0.05)
+
+            let logCurr = log(max(zoom, 1e-9))
+            let logTarget = log(max(targetZoom, 1e-9))
+            let diff = logTarget - logCurr
+            let newZoom: Double
+            if abs(diff) < 0.0005 || wheelZoomTimeConstant <= 0 {
+                newZoom = targetZoom
+                activeAnimation = nil
+            } else {
+                let alpha = 1.0 - exp(-dt / wheelZoomTimeConstant)
+                newZoom = max(0.000001, min(exp(logCurr + diff * alpha), 1e15))
+                if abs(log(targetZoom / max(newZoom, 1e-9))) < 0.0005 {
+                    activeAnimation = nil
+                } else {
+                    activeAnimation = .wheel(
+                        targetZoom: targetZoom,
+                        anchorScreenX: anchorSX,
+                        anchorScreenY: anchorSY,
+                        anchorWorldX: anchorWX,
+                        anchorWorldY: anchorWY,
+                        windowWidth: winW,
+                        windowHeight: winH,
+                        justStarted: false)
+                }
+            }
+
+            let zx = Double(anchorSX) - Double(winW) / 2.0
+            let zy = Double(anchorSY) - Double(winH) / 2.0
+            let cr = -rotation
+            let cosR = cos(cr)
+            let sinR = sin(cr)
+            let rx = (zx * cosR + zy * sinR) / newZoom
+            let ry = (-zx * sinR + zy * cosR) / newZoom
+            zoom = newZoom
+            offset = (anchorWX - rx, anchorWY - ry)
+            return true
+
+        case .transition(let startOX, let startOY, let startZ, let targetOX, let targetOY, let targetZ, let elapsed, let duration, let justStarted):
+            let dt = justStarted
+                ? min(max(deltaSec, 0.0), 1.0 / 60.0)
+                : min(max(deltaSec, 0.0), 0.05)
+
+            let newElapsed = elapsed + dt
+            if newElapsed >= duration {
+                zoom = targetZ
+                offset = (targetOX, targetOY)
+                activeAnimation = nil
+                return true
+            }
+
+            let rawT = max(0.0, min(newElapsed / duration, 1.0))
+            let easedT = 1.0 - pow(1.0 - rawT, 3.0)
+            let logZ0 = log(max(startZ, 1e-9))
+            let logZ1 = log(max(targetZ, 1e-9))
+            let curZoom = max(0.000001, min(exp(logZ0 + (logZ1 - logZ0) * easedT), 1e15))
+
+            let invZ0 = 1.0 / startZ
+            let invZ1 = 1.0 / targetZ
+            let invZ = 1.0 / curZoom
+            let denom = invZ0 - invZ1
+            let u = abs(denom) > 1e-12 * max(invZ0, invZ1) ? (invZ0 - invZ) / denom : easedT
+
+            let curOX = startOX + (targetOX - startOX) * u
+            let curOY = startOY + (targetOY - startOY) * u
+
+            zoom = curZoom
+            offset = (curOX, curOY)
+            activeAnimation = .transition(
+                startOffsetX: startOX,
+                startOffsetY: startOY,
+                startZoom: startZ,
+                targetOffsetX: targetOX,
+                targetOffsetY: targetOY,
+                targetZoom: targetZ,
+                elapsed: newElapsed,
+                duration: duration,
+                justStarted: false)
+            return true
+        }
     }
 }

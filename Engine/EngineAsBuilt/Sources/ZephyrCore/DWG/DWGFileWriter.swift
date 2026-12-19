@@ -1085,7 +1085,7 @@ public enum DWGFileWriter {
             writer.writeTextStyleEntry(
                 handle: styleHandles[name]!, owner: styleControlH,
                 style: DWGTextStyleData(
-                    name: style.name, fontFile: style.fontFile, bigFontFile: "",
+                    name: style.name, fontFile: style.fontFile, bigFontFile: style.bigFontFile,
                     height: style.fixedHeight,
                     widthFactor: style.widthFactor == 0 ? 1 : style.widthFactor,
                     obliqueAngle: style.obliqueAngle * .pi / 180.0))

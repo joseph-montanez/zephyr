@@ -150,6 +150,7 @@ public struct CurveScreenTessellationContext: Sendable, Hashable {
     public let maximumSegments: Int
     public let maximumDepth: Int
     public let totalMaximumSegments: Int
+    public let allowSolidification: Bool
 
     public init(
         pixelsPerUnit: Double,
@@ -158,7 +159,8 @@ public struct CurveScreenTessellationContext: Sendable, Hashable {
         viewport: ScreenTessellationViewport? = nil,
         maximumSegments: Int = CurveScreenTessellation.defaultMaximumSegments,
         maximumDepth: Int = 32,
-        totalMaximumSegments: Int = CurveScreenTessellation.defaultTotalMaximumSegments
+        totalMaximumSegments: Int = CurveScreenTessellation.defaultTotalMaximumSegments,
+        allowSolidification: Bool = true
     ) {
         self.pixelsPerUnit = pixelsPerUnit
         self.band = band
@@ -167,6 +169,7 @@ public struct CurveScreenTessellationContext: Sendable, Hashable {
         self.maximumSegments = max(1, maximumSegments)
         self.maximumDepth = max(1, maximumDepth)
         self.totalMaximumSegments = max(64, totalMaximumSegments)
+        self.allowSolidification = allowSolidification
     }
 
     /// Build a context from live pixels-per-unit, applying zoom-band
@@ -178,7 +181,8 @@ public struct CurveScreenTessellationContext: Sendable, Hashable {
         viewport: ScreenTessellationViewport? = nil,
         maximumSegments: Int = CurveScreenTessellation.defaultMaximumSegments,
         maximumDepth: Int = 32,
-        totalMaximumSegments: Int = CurveScreenTessellation.defaultTotalMaximumSegments
+        totalMaximumSegments: Int = CurveScreenTessellation.defaultTotalMaximumSegments,
+        allowSolidification: Bool = true
     ) -> CurveScreenTessellationContext? {
         guard pixelsPerUnit.isFinite, pixelsPerUnit > 0 else { return nil }
         let nominal = CurveScreenTessellation.zoomBand(
@@ -201,7 +205,8 @@ public struct CurveScreenTessellationContext: Sendable, Hashable {
             viewport: viewport,
             maximumSegments: maximumSegments,
             maximumDepth: maximumDepth,
-            totalMaximumSegments: totalMaximumSegments)
+            totalMaximumSegments: totalMaximumSegments,
+            allowSolidification: allowSolidification)
     }
 
     /// World-space sagitta budget served by this band's promotion zoom.

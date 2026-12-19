@@ -554,7 +554,7 @@ public enum CADPrimitiveGenerator {
                 
                 // If the dash cycle is extremely small relative to the path length,
                 // or if we would generate more than 10000 dash cycles, treat it as solid (continuous).
-                if cycleLength > 1e-6 && (pathLength / cycleLength) > 10000.0 {
+                if cycleLength <= 1e-6 || (pathLength / cycleLength) > 10000.0 {
                     return [PrimitiveSpec(type: .lines, points: points, rects: [], corners: [], z: z, color: color, lineWeight: weight, geomWidth: transformedGeomWidth, isTrueColor: effectiveIsTrueColor)]
                 }
                 
@@ -1277,8 +1277,8 @@ public enum CADPrimitiveGenerator {
                 // skip, so no zoom window both skips the pattern and misses
                 // the solid.
                 let nominalSpacing = DXFHatchGenerator.effectiveSpacing(patternName: pattern, scale: transformedHatchScale)
-                if let designZoom = curveTessellation?.designZoom,
-                   HatchLOD.shouldSolidify(nominalSpacing: nominalSpacing, designZoom: designZoom) {
+                if let lod = curveTessellation, lod.allowSolidification,
+                   HatchLOD.shouldSolidify(nominalSpacing: nominalSpacing, designZoom: lod.designZoom) {
                     let solidStart = DispatchTime.now().uptimeNanoseconds
                     specs.append(CADTessellator.computeMultiLoopFillSpecs(
                         outer: hatchLoops.outer,
@@ -1406,8 +1406,8 @@ public enum CADPrimitiveGenerator {
                 // `.hatch` branch above: authored nominal spacing, stable
                 // within the band, no vanish window vs the tessellate skip.
                 let nominalSpacing = DXFHatchGenerator.effectiveSpacing(patternName: pattern, scale: transformedHatchScale)
-                if let designZoom = curveTessellation?.designZoom,
-                   HatchLOD.shouldSolidify(nominalSpacing: nominalSpacing, designZoom: designZoom) {
+                if let lod = curveTessellation, lod.allowSolidification,
+                   HatchLOD.shouldSolidify(nominalSpacing: nominalSpacing, designZoom: lod.designZoom) {
                     let solidStart = DispatchTime.now().uptimeNanoseconds
                     specs.append(CADTessellator.computeMultiLoopFillSpecs(
                         outer: outer,

@@ -177,6 +177,10 @@ public enum CADPipelineType: Sendable {
     /// the vector batches. Same triangle-list topology; the uber-shader
     /// samples the atlas (mode 1) instead of emitting a flat color.
     case glyphs
+
+    /// Renders screen-space CAD strokes and dots via instanced 32-byte
+    /// segment quads expanded on the GPU (`cad_stroke` pipeline).
+    case gpuStroke
 }
 
 /// Defines a distinct, contiguous draw call within the GPU pipeline.

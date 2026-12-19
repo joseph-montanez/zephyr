@@ -711,6 +711,15 @@ public enum CADHitTesting {
             return best <= t2 ? best : nil
 
         case .text(let pos, let text, let height, let rotation, let style, let alignH, let alignV, let mtextWidth, _):
+            if let textContext {
+                let xdata = textIndex.flatMap { textContext.xdataByIndex[$0] } ?? textContext.defaultXData
+                if CADFontManager.isTextSuppressedByMissingBigFont(
+                    style: style,
+                    textStyles: textContext.textStyles,
+                    xdata: xdata) {
+                    return nil
+                }
+            }
             var localToWorld = transform
             if rotation != 0 {
                 localToWorld = localToWorld.multiplying(by: .rotated(by: rotation))

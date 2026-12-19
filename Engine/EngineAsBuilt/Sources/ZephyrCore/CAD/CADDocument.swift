@@ -1946,13 +1946,15 @@ public final class CADDocument {
             // SHX text measures with the resolved style faces so the
             // cached box matches the rendered ink (not the legacy
             // character-count estimate).
-            result.localBoundingBox = CADEntity.computeLocalBoundingBox(
-                blockID: result.blockID,
-                localGeometry: result.localGeometry,
-                textContext: CADTextBoundsContext(
-                    textStyleFonts: textStyleFonts,
-                    textStyles: textStyles,
-                    defaultXData: result.xdata)) ?? result.localBoundingBox
+            if result.localGeometry != nil {
+                result.localBoundingBox = CADEntity.computeLocalBoundingBox(
+                    blockID: result.blockID,
+                    localGeometry: result.localGeometry,
+                    textContext: CADTextBoundsContext(
+                        textStyleFonts: textStyleFonts,
+                        textStyles: textStyles,
+                        defaultXData: result.xdata))
+            }
 
             // A pen stroke stores sparse on-curve fit points. Its solved NURBS
             // controls can extend outside that fit-point box, so include them in
@@ -3361,6 +3363,12 @@ public final class CADDocument {
         into bounds: inout CADRenderBoundsAccumulator
     ) {
         let textStyle = CADTextStyle.resolve(style, in: textStyles)
+        if CADFontManager.isTextSuppressedByMissingBigFont(
+            style: style,
+            textStyles: textStyles,
+            xdata: textXData) {
+            return
+        }
 
         let heightOverride: Bool
         if let value = textXData["dxf.textHeightOverride"],

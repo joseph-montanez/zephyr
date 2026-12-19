@@ -160,6 +160,12 @@ public enum CADTextMeasurement: Sendable {
             xdata = context?.defaultXData ?? [:]
         }
         let textStyle = CADTextStyle.resolve(style, in: context?.textStyles ?? [:])
+        if CADFontManager.isTextSuppressedByMissingBigFont(
+            style: style,
+            textStyles: context?.textStyles ?? [:],
+            xdata: xdata) {
+            return nil
+        }
         let mtext = isMText(xdata: xdata, mtextWidth: mtextWidth)
         let effHeight = effectiveHeight(
             baseHeight: height, xdata: xdata, textStyle: textStyle)

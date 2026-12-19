@@ -79,6 +79,12 @@ public struct TessInput: Sendable {
     /// emits one 2-triangle quad per entry with mode=1 instead of vector
     /// geometry (the `type` field is then an unused placeholder).
     public let glyphs: [GlyphQuad]
+    /// True for wipeouts / text background masks that must render above strokes
+    /// and beneath text glyphs when batch coalescing reorders a draw-order tier.
+    public let isBackgroundMask: Bool
+    /// Explicit CAD draw-order tier (`DRAWORDER`); batch coalescing never
+    /// merges inputs across different `drawOrder` values.
+    public let drawOrder: Int
 
     public init(
         type: PrimitiveType,
@@ -98,7 +104,9 @@ public struct TessInput: Sendable {
         isDimensionDefpoint: Bool = false,
         sortZ: Double = 0,
         imageName: String? = nil,
-        glyphs: [GlyphQuad] = []
+        glyphs: [GlyphQuad] = [],
+        isBackgroundMask: Bool = false,
+        drawOrder: Int = 0
     ) {
         self.type = type
         self.points = points
@@ -118,6 +126,8 @@ public struct TessInput: Sendable {
         self.sortZ = sortZ
         self.imageName = imageName
         self.glyphs = glyphs
+        self.isBackgroundMask = isBackgroundMask
+        self.drawOrder = drawOrder
     }
 
     /// Resolve a raw PDSIZE to world units against the region height.
@@ -155,6 +165,11 @@ public struct VertexBuildResult: Sendable {
     public let batches: [CADDrawBatch]
     public let modeRuns: [ModeRun]
     public let vertexCount: Int
+    public let unifiedVertices: [UnifiedCADVertex]?
+    public let strokes: [CADStrokeInstance]
+    public let strokeCount: Int
+    public let hasZoomDependentGeometry: Bool
+    public let coversEntireDrawing: Bool
 
     /// The buffered region this build is valid for.
     public let regionMinX: Double
@@ -192,6 +207,11 @@ public struct VertexBuildResult: Sendable {
         batches: [CADDrawBatch],
         modeRuns: [ModeRun] = [],
         vertexCount: Int,
+        unifiedVertices: [UnifiedCADVertex]? = nil,
+        strokes: [CADStrokeInstance] = [],
+        strokeCount: Int = 0,
+        hasZoomDependentGeometry: Bool = false,
+        coversEntireDrawing: Bool = false,
         hatchVerts: Int = 0,
         capped: Bool = false,
         regionMinX: Double,
@@ -207,6 +227,11 @@ public struct VertexBuildResult: Sendable {
         self.batches = batches
         self.modeRuns = modeRuns
         self.vertexCount = vertexCount
+        self.unifiedVertices = unifiedVertices
+        self.strokes = strokes
+        self.strokeCount = strokeCount
+        self.hasZoomDependentGeometry = hasZoomDependentGeometry
+        self.coversEntireDrawing = coversEntireDrawing
         self.hatchVerts = hatchVerts
         self.capped = capped
         self.regionMinX = regionMinX
@@ -267,10 +292,20 @@ public final class CADVertexBufferBuilder {
         return bytes
     }
 
+    internal static func strokeUploadByteSize(strokeCount: Int) -> UInt64? {
+        guard strokeCount > 0 else { return nil }
+        let bytes = UInt64(strokeCount) * UInt64(MemoryLayout<CADStrokeInstance>.stride)
+        guard bytes <= UInt64(UInt32.max), bytes <= maxSingleVertexUploadBytes else { return nil }
+        return bytes
+    }
+
     /// Maximum vertices per uploaded chunk (4M verts = 128 MB at 32 B/vert).
     /// Tessellated output is split into chunk-sized batch groups so no
     /// single GPU allocation can exceed driver limits.
     internal nonisolated static let maxVertsPerChunk = 4_194_304
+
+    /// Maximum stroke instances per uploaded chunk (4M instances = 128 MB at 32 B/instance).
+    internal nonisolated static let maxStrokesPerChunk = 4_194_304
 
     /// Hairline-quad estimate above which plain hairlines fall back to
     /// 1px line pairs (same pixels, ~3x fewer verts). Env override
@@ -306,19 +341,27 @@ public final class CADVertexBufferBuilder {
     /// never crossed, only subdivided.
     internal static func chunkBatches(
         _ batches: [CADDrawBatch],
-        maxVertsPerChunk: Int = maxVertsPerChunk
+        maxVertsPerChunk: Int = maxVertsPerChunk,
+        maxStrokesPerChunk: Int = maxStrokesPerChunk
     ) -> [[CADDrawBatch]] {
         guard maxVertsPerChunk > 0, maxVertsPerChunk <= Int(UInt32.max) else {
             return batches.isEmpty ? [] : [batches]
         }
         let cap = UInt32(maxVertsPerChunk)
+        let strokeCap = (maxStrokesPerChunk > 0 && maxStrokesPerChunk <= Int(UInt32.max))
+            ? UInt32(maxStrokesPerChunk)
+            : UInt32.max
         var chunks: [[CADDrawBatch]] = []
         var current: [CADDrawBatch] = []
         var currentVerts: UInt32 = 0
+        var currentStrokes: UInt32 = 0
         var base: UInt32 = 0
+        var strokeBase: UInt32 = 0
         func closeChunk() {
             base += currentVerts
+            strokeBase += currentStrokes
             currentVerts = 0
+            currentStrokes = 0
             chunks.append(current)
             current = []
         }
@@ -327,25 +370,28 @@ public final class CADVertexBufferBuilder {
             // batch at a non-multiple of 3 phase-shifts every following
             // triangle in the next chunk (corners from neighboring
             // triangles draw as long streaks across the map).
+            let isStroke = batch.pipelineType == .gpuStroke
+            let activeCap = isStroke ? strokeCap : cap
             let granularity: UInt32
             switch batch.pipelineType {
             case .triangle, .aaLine, .textured, .glyphs: granularity = 3
             case .line: granularity = 2
-            case .point: granularity = 1
+            case .point, .gpuStroke: granularity = 1
             }
             var start = batch.firstVertex
             var remaining = batch.vertexCount
             while remaining > 0 {
-                if currentVerts >= cap {
+                let used = isStroke ? currentStrokes : currentVerts
+                if used >= activeCap {
                     closeChunk()
                     continue
                 }
-                var take = min(remaining, cap - currentVerts)
+                var take = min(remaining, activeCap - used)
                 if take < remaining {
                     take -= take % granularity
                 }
                 if take == 0 {
-                    if currentVerts == 0 {
+                    if used == 0 {
                         // Cap below one primitive: overshoot by one primitive
                         // rather than spin forever closing empty chunks.
                         take = min(remaining, granularity)
@@ -354,16 +400,21 @@ public final class CADVertexBufferBuilder {
                         continue
                     }
                 }
+                let activeBase = isStroke ? strokeBase : base
                 current.append(CADDrawBatch(
                     pipelineType: batch.pipelineType,
-                    firstVertex: start - base,
+                    firstVertex: start - activeBase,
                     vertexCount: take,
                     lineWeight: batch.lineWeight,
                     imageName: batch.imageName,
                     entityIndex: batch.entityIndex))
                 start += take
                 remaining -= take
-                currentVerts += take
+                if isStroke {
+                    currentStrokes += take
+                } else {
+                    currentVerts += take
+                }
             }
         }
         if !current.isEmpty { chunks.append(current) }
@@ -405,6 +456,60 @@ public final class CADVertexBufferBuilder {
         return logicalPixels * scale
     }
 
+    private nonisolated static func isGPUStrokeEligible(_ input: TessInput) -> Bool {
+        switch input.type {
+        case .line, .lines:
+            return input.segmentLineWeights.isEmpty && input.geomWidth <= 0.0
+        case .rect, .rects, .point, .points:
+            return true
+        case .fillRect, .fillRects:
+            return false
+        }
+    }
+
+    /// Pass-bucket inputs (splitting only on raster images as hard barriers)
+    /// so `.gpuStroke` and `.triangle`/`.glyphs` streams stop alternating
+    /// every entity. Note: `drawOrder` is NOT a barrier here because DXF/DWG
+    /// imports and the block editor assign unique sequential integers
+    /// (0, 1, 2, ..., N) to every entity. Preserves relative `sortZ` order
+    /// inside every bucket, keeping background masks above strokes and beneath
+    /// SDF text glyphs.
+    internal nonisolated static func coalesceInputsForBatching(_ inputs: [TessInput]) -> [TessInput] {
+        guard inputs.count > 1 else { return inputs }
+        var out: [TessInput] = []
+        out.reserveCapacity(inputs.count)
+        var bucket0: [TessInput] = [] // fills & world-width/tapered CPU-quad polylines
+        var bucket1: [TessInput] = [] // GPU strokes & dots
+        var bucket2: [TessInput] = [] // background masks / wipeouts
+        var bucket3: [TessInput] = [] // SDF text glyphs
+
+        func flush() {
+            if !bucket0.isEmpty { out.append(contentsOf: bucket0); bucket0.removeAll(keepingCapacity: true) }
+            if !bucket1.isEmpty { out.append(contentsOf: bucket1); bucket1.removeAll(keepingCapacity: true) }
+            if !bucket2.isEmpty { out.append(contentsOf: bucket2); bucket2.removeAll(keepingCapacity: true) }
+            if !bucket3.isEmpty { out.append(contentsOf: bucket3); bucket3.removeAll(keepingCapacity: true) }
+        }
+
+        for input in inputs {
+            if let imageName = input.imageName, !imageName.isEmpty {
+                flush()
+                out.append(input)
+                continue
+            }
+            if !input.glyphs.isEmpty {
+                bucket3.append(input)
+            } else if input.isBackgroundMask {
+                bucket2.append(input)
+            } else if isGPUStrokeEligible(input) {
+                bucket1.append(input)
+            } else {
+                bucket0.append(input)
+            }
+        }
+        flush()
+        return out
+    }
+
     public nonisolated static func tessellate(
         _ inputs: [TessInput],
         cameraZoom: Double,
@@ -416,28 +521,67 @@ public final class CADVertexBufferBuilder {
         mutationGen: Int,
         hairlineBudgetOverride: Int? = nil,
         maxTotalVertsOverride: Int? = nil,
-        atlasGeneration: Int = 0
+        atlasGeneration: Int = 0,
+        gpuStrokes: Bool = false,
+        coversEntireDrawing: Bool = false,
+        pointReferenceHeight: Double? = nil,
+        preconvertUnified: Bool = false,
+        coalesceBatches: Bool = false,
+        zoomFreeGPU: Bool = false
     ) -> VertexBuildResult? {
+        let orderedInputs = (coalesceBatches && gpuStrokes)
+            ? Self.coalesceInputsForBatching(inputs)
+            : inputs
         // Pre-allocate array capacities.
         var estimatedVertices = 0
+        var estimatedStrokes = 0
         var hairlineEstimate = 0
-        for input in inputs {
-            estimatedVertices += input.points.count * 6
+        for input in orderedInputs {
+            if gpuStrokes {
+                switch input.type {
+                case .line, .lines:
+                    if input.imageName == nil && input.glyphs.isEmpty
+                        && input.segmentLineWeights.isEmpty && input.geomWidth <= 0.0
+                    {
+                        estimatedStrokes += max(input.points.count, 1)
+                    } else {
+                        estimatedVertices += input.points.count * 6
+                    }
+                case .point, .points:
+                    if input.imageName == nil && input.glyphs.isEmpty {
+                        estimatedStrokes += input.points.count * 32
+                    } else {
+                        estimatedVertices += input.points.count * 6
+                    }
+                case .rect, .rects:
+                    if input.imageName == nil && input.glyphs.isEmpty {
+                        estimatedStrokes += max(input.rects.count * 4, 4)
+                    } else {
+                        estimatedVertices += input.rects.count * 6
+                    }
+                default:
+                    estimatedVertices += input.points.count * 6
+                }
+            } else {
+                estimatedVertices += input.points.count * 6
+            }
             estimatedVertices += input.corners.count
             estimatedVertices += input.rects.count * 6
             estimatedVertices += input.glyphs.count * 6
             // Hairline-eligible inputs mirror the pipeType branch below:
             // plain hairlines that would be upgraded to 1px quads.
-            switch input.type {
-            case .line, .lines:
-                if input.segmentLineWeights.isEmpty
-                    && input.lineWeight <= 0.25
-                    && input.geomWidth <= 0.0
-                    && !antiAliasLines {
-                    hairlineEstimate += input.points.count * 6
+            if !gpuStrokes {
+                switch input.type {
+                case .line, .lines:
+                    if input.segmentLineWeights.isEmpty
+                        && input.lineWeight <= 0.25
+                        && input.geomWidth <= 0.0
+                        && !antiAliasLines {
+                        hairlineEstimate += input.points.count * 6
+                    }
+                default:
+                    break
                 }
-            default:
-                break
             }
         }
         estimatedVertices = max(estimatedVertices, 1024)
@@ -451,6 +595,17 @@ public final class CADVertexBufferBuilder {
         let hairlineBudget = hairlineBudgetOverride ?? Self.hairlineVertBudget()
         let hardCap = maxTotalVertsOverride ?? Self.maxTotalVerts()
         let allowHairlineQuads = hairlineEstimate <= hairlineBudget
+        let degradeDenseHairlineStrokes = !coversEntireDrawing
+            && gpuStrokes
+            && (estimatedStrokes * 6 > hairlineBudget)
+        func shouldDegradeHairlineStroke(_ input: TessInput) -> Bool {
+            degradeDenseHairlineStrokes
+                && input.imageName == nil
+                && input.glyphs.isEmpty
+                && input.segmentLineWeights.isEmpty
+                && input.lineWeight <= 0.25
+                && input.geomWidth <= 0.0
+        }
         // Effective flag used by BOTH the batch pipeline key and the
         // emission paths below — they must agree, or quads get drawn
         // as lines (wasted verts) or vice versa.
@@ -458,13 +613,23 @@ public final class CADVertexBufferBuilder {
         var cappedInputs = 0
 
         var vertices: [CADVertex] = []
-        vertices.reserveCapacity(estimatedVertices)
+        if degradeDenseHairlineStrokes {
+            vertices.reserveCapacity(min(max(estimatedVertices, estimatedStrokes * 2), hardCap))
+        } else {
+            vertices.reserveCapacity(estimatedVertices)
+        }
+
+        var strokes: [CADStrokeInstance] = []
+        if estimatedStrokes > 0 && !degradeDenseHairlineStrokes {
+            strokes.reserveCapacity(estimatedStrokes)
+        }
+        var hasZoomDependentGeometry = false
 
         var batches: [CADDrawBatch] = []
         // One run per non-empty input, in input order; the converter tags
         // uber-shader modes from these (batches merge across modes).
         var modeRuns: [ModeRun] = []
-        modeRuns.reserveCapacity(inputs.count)
+        modeRuns.reserveCapacity(orderedInputs.count)
         var hatchVerts = 0
         let safeZoom = max(Float(cameraZoom), 0.000001)
         let safePixelScale = max(pixelScale, 0.000001)
@@ -504,6 +669,44 @@ public final class CADVertexBufferBuilder {
 
         func appendLineVertex(_ p: SDL_FPoint, _ r: Float, _ g: Float, _ b: Float, _ a: Float) {
             vertices.append(CADVertex(x: p.x, y: p.y, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+        }
+
+        func appendStrokeSegment(
+            _ p1: SDL_FPoint,
+            _ p2: SDL_FPoint,
+            widthPx: Float,
+            packedColor: UInt32,
+            entityIndex: UInt32,
+            flags: UInt32
+        ) {
+            guard p1.x.isFinite, p1.y.isFinite, p2.x.isFinite, p2.y.isFinite else { return }
+            strokes.append(CADStrokeInstance(
+                ax: p1.x,
+                ay: p1.y,
+                bx: p2.x,
+                by: p2.y,
+                packedColor: packedColor,
+                widthPx: widthPx,
+                entityIndex: entityIndex,
+                flags: flags))
+        }
+
+        func appendStrokeDot(
+            _ p: SDL_FPoint,
+            widthPx: Float,
+            packedColor: UInt32,
+            entityIndex: UInt32
+        ) {
+            guard p.x.isFinite, p.y.isFinite else { return }
+            strokes.append(CADStrokeInstance(
+                ax: p.x,
+                ay: p.y,
+                bx: p.x,
+                by: p.y,
+                packedColor: packedColor,
+                widthPx: widthPx,
+                entityIndex: entityIndex,
+                flags: CADStrokeInstance.flagDot))
         }
 
         // Minimum 1px screen length for isolated segments. Sub-pixel lines
@@ -869,7 +1072,7 @@ public final class CADVertexBufferBuilder {
             }
         }
 
-        for (i, input) in inputs.enumerated() {
+        for (i, input) in orderedInputs.enumerated() {
             // Cooperative cancellation: check every 256 primitives.
             if i & 0xFF == 0 && Task.isCancelled {
                 return nil
@@ -879,8 +1082,8 @@ public final class CADVertexBufferBuilder {
             // tessellating further inputs instead of handing the driver a
             // device-removing upload. Zoom in to recover (the region
             // pre-filter shrinks the input set).
-            if vertices.count >= hardCap {
-                cappedInputs = inputs.count - i
+            if vertices.count + strokes.count >= hardCap {
+                cappedInputs = orderedInputs.count - i
                 break
             }
 
@@ -893,8 +1096,10 @@ public final class CADVertexBufferBuilder {
             // dense patterns with a fill before they reach tessellation, and
             // its in-band invariant keeps live spacing above 1px whenever the
             // pattern path is taken.
-            if input.isHatchLine, input.hatchSpacing > 0,
+            if !(zoomFreeGPU && gpuStrokes),
+               input.isHatchLine, input.hatchSpacing > 0,
                input.hatchSpacing * Double(safePixelZoom) < 1.0 {
+                hasZoomDependentGeometry = true
                 continue
             }
 
@@ -903,8 +1108,10 @@ public final class CADVertexBufferBuilder {
             let g = Float(color.1) / 255.0
             let b = Float(color.2) / 255.0
             let a = Float(color.3) / 255.0
+            let packedColor = UnifiedCADVertex.packColor(r: r, g: g, b: b, a: a)
 
             let firstVtx = UInt32(vertices.count)
+            let firstStroke = UInt32(strokes.count)
 
             // Raster images ride the vector stream as textured quads so they
             // composite in draw order instead of always covering vectors.
@@ -926,21 +1133,28 @@ public final class CADVertexBufferBuilder {
                     }
                 }
             } else if !input.glyphs.isEmpty {
+                let gpuFade = zoomFreeGPU && gpuStrokes
+                if !gpuFade {
+                    hasZoomDependentGeometry = true
+                }
                 // Step 3: SDF glyph quads share the atlas, so every glyph
                 // rides the .glyphs pipeline and consecutive runs merge.
                 // uv carries the atlas cell; mode=1 is tagged at sidecar
-                // conversion. Zoom fade mirrors the sprite path: below 3px
-                // a glyph is unreadable speckle (skip), 3-5px fades out.
+                // conversion. When `gpuFade` is active, the fragment shader
+                // computes the 3-5px fade from `screenPxPerTexel` so text
+                // never forces zoom-band vertex rebuilds.
                 for quad in input.glyphs where quad.corners.count >= 4 {
                     let c = quad.corners
                     var finite = true
                     for q in c where !q.x.isFinite || !q.y.isFinite { finite = false }
                     guard finite else { continue }
-                    let hWorld = hypot(c[0].x - c[3].x, c[0].y - c[3].y)
-                    let pxH = Double(hWorld) * Double(safePixelZoom)
-                    guard pxH > 3.0 else { continue }
                     var qa = Float(quad.color.3) / 255.0
-                    if pxH < 5.0 { qa *= Float((pxH - 3.0) / 2.0) }
+                    if !gpuFade {
+                        let hWorld = hypot(c[0].x - c[3].x, c[0].y - c[3].y)
+                        let pxH = Double(hWorld) * Double(safePixelZoom)
+                        guard pxH > 3.0 else { continue }
+                        if pxH < 5.0 { qa *= Float((pxH - 3.0) / 2.0) }
+                    }
                     let qr = Float(quad.color.0) / 255.0
                     let qg = Float(quad.color.1) / 255.0
                     let qb = Float(quad.color.2) / 255.0
@@ -972,20 +1186,26 @@ public final class CADVertexBufferBuilder {
                     // or PDMODE == 35). Use 1 logical pixel (min 1.5 physical px
                     // so sub-pixel centers never drop out).
                     let dotPixels: Float = max(1.5, safeDisplayScale)
-                    let halfW: Float = (dotPixels * 0.5) / safePixelZoom
-                    for p in input.points {
-                        let x0 = p.x - halfW
-                        let x1 = p.x + halfW
-                        let y0 = p.y - halfW
-                        let y1 = p.y + halfW
+                    if gpuStrokes {
+                        for p in input.points {
+                            appendStrokeDot(p, widthPx: dotPixels, packedColor: packedColor, entityIndex: input.entityIndex)
+                        }
+                    } else {
+                        let halfW: Float = (dotPixels * 0.5) / safePixelZoom
+                        for p in input.points {
+                            let x0 = p.x - halfW
+                            let x1 = p.x + halfW
+                            let y0 = p.y - halfW
+                            let y1 = p.y + halfW
 
-                        vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x1, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x1, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
 
-                        vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x0, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x0, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                        }
                     }
                     break
                 }
@@ -995,34 +1215,59 @@ public final class CADVertexBufferBuilder {
                 }
                 guard base != 0 else {
                     let pointPixels: Float = input.isHatchLine
-                        ? lineRasterMetrics(for: input).coreHalfPixels * 2.0
+                        ? (gpuStrokes
+                            ? Self.modelSpaceLineWeightPixels(lineWeightMM: input.lineWeight, displayScale: safeDisplayScale)
+                            : lineRasterMetrics(for: input).coreHalfPixels * 2.0)
                         : 4.0
-                    let halfW: Float = (pointPixels * 0.5) / safePixelZoom
-                    for p in input.points {
-                        let x0 = p.x - halfW
-                        let x1 = p.x + halfW
-                        let y0 = p.y - halfW
-                        let y1 = p.y + halfW
+                    if gpuStrokes {
+                        for p in input.points {
+                            appendStrokeDot(p, widthPx: pointPixels, packedColor: packedColor, entityIndex: input.entityIndex)
+                        }
+                    } else {
+                        let halfW: Float = (pointPixels * 0.5) / safePixelZoom
+                        for p in input.points {
+                            let x0 = p.x - halfW
+                            let x1 = p.x + halfW
+                            let y0 = p.y - halfW
+                            let y1 = p.y + halfW
 
-                        vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x1, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x1, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
 
-                        vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
-                        vertices.append(CADVertex(x: x0, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x0, y: y0, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x1, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                            vertices.append(CADVertex(x: x0, y: y1, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
+                        }
                     }
                     break
                 }
                 // PDMODE 2/3/4 glyphs (+32 circle / +64 square): hairline
                 // world-space segments sized by the resolved PDSIZE.
+                let refHeight = pointReferenceHeight ?? (region.maxY - region.minY)
                 let size = TessInput.resolvePointSize(
-                    input.pointSize, regionHeight: region.maxY - region.minY)
+                    input.pointSize, regionHeight: refHeight)
+                if input.pointSize <= 0, !input.points.isEmpty {
+                    hasZoomDependentGeometry = true
+                }
                 let h = Float(size * 0.5)
+                let glyphWidthPx = Self.modelSpaceLineWeightPixels(
+                    lineWeightMM: input.lineWeight,
+                    displayScale: safeDisplayScale)
                 func glyphSeg(_ x0: Float, _ y0: Float, _ x1: Float, _ y1: Float) {
-                    appendRenderableSegment(
-                        SDL_FPoint(x: x0, y: y0), SDL_FPoint(x: x1, y: y1),
-                        input, r, g, b, a)
+                    if gpuStrokes {
+                        appendStrokeSegment(
+                            SDL_FPoint(x: x0, y: y0),
+                            SDL_FPoint(x: x1, y: y1),
+                            widthPx: glyphWidthPx,
+                            packedColor: packedColor,
+                            entityIndex: input.entityIndex,
+                            flags: CADStrokeInstance.flagAntiAlias)
+                    } else {
+                        appendRenderableSegment(
+                            SDL_FPoint(x: x0, y: y0), SDL_FPoint(x: x1, y: y1),
+                            input, r, g, b, a)
+                    }
                 }
                 for p in input.points {
                     switch base {
@@ -1059,14 +1304,53 @@ public final class CADVertexBufferBuilder {
 
             case .line:
                 guard input.points.count >= 2 else { break }
-                if input.isHatchLine {
-                    var j = 0
-                    while j + 1 < input.points.count {
-                        appendRenderableSegment(input.points[j], input.points[j + 1], input, r, g, b, a)
-                        j += 2
+                if shouldDegradeHairlineStroke(input) {
+                    hasZoomDependentGeometry = true
+                    if input.isHatchLine {
+                        var j = 0
+                        while j + 1 < input.points.count {
+                            appendLineSegment(input.points[j], input.points[j + 1], r, g, b, a)
+                            j += 2
+                        }
+                    } else {
+                        appendLineSegment(input.points[0], input.points[1], r, g, b, a)
+                    }
+                } else if gpuStrokes && input.geomWidth <= 0.0 && input.segmentLineWeights.isEmpty {
+                    let widthPx = Self.modelSpaceLineWeightPixels(
+                        lineWeightMM: input.lineWeight,
+                        displayScale: safeDisplayScale)
+                    if input.isHatchLine {
+                        var j = 0
+                        while j + 1 < input.points.count {
+                            appendStrokeSegment(
+                                input.points[j], input.points[j + 1],
+                                widthPx: widthPx,
+                                packedColor: packedColor,
+                                entityIndex: input.entityIndex,
+                                flags: CADStrokeInstance.flagAntiAlias)
+                            j += 2
+                        }
+                    } else {
+                        appendStrokeSegment(
+                            input.points[0], input.points[1],
+                            widthPx: widthPx,
+                            packedColor: packedColor,
+                            entityIndex: input.entityIndex,
+                            flags: CADStrokeInstance.flagAntiAlias)
                     }
                 } else {
-                    appendRenderableSegment(input.points[0], input.points[1], input, r, g, b, a)
+                    if input.geomWidth > 0.0 || !input.segmentLineWeights.isEmpty {
+                        hasZoomDependentGeometry = true
+                    }
+                    if input.isHatchLine {
+                        var j = 0
+                        while j + 1 < input.points.count {
+                            appendRenderableSegment(input.points[j], input.points[j + 1], input, r, g, b, a)
+                            j += 2
+                        }
+                    } else {
+                        appendRenderableSegment(input.points[0], input.points[1], input, r, g, b, a)
+                    }
                 }
 
             case .lines:
@@ -1079,13 +1363,59 @@ public final class CADVertexBufferBuilder {
                 // Dash-safe: dash splitting happens upstream at regen,
                 // and fragments are open paths that survive here by
                 // construction.
-                let pathPoints = BlockLOD.decimatedPolyline(
-                    input.points, pixelsPerUnit: Double(safePixelZoom))
+                let pathPoints = (zoomFreeGPU && gpuStrokes && input.geomWidth <= 0.0 && input.segmentLineWeights.isEmpty)
+                    ? input.points
+                    : BlockLOD.decimatedPolyline(
+                        input.points, pixelsPerUnit: Double(safePixelZoom))
                 guard pathPoints.count >= 2 else { break }
-                appendRenderablePath(pathPoints, input, r, g, b, a)
+                if shouldDegradeHairlineStroke(input) {
+                    hasZoomDependentGeometry = true
+                    for k in 0..<(pathPoints.count - 1) {
+                        appendLineSegment(pathPoints[k], pathPoints[k + 1], r, g, b, a)
+                    }
+                } else if gpuStrokes && input.geomWidth <= 0.0 && input.segmentLineWeights.isEmpty {
+                    if pathPoints.count < input.points.count {
+                        hasZoomDependentGeometry = true
+                    }
+                    let widthPx = Self.modelSpaceLineWeightPixels(
+                        lineWeightMM: input.lineWeight,
+                        displayScale: safeDisplayScale)
+                    for k in 0..<(pathPoints.count - 1) {
+                        appendStrokeSegment(
+                            pathPoints[k], pathPoints[k + 1],
+                            widthPx: widthPx,
+                            packedColor: packedColor,
+                            entityIndex: input.entityIndex,
+                            flags: CADStrokeInstance.flagAntiAlias)
+                    }
+                } else {
+                    if input.geomWidth > 0.0 || !input.segmentLineWeights.isEmpty || pathPoints.count < input.points.count {
+                        hasZoomDependentGeometry = true
+                    }
+                    appendRenderablePath(pathPoints, input, r, g, b, a)
+                }
 
             case .rect, .rects:
-                if input.corners.count == 4 {
+                if gpuStrokes {
+                    if input.corners.count == 4 {
+                        let c = input.corners
+                        appendStrokeSegment(c[0], c[1], widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                        appendStrokeSegment(c[1], c[2], widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                        appendStrokeSegment(c[2], c[3], widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                        appendStrokeSegment(c[3], c[0], widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                    } else {
+                        for rect in input.rects {
+                            let p0 = SDL_FPoint(x: rect.x, y: rect.y)
+                            let p1 = SDL_FPoint(x: rect.x + rect.w, y: rect.y)
+                            let p2 = SDL_FPoint(x: rect.x + rect.w, y: rect.y + rect.h)
+                            let p3 = SDL_FPoint(x: rect.x, y: rect.y + rect.h)
+                            appendStrokeSegment(p0, p1, widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                            appendStrokeSegment(p1, p2, widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                            appendStrokeSegment(p2, p3, widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                            appendStrokeSegment(p3, p0, widthPx: 1.0, packedColor: packedColor, entityIndex: input.entityIndex, flags: CADStrokeInstance.flagAntiAlias)
+                        }
+                    }
+                } else if input.corners.count == 4 {
                     let c = input.corners
                     vertices.append(CADVertex(x: c[0].x, y: c[0].y, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
                     vertices.append(CADVertex(x: c[1].x, y: c[1].y, r: r, g: g, b: b, a: a, u: 0.0, v: 0.0))
@@ -1213,6 +1543,26 @@ public final class CADVertexBufferBuilder {
 
             // (Removed uvData padding logic as u/v are now embedded in CADVertex)
 
+            let vtxCount = UInt32(vertices.count) - firstVtx
+            let strokeCountForInput = UInt32(strokes.count) - firstStroke
+            guard vtxCount > 0 || strokeCountForInput > 0 else { continue }
+
+            if strokeCountForInput > 0 {
+                if input.isHatchLine { hatchVerts += Int(strokeCountForInput) }
+                if !batches.isEmpty && batches.last!.pipelineType == .gpuStroke {
+                    batches[batches.count - 1].vertexCount += strokeCountForInput
+                } else {
+                    batches.append(CADDrawBatch(
+                        pipelineType: .gpuStroke,
+                        firstVertex: firstStroke,
+                        vertexCount: strokeCountForInput,
+                        lineWeight: input.lineWeight,
+                        imageName: nil,
+                        entityIndex: 0))
+                }
+                continue
+            }
+
             // Phase 2: Set entityIndex on all vertices for this primitive.
             let eIdx = input.entityIndex
             if eIdx != 0 {
@@ -1229,8 +1579,6 @@ public final class CADVertexBufferBuilder {
                 }
             }
 
-            let vtxCount = UInt32(vertices.count) - firstVtx
-            guard vtxCount > 0 else { continue }
             if input.isHatchLine { hatchVerts += Int(vtxCount) }
 
             let pipeType: CADPipelineType
@@ -1252,7 +1600,9 @@ public final class CADVertexBufferBuilder {
                 // NOTE: .rect/.rects deliberately NOT in this case - their
                 // emission appends raw corner vertices as line pairs (never
                 // quads), so they belong on the .line pipeline via default:
-                if !input.segmentLineWeights.isEmpty || input.lineWeight > 0.25 || input.geomWidth > 0.0 || antiAliasLines {
+                if shouldDegradeHairlineStroke(input) {
+                    pipeType = .line
+                } else if !input.segmentLineWeights.isEmpty || input.lineWeight > 0.25 || input.geomWidth > 0.0 || antiAliasLines {
                     pipeType = antiAliasLines ? .aaLine : .triangle
                 } else if effHairlineQuads {
                     pipeType = .triangle
@@ -1274,7 +1624,7 @@ public final class CADVertexBufferBuilder {
             // per-asset) still split on the image asset.
             let runMode: UnifiedBatchMode
             switch pipeType {
-            case .triangle, .line, .point, .textured:
+            case .triangle, .line, .point, .textured, .gpuStroke:
                 runMode = .solid
             case .aaLine:
                 runMode = .aaLine
@@ -1302,7 +1652,7 @@ public final class CADVertexBufferBuilder {
         }
 
         if cappedInputs > 0 {
-            print("[CADVertex] vertex budget exceeded (\(vertices.count) verts) — dropping \(cappedInputs) inputs; zoom in to recover full detail")
+            print("[CADVertex] vertex budget exceeded (\(vertices.count) verts, \(strokes.count) strokes) — dropping \(cappedInputs) inputs; zoom in to recover full detail")
         }
 
         // Mode runs must tile the vertex array exactly: the converter walks
@@ -1317,11 +1667,30 @@ public final class CADVertexBufferBuilder {
             return cursor == UInt32(vertices.count)
         }(), "mode runs must tile [0, vertexCount) in input order")
 
+        let finalVertexCount = vertices.count
+        let outVertices: [CADVertex]
+        let outModeRuns: [ModeRun]
+        let outUnified: [UnifiedCADVertex]?
+        if preconvertUnified {
+            outUnified = UnifiedVertexConverter.convert(vertices, modeRuns: modeRuns)
+            outVertices = []
+            outModeRuns = []
+        } else {
+            outUnified = nil
+            outVertices = vertices
+            outModeRuns = modeRuns
+        }
+
         return VertexBuildResult(
-            vertices: vertices,
+            vertices: outVertices,
             batches: batches,
-            modeRuns: modeRuns,
-            vertexCount: vertices.count,
+            modeRuns: outModeRuns,
+            vertexCount: finalVertexCount,
+            unifiedVertices: outUnified,
+            strokes: strokes,
+            strokeCount: strokes.count,
+            hasZoomDependentGeometry: hasZoomDependentGeometry,
+            coversEntireDrawing: coversEntireDrawing,
             hatchVerts: hatchVerts,
             capped: cappedInputs > 0,
             regionMinX: region.minX,
@@ -1349,19 +1718,28 @@ public final class CADVertexBufferBuilder {
         hairlineQuads: Bool,
         region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
         mutationGen: Int,
-        atlasGeneration: Int = 0
+        atlasGeneration: Int = 0,
+        gpuStrokes: Bool = false,
+        coversEntireDrawing: Bool = false,
+        pointReferenceHeight: Double? = nil,
+        preconvertUnified: Bool = false,
+        coalesceBatches: Bool = false,
+        zoomFreeGPU: Bool = false
     ) async {
         let perfStart = DispatchTime.now().uptimeNanoseconds
         guard let result = Self.tessellate(
             inputs, cameraZoom: cameraZoom, pixelScale: pixelScale, displayScale: displayScale,
             antiAliasLines: antiAliasLines, hairlineQuads: hairlineQuads, region: region,
-            mutationGen: mutationGen, atlasGeneration: atlasGeneration)
+            mutationGen: mutationGen, atlasGeneration: atlasGeneration, gpuStrokes: gpuStrokes,
+            coversEntireDrawing: coversEntireDrawing, pointReferenceHeight: pointReferenceHeight,
+            preconvertUnified: preconvertUnified, coalesceBatches: coalesceBatches,
+            zoomFreeGPU: zoomFreeGPU)
         else {
             // Cancelled mid-loop — don't stash anything.
             return
         }
         let detachedMs = Double(DispatchTime.now().uptimeNanoseconds &- perfStart) / 1_000_000.0
-        print("[ZoomPerf] vertex detachedMs=\(String(format: "%.2f", detachedMs)) token=\(token) inputs=\(inputs.count) verts=\(result.vertices.count) batches=\(result.batches.count)")
+        print("[ZoomPerf] vertex detachedMs=\(String(format: "%.2f", detachedMs)) token=\(token) inputs=\(inputs.count) verts=\(result.vertexCount) strokes=\(result.strokeCount) batches=\(result.batches.count) full=\(coversEntireDrawing ? 1 : 0)")
 
         pendingLock.withLock {
             // Never let an older build overwrite a newer one that already landed.

@@ -96,6 +96,12 @@ compile_shaders_dxc() {
     # shellcheck disable=SC2086
     "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_unified_textured.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_textured.frag.hlsl"
     # shellcheck disable=SC2086
+    "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/cad_stroke.vert.spv" "$SWIFT_DIR/Shaders/cad_stroke.vert.hlsl"
+    # shellcheck disable=SC2086
+    "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/cad_stroke.frag.spv" "$SWIFT_DIR/Shaders/cad_stroke.frag.hlsl"
+    # shellcheck disable=SC2086
+    "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/cad_stroke_id.vert.spv" "$SWIFT_DIR/Shaders/cad_stroke_id.vert.hlsl"
+    # shellcheck disable=SC2086
     "$DXC" $SPV_FLAGS -T vs_6_0 -E main -Fo "$BIN_DIR/imgui.vert.spv" "$SWIFT_DIR/Shaders/imgui.vert.hlsl"
     # shellcheck disable=SC2086
     "$DXC" $SPV_FLAGS -T ps_6_0 -E main -Fo "$BIN_DIR/imgui.frag.spv" "$SWIFT_DIR/Shaders/imgui.frag.hlsl"
@@ -108,6 +114,9 @@ compile_shaders_glslang() {
     "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad_unified_id.vert.spv" "$SWIFT_DIR/Shaders/cad_unified_id.vert.hlsl"
     "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_unified_id.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_id.frag.hlsl"
     "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_unified_textured.frag.spv" "$SWIFT_DIR/Shaders/cad_unified_textured.frag.hlsl"
+    "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad_stroke.vert.spv" "$SWIFT_DIR/Shaders/cad_stroke.vert.hlsl"
+    "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/cad_stroke.frag.spv" "$SWIFT_DIR/Shaders/cad_stroke.frag.hlsl"
+    "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/cad_stroke_id.vert.spv" "$SWIFT_DIR/Shaders/cad_stroke_id.vert.hlsl"
     "$GLSLANG" -D -V -S vert -e main -o "$BIN_DIR/imgui.vert.spv" "$SWIFT_DIR/Shaders/imgui.vert.hlsl"
     "$GLSLANG" -D -V -S frag -e main -o "$BIN_DIR/imgui.frag.spv" "$SWIFT_DIR/Shaders/imgui.frag.hlsl"
     echo "Shaders compiled."

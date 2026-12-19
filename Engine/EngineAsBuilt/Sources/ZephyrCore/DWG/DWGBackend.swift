@@ -8,7 +8,7 @@ import Foundation
 // which consults this setting; no call site references ODADWGConverter
 // directly (except the first-run setup availability check).
 //
-// Default is ODA until native-codec parity gates pass. Persisted in
+// Default is the ODA FileConverter. Persisted in
 // UserDefaults (like DXFVersion.preferredExport), not settings.json.
 // =========================================================================
 

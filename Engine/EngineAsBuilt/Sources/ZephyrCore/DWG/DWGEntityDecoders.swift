@@ -36,12 +36,14 @@ public struct DWGEllipseData: Sendable {
 
 public enum DWGEntityDecoders {
 
-    public static func readPoint(_ r: DWGMergedReader) -> Vector3 {
+    public static func readPoint(
+        _ r: DWGMergedReader
+    ) -> (location: Vector3, normal: Vector3) {
         let location = r.read3BitDouble()
         _ = r.readBitThickness()
-        _ = r.readBitExtrusion()
+        let normal = r.readBitExtrusion()
         _ = r.readBitDouble()
-        return location
+        return (location, normal)
     }
 
     public static func readLine(_ r: DWGMergedReader, r13_14Only: Bool) -> DWGLineData {
@@ -104,7 +106,9 @@ public enum DWGEntityDecoders {
         (r.read3BitDouble(), r.read3BitDouble())
     }
 
-    public static func readSolid(_ r: DWGMergedReader) -> [Vector3] {
+    public static func readSolid(
+        _ r: DWGMergedReader
+    ) -> (corners: [Vector3], normal: Vector3) {
         _ = r.readBitThickness()
         let elevation = r.readBitDouble()
         func corner() -> Vector3 {
@@ -112,8 +116,8 @@ public enum DWGEntityDecoders {
             return Vector3(x: p.x, y: p.y, z: elevation)
         }
         let corners = [corner(), corner(), corner(), corner()]
-        _ = r.readBitExtrusion()
-        return corners
+        let normal = r.readBitExtrusion()
+        return (corners, normal)
     }
 
     public static func readFace3D(_ r: DWGMergedReader, r13_14Only: Bool) -> [Vector3] {
@@ -160,6 +164,8 @@ public struct DWGLWPolylineData: Sendable {
     public var elevation: Double
     public var constantWidth: Double = 0
     public var vertices: [CADPolylineVertex]
+    /// OCS extrusion (normal); vertices are OCS coordinates.
+    public var normal: Vector3 = Vector3(x: 0, y: 0, z: 1)
     public var isClosed: Bool { flags & 0x200 != 0 }
 }
 
@@ -264,7 +270,7 @@ extension DWGEntityDecoders {
         let constantWidth = hasConstantWidth ? r.readBitDouble() : 0.0
         let elevation = hasElevation ? r.readBitDouble() : 0.0
         if hasThickness { _ = r.readBitDouble() }
-        if hasNormal { _ = r.read3BitDouble() }
+        let normal = hasNormal ? r.read3BitDouble() : Vector3(x: 0, y: 0, z: 1)
         let rawNumPts = r.readBitLong()
         let pointBits: Int64 = r13_14Only ? 128 : 4
         let numPts = Int(r.checkedMainCount(Int64(rawNumPts), bitsPerItem: pointBits))
@@ -314,7 +320,8 @@ extension DWGEntityDecoders {
                 bulge: bulges[i], startWidth: startWidths[i], endWidth: endWidths[i])
         }
         return DWGLWPolylineData(
-            flags: flag, elevation: elevation, constantWidth: constantWidth, vertices: vertices)
+            flags: flag, elevation: elevation, constantWidth: constantWidth,
+            vertices: vertices, normal: normal)
     }
 
     public static func readSpline(
@@ -626,16 +633,16 @@ extension DWGEntityDecoders {
 
     public static func readPolyline2DHeader(
         _ r: DWGMergedReader, r2004Plus: Bool
-    ) -> (flags: Int16, elevation: Double, startWidth: Double, endWidth: Double) {
+    ) -> (flags: Int16, elevation: Double, startWidth: Double, endWidth: Double, normal: Vector3) {
         let flags = r.readBitShort()
         _ = r.readBitShort() // smooth surface
         let startWidth = r.readBitDouble()
         let endWidth = r.readBitDouble()
         _ = r.readBitThickness()
         let elevation = r.readBitDouble()
-        _ = r.readBitExtrusion()
+        let normal = r.readBitExtrusion()
         if r2004Plus { _ = r.readBitLong() } // owned count
-        return (flags, elevation, startWidth, endWidth)
+        return (flags, elevation, startWidth, endWidth, normal)
     }
 
     public static func readVertex2D(
@@ -793,8 +800,12 @@ public struct DWGHatchData: Sendable {
     /// converted to degrees like DXF group 53). Empty when the writer
     /// stored no definition lines.
     public var patternLines: [DXFHatchPatternLineData] = []
-    /// Boundary loops in DWG coordinates (bulges as stored).
+    /// Boundary loops in DWG (OCS) coordinates (bulges as stored).
     public var loops: [CADPolyline]
+    /// OCS extrusion (normal); loop points are OCS coordinates at
+    /// this elevation.
+    public var normal: Vector3 = Vector3(x: 0, y: 0, z: 1)
+    public var elevation: Double = 0
 }
 
 extension DWGEntityDecoders {
@@ -1277,8 +1288,8 @@ extension DWGEntityDecoders {
             }
             _ = r.readVariableText() // gradient name
         }
-        _ = r.readBitDouble() // elevation
-        _ = r.read3BitDouble() // normal
+        let elevation = r.readBitDouble()
+        let normal = r.read3BitDouble()
         let patternName = r.readVariableText()
         let isSolid = r.readBit()
         _ = r.readBit() // associative
@@ -1323,7 +1334,8 @@ extension DWGEntityDecoders {
         return DWGHatchData(
             patternName: patternName, isSolid: isSolid,
             patternAngle: patternAngle, patternScale: patternScale,
-            style: style, patternLines: patternLines, loops: loops)
+            style: style, patternLines: patternLines, loops: loops,
+            normal: normal, elevation: elevation)
     }
 }
 
@@ -1340,6 +1352,16 @@ public struct DWGLayerData: Sendable {
     public var lineWeightIndex: UInt8
     public var color: DWGColorValue
     public var linetypeHandle: UInt64
+}
+
+/// VPORT table entry (type 65), minimal fields for saved-view
+/// restore: view center/height plus direction and twist gates.
+public struct DWGVPortData: Sendable {
+    public var name: String = ""
+    public var viewHeight: Double = 0
+    public var viewCenter: Vector3 = .zero
+    public var viewDirection: Vector3 = Vector3(x: 0, y: 0, z: 1)
+    public var twistAngle: Double = 0
 }
 
 public struct DWGLayoutData: Sendable {
@@ -1448,6 +1470,26 @@ public enum DWGTableDecoders {
         return DWGTextStyleData(
             name: name, fontFile: fontFile, bigFontFile: bigFontFile,
             height: height, widthFactor: widthFactor, obliqueAngle: oblique)
+    }
+
+    /// VPORT entry (type 65), prefix fields only (port of acadrust
+    /// read_vport): TV name, xref flags, BD view height, BD view
+    /// width, 2RD view center, 3BD target, 3BD direction, BD twist.
+    /// The remaining snap/grid/ucs fields are not consumed.
+    public static func readVPort(
+        _ r: DWGMergedReader, r2007Plus: Bool
+    ) -> DWGVPortData {
+        var vport = DWGVPortData()
+        vport.name = r.readVariableText()
+        _ = readXrefTableFlags(r, r2007Plus: r2007Plus)
+        vport.viewHeight = r.readBitDouble()
+        _ = r.readBitDouble() // view width (aspect * height)
+        let center = r.read2RawDouble()
+        vport.viewCenter = Vector3(x: center.x, y: center.y, z: 0)
+        _ = r.read3BitDouble() // view target (not added to center)
+        vport.viewDirection = r.read3BitDouble()
+        vport.twistAngle = r.readBitDouble()
+        return vport
     }
 
     /// LAYOUT object (type 82), minimal fields for sheet views:

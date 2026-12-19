@@ -195,7 +195,7 @@ public final class ZoomCommand: FeatureCommand {
             executeObject(engine: engine, processor: processor)
             return .continue
         case "PREVIOUS":
-            let restored = engine.camera.popViewState()
+            let restored = engine.camera.popViewState(animated: true)
             if restored {
                 processor.commandPrompt = "Restored previous view"
             } else {
@@ -672,7 +672,7 @@ public final class ZoomCommand: FeatureCommand {
     /// ZOOM Extents: reuse existing zoomExtents.
     private func executeExtents(engine: PhrostEngine, processor: CADCommandProcessor) {
         engine.camera.pushViewState()
-        engine.zoomExtents()
+        engine.zoomExtents(animated: true)
         processor.commandPrompt = nil
     }
 
@@ -890,8 +890,7 @@ public final class ZoomCommand: FeatureCommand {
         else { return }
 
         engine.camera.pushViewState()
-        engine.camera.zoom = fitted.zoom
-        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
+        engine.camera.animateTo(offsetX: fitted.offsetX, offsetY: fitted.offsetY, zoom: fitted.zoom)
         processor.commandPrompt = nil
     }
 
@@ -936,8 +935,7 @@ public final class ZoomCommand: FeatureCommand {
             rotation: engine.camera.rotation)
         else { return }
         engine.camera.pushViewState()
-        engine.camera.zoom = fitted.zoom
-        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
+        engine.camera.animateTo(offsetX: fitted.offsetX, offsetY: fitted.offsetY, zoom: fitted.zoom)
     }
 
     private func applyLeftHeight(lx: Double, ly: Double, height: Double, engine: PhrostEngine) {
@@ -950,8 +948,7 @@ public final class ZoomCommand: FeatureCommand {
             rotation: engine.camera.rotation)
         else { return }
         engine.camera.pushViewState()
-        engine.camera.zoom = fitted.zoom
-        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
+        engine.camera.animateTo(offsetX: fitted.offsetX, offsetY: fitted.offsetY, zoom: fitted.zoom)
     }
 
     private func applyRightHeight(rx: Double, ry: Double, height: Double, engine: PhrostEngine) {
@@ -964,8 +961,7 @@ public final class ZoomCommand: FeatureCommand {
             rotation: engine.camera.rotation)
         else { return }
         engine.camera.pushViewState()
-        engine.camera.zoom = fitted.zoom
-        engine.camera.offset = (fitted.offsetX, fitted.offsetY)
+        engine.camera.animateTo(offsetX: fitted.offsetX, offsetY: fitted.offsetY, zoom: fitted.zoom)
     }
 
     // MARK: - Scale
@@ -1030,8 +1026,7 @@ public final class ZoomCommand: FeatureCommand {
                 windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
                 rotation: engine.camera.rotation)
             engine.camera.pushViewState()
-            engine.camera.zoom = newZoom
-            engine.camera.offset = (recent.offsetX, recent.offsetY)
+            engine.camera.animateTo(offsetX: recent.offsetX, offsetY: recent.offsetY, zoom: newZoom)
         } else {
             let oldZoom = engine.camera.zoom
             guard oldZoom.isFinite, oldZoom > 0 else { return }
@@ -1043,8 +1038,7 @@ public final class ZoomCommand: FeatureCommand {
                 windowWidth: Double(engine.windowWidth), windowHeight: Double(engine.windowHeight),
                 rotation: engine.camera.rotation)
             engine.camera.pushViewState()
-            engine.camera.zoom = newZoom
-            engine.camera.offset = (recent.offsetX, recent.offsetY)
+            engine.camera.animateTo(offsetX: recent.offsetX, offsetY: recent.offsetY, zoom: newZoom)
         }
         processor.commandPrompt = nil
     }

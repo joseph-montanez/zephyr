@@ -318,6 +318,146 @@ final class DWGDocumentBuilderTests: XCTestCase {
         XCTAssertEqual(decoded.vertices.count, 2)
     }
 
+    /// OCS handles, saved view, and transforms for planar DWG entities
+    /// whose stored coordinates are OCS (Vivienda Unifamiliar 2.dwg:
+    /// LWPOLYLINEs with extrusion (0,0,-1) previously landed mirrored
+    /// at the opposite X, outside AutoCAD's rendered bounds).
+    func testCorpusAC1027StampsDXFHandlesAndSavedView() throws {
+        let url = goldenURL("twolines-AC1027.dwg")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("missing fixture twolines-AC1027.dwg")
+        }
+        let (result, report) = try NativeDWGCodec.readImportWithReport(from: url)
+        XCTAssertEqual(report.handleMismatches, 0)
+        XCTAssertEqual(report.invisibleEntities, 0)
+        // Handles verified against ODA's independent DXF conversion
+        // of the same fixture (LINE records 32 and 33).
+        let handles = Set(result.entities.compactMap { entity -> String? in
+            if case .string(let h)? = entity.xdata["dxf.handle"] { return h }
+            return nil
+        })
+        XCTAssertEqual(handles, ["32", "33"])
+        XCTAssertEqual(
+            result.modelSavedView,
+            SavedModelView(centerX: 0, centerY: 0, height: 10))
+    }
+
+    func testDWGReadLWPolylinePreservesExtrusionNormal() throws {
+        let w = DWGBitWriter(tier: .ac18, dxfVersionRaw: "AC1018")
+        w.writeBitShort(0x11) // flags: hasNormal | hasBulges
+        w.write3BitDouble(Vector3(x: 0, y: 0, z: -1)) // normal
+        w.writeBitLong(2) // numPts
+        w.writeBitLong(2) // numBulges
+        w.writeRawDouble(-10.0); w.writeRawDouble(20.0)
+        w.writeBitDoubleWithDefault(-4.0, default: -10.0)
+        w.writeBitDoubleWithDefault(20.0, default: 20.0)
+        w.writeBitDouble(0.5) // bulge[0]
+        w.writeBitDouble(0.0) // bulge[1]
+
+        let mainReader = DWGBitReader(data: w.toBytes(), tier: .ac18, dxfVersionRaw: "AC1018")
+        let merged = DWGMergedReader(main: mainReader, text: nil, handle: nil, dxfVersionRaw: "AC1018")
+        let decoded = DWGEntityDecoders.readLWPolyline(merged, r13_14Only: false)
+
+        XCTAssertFalse(merged.hasError)
+        XCTAssertEqual(decoded.normal.x, 0, accuracy: 1e-9)
+        XCTAssertEqual(decoded.normal.y, 0, accuracy: 1e-9)
+        XCTAssertEqual(decoded.normal.z, -1, accuracy: 1e-9)
+        XCTAssertEqual(decoded.vertices.count, 2)
+        XCTAssertEqual(decoded.vertices[0].position, Vector3(x: -10, y: 20, z: 0))
+        XCTAssertEqual(decoded.vertices[0].bulge, 0.5, accuracy: 1e-9)
+    }
+
+    func testCadOCSPointTransforms() throws {
+        // Default extrusion: plain Y-flip.
+        XCTAssertEqual(
+            DWGDocumentBuilder.cadOCSPoint(
+                Vector3(x: -10, y: 20, z: 0), normal: Vector3(x: 0, y: 0, z: 1)),
+            Vector3(x: -10, y: -20, z: 0))
+        // (0,0,-1): OCS X mirrors into WCS (+10,20), then Y-flip.
+        XCTAssertEqual(
+            DWGDocumentBuilder.cadOCSPoint(
+                Vector3(x: -10, y: 20, z: 0), normal: Vector3(x: 0, y: 0, z: -1)),
+            Vector3(x: 10, y: -20, z: 0))
+        // (1,0,0): arbitrary-axis basis maps (x,y,z)->(z,x,y), then flip.
+        XCTAssertEqual(
+            DWGDocumentBuilder.cadOCSPoint(
+                Vector3(x: 2, y: 3, z: 4), normal: Vector3(x: 1, y: 0, z: 0)),
+            Vector3(x: 4, y: -2, z: 3))
+        XCTAssertFalse(DWGDocumentBuilder.isMirroredOCS(Vector3(x: 0, y: 0, z: 1)))
+        XCTAssertTrue(DWGDocumentBuilder.isMirroredOCS(Vector3(x: 0, y: 0, z: -1)))
+        XCTAssertFalse(DWGDocumentBuilder.isMirroredOCS(Vector3(x: 1, y: 0, z: 0)))
+    }
+
+    func testSavedModelViewGates() throws {
+        func vport(
+            center: Vector3 = Vector3(x: 100, y: 200, z: 0),
+            direction: Vector3 = Vector3(x: 0, y: 0, z: 1),
+            height: Double = 50, twist: Double = 0
+        ) -> DWGVPortData {
+            DWGVPortData(
+                name: "*ACTIVE", viewHeight: height, viewCenter: center,
+                viewDirection: direction, twistAngle: twist)
+        }
+        XCTAssertEqual(
+            DWGDocumentBuilder.savedModelView(from: vport()),
+            SavedModelView(centerX: 100, centerY: -200, height: 50))
+        // Non-unit direction (converter-emitted magnitude) still gates in.
+        XCTAssertNotNil(DWGDocumentBuilder.savedModelView(
+            from: vport(direction: Vector3(x: 0, y: 0, z: 579))))
+        XCTAssertNil(DWGDocumentBuilder.savedModelView(
+            from: vport(direction: Vector3(x: 1, y: 0, z: 0))))
+        XCTAssertNil(DWGDocumentBuilder.savedModelView(
+            from: vport(direction: Vector3(x: 0, y: 0, z: -1))))
+        XCTAssertNil(DWGDocumentBuilder.savedModelView(
+            from: vport(twist: 0.5)))
+        XCTAssertNil(DWGDocumentBuilder.savedModelView(
+            from: vport(height: 0)))
+    }
+
+    @MainActor
+    func testNativeDWGRoundtripStampsHandlesAndSavedView() throws {
+        let doc = CADDocument()
+        let layer0 = Layer(name: "0")
+        doc.importLayersBlocksEntities(layers: [layer0], blocks: [], entities: [])
+        let line = CADEntity(layerID: layer0.handle, localGeometry: [
+            .line(start: Vector3(x: 0, y: 0, z: 0), end: Vector3(x: 10, y: 0, z: 0))])
+        let polyline = CADEntity(layerID: layer0.handle, localGeometry: [
+            .polyline(path: CADPolyline(points: [
+                Vector3(x: 0, y: 0, z: 0), Vector3(x: 5, y: 0, z: 0),
+            ], isClosed: false))])
+        doc.importLayersBlocksEntities(layers: [], blocks: [], entities: [line, polyline])
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DWGBuilderTests-handles-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("handles.dwg")
+        try NativeDWGCodec.writeViews(
+            [DrawingView(name: "Model", kind: .model, document: doc)], to: url)
+
+        let (result, report) = try NativeDWGCodec.readImportWithReport(from: url)
+        XCTAssertEqual(report.failedRecords, 0, "\(report)")
+        XCTAssertEqual(report.handleMismatches, 0)
+        XCTAssertEqual(result.entities.count, 2)
+        var handles: [String] = []
+        for entity in result.entities {
+            guard case .string(let h)? = entity.xdata["dxf.handle"] else {
+                XCTFail("entity missing dxf.handle stamp")
+                continue
+            }
+            XCTAssertFalse(h.isEmpty)
+            XCTAssertNotNil(UInt64(h, radix: 16))
+            XCTAssertNotEqual(h, "0")
+            handles.append(h)
+        }
+        XCTAssertEqual(Set(handles).count, handles.count, "handles must be unique")
+        // The writer's default *Active VPORT (center 0,0 height 10)
+        // round-trips through the new VPORT reader.
+        XCTAssertEqual(
+            result.modelSavedView,
+            SavedModelView(centerX: 0, centerY: 0, height: 10))
+    }
+
     func testDWGReadPolyline2DHeaderPreservesDefaultWidths() throws {
         let w = DWGBitWriter(tier: .ac18, dxfVersionRaw: "AC1018")
         w.writeBitShort(1) // flags (closed)
@@ -434,5 +574,266 @@ final class DWGDocumentBuilderTests: XCTestCase {
         XCTAssertFalse(DWGDocumentBuilder.isDimensionDefpointsPoint(
             isPointBody: false, entityMode: 0, ownerHandle: 0x100, layerHandle: 0x200,
             dimensionBlockHandles: dimBlocks, defpointsLayerHandles: defpointsLayers))
+    }
+
+    func testTextStyleBigFontPreservedAcrossDXFAndDWG() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DWGBuilderTests-bigfont-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dxfURL = dir.appendingPathComponent("bigfont_style.dxf")
+        let dxfContent = """
+          0
+        SECTION
+          2
+        TABLES
+          0
+        TABLE
+          2
+        STYLE
+         70
+             2
+          0
+        STYLE
+          2
+        Standard
+         70
+             0
+         40
+        0.0
+         41
+        1.0
+         50
+        0.0
+         71
+             0
+         42
+        2.5
+          3
+        txt.shx
+          4
+
+          0
+        STYLE
+          2
+        HZTXT
+         70
+             0
+         40
+        0.0
+         41
+        0.8
+         50
+        0.0
+         71
+             0
+         42
+        2.5
+          3
+        txt.shx
+          4
+        hztxt.shx
+          0
+        ENDTAB
+          0
+        ENDSEC
+          0
+        SECTION
+          2
+        ENTITIES
+          0
+        TEXT
+          8
+        0
+         10
+        10.0
+         20
+        20.0
+         30
+        0.0
+         40
+        1.0
+          1
+        25x25
+          7
+        HZTXT
+          0
+        ENDSEC
+          0
+        EOF
+        """
+        try dxfContent.write(to: dxfURL, atomically: true, encoding: .utf8)
+
+        let dxfImported = try DXFImporter.importDXFViews(filePath: dxfURL.path)
+        XCTAssertEqual(dxfImported.textStyles["HZTXT"]?.bigFontFile, "hztxt.shx")
+        XCTAssertEqual(dxfImported.textStyles["Standard"]?.bigFontFile, "")
+
+        let doc = CADDocument()
+        doc.textStyles = dxfImported.textStyles
+        doc.importLayersBlocksEntities(
+            layers: dxfImported.layers,
+            blocks: dxfImported.blocks,
+            entities: dxfImported.entities)
+        let dwgBytes = try DWGFileWriter.write(
+            views: [DrawingView(name: "Model", kind: .model, document: doc)],
+            target: .ac1015)
+        let (dwgImported, report) = try DWGDocumentBuilder.build(bytes: dwgBytes)
+        XCTAssertEqual(report.failedRecords, 0)
+        XCTAssertEqual(dwgImported.textStyles["HZTXT"]?.bigFontFile, "hztxt.shx")
+        XCTAssertEqual(dwgImported.textStyles["Standard"]?.bigFontFile, "")
+    }
+
+    func testMissingBigFontDetectionAndFormattedOverride() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DWGBuilderTests-bf-dir-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let presentName = "zephyr_test_present_bf_\(UUID().uuidString.prefix(8)).shx"
+        let presentURL = dir.appendingPathComponent(presentName)
+        try Data("AutoCAD-86 bigfont 1.0\r\n".utf8).write(to: presentURL)
+        CADFontManager.registerFontDirectory(dir)
+
+        let missingStyle = CADTextStyle(
+            name: "HZTXT", fontFile: "txt.shx", bigFontFile: "no_such_bigfont_9e3a1.shx")
+        let emptyStyle = CADTextStyle(
+            name: "PLAIN", fontFile: "txt.shx", bigFontFile: "")
+        let presentStyle = CADTextStyle(
+            name: "PRESENT_BF", fontFile: "txt.shx", bigFontFile: presentName)
+
+        XCTAssertTrue(CADFontManager.hasMissingBigFont(for: missingStyle))
+        XCTAssertFalse(CADFontManager.hasMissingBigFont(for: emptyStyle))
+        XCTAssertFalse(CADFontManager.hasMissingBigFont(for: presentStyle))
+
+        let plainFormatted = MTEXTFormatter.parse("plain text", defaultFont: "HZTXT", defaultHeight: 1.0)
+        XCTAssertTrue(CADFontManager.hasMissingBigFont(for: missingStyle, formatted: plainFormatted))
+
+        let overriddenFormatted = MTEXTFormatter.parse(
+            "{\\fArial|b0|i0;override}", defaultFont: "HZTXT", defaultHeight: 1.0)
+        XCTAssertFalse(CADFontManager.hasMissingBigFont(for: missingStyle, formatted: overriddenFormatted))
+    }
+
+    @MainActor
+    func testMissingBigFontTextExcludedFromBoundsHitTestAndRectSelect() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DWGBuilderTests-bf-supp-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let presentName = "zephyr_test_present_bf2_\(UUID().uuidString.prefix(8)).shx"
+        try Data("AutoCAD-86 bigfont 1.0\r\n".utf8).write(
+            to: dir.appendingPathComponent(presentName))
+        CADFontManager.registerFontDirectory(dir)
+
+        let missingName = "no_such_bigfont_supp_\(UUID().uuidString.prefix(8)).shx"
+        let missingStyle = CADTextStyle(name: "HZTXT", fontFile: "txt.shx", bigFontFile: missingName)
+        let presentStyle = CADTextStyle(name: "GOODBF", fontFile: "txt.shx", bigFontFile: presentName)
+        let normalStyle = CADTextStyle(name: "Standard", fontFile: "simplex.shx", bigFontFile: "")
+
+        let layer0 = Layer(name: "0")
+        let styles: [String: CADTextStyle] = [
+            "Standard": normalStyle,
+            "HZTXT": missingStyle,
+            "GOODBF": presentStyle,
+        ]
+        let styleFonts = Dictionary(uniqueKeysWithValues: styles.values.map { ($0.name, $0.fontFile) })
+
+        let missingText = CADEntity(
+            layerID: layer0.handle,
+            localGeometry: [.text(
+                position: .zero, text: "25x25", height: 1.0, rotation: 0,
+                style: "HZTXT", alignH: 0, alignV: 0, mtextWidth: nil, color: nil)],
+            transform: .translated(by: Vector3(x: 100, y: 100, z: 0)),
+            xdata: ["dxf.text": .string("25x25"), "dxf.textHeight": .double(1.0), "dxf.textStyle": .string("HZTXT")])
+
+        let plainMTextFormatted = MTEXTFormatter.parse("PLAIN", defaultFont: "HZTXT", defaultHeight: 1.0)
+        let plainMTextJSON = String(data: try JSONEncoder().encode(plainMTextFormatted), encoding: .utf8)!
+        let missingMText = CADEntity(
+            layerID: layer0.handle,
+            localGeometry: [.text(
+                position: .zero, text: "PLAIN", height: 1.0, rotation: 0,
+                style: "HZTXT", alignH: 0, alignV: 3, mtextWidth: 10.0, color: nil)],
+            transform: .translated(by: Vector3(x: 200, y: 100, z: 0)),
+            xdata: [
+                "dxf.text": .string("PLAIN"),
+                "dxf.textEntityType": .string("MTEXT"),
+                "dxf.textHeight": .double(1.0),
+                "dxf.textStyle": .string("HZTXT"),
+                "dxf.mtextWidth": .double(10.0),
+                "dxf.formattedText": .string(plainMTextJSON),
+            ])
+
+        let overrideFormatted = MTEXTFormatter.parse("{\\fArial|b0|i0;OVR}", defaultFont: "HZTXT", defaultHeight: 1.0)
+        let overrideJSON = String(data: try JSONEncoder().encode(overrideFormatted), encoding: .utf8)!
+        let overrideMText = CADEntity(
+            layerID: layer0.handle,
+            localGeometry: [.text(
+                position: .zero, text: "OVR", height: 1.0, rotation: 0,
+                style: "HZTXT", alignH: 0, alignV: 3, mtextWidth: 10.0, color: nil)],
+            transform: .translated(by: Vector3(x: 300, y: 0, z: 0)),
+            xdata: [
+                "dxf.text": .string("OVR"),
+                "dxf.textEntityType": .string("MTEXT"),
+                "dxf.textHeight": .double(1.0),
+                "dxf.textStyle": .string("HZTXT"),
+                "dxf.mtextWidth": .double(10.0),
+                "dxf.formattedText": .string(overrideJSON),
+            ])
+
+        let presentBFText = CADEntity(
+            layerID: layer0.handle,
+            localGeometry: [.text(
+                position: .zero, text: "OK", height: 1.0, rotation: 0,
+                style: "GOODBF", alignH: 0, alignV: 0, mtextWidth: nil, color: nil)],
+            transform: .translated(by: Vector3(x: 10, y: 0, z: 0)),
+            xdata: ["dxf.text": .string("OK"), "dxf.textHeight": .double(1.0), "dxf.textStyle": .string("GOODBF")])
+
+        let blockPrimCtx = CADTextBoundsContext(textStyleFonts: styleFonts, textStyles: styles)
+        let block = CADBlock(
+            name: "B_MISS",
+            geometry: [.text(
+                position: .zero, text: "BLK", height: 1.0, rotation: 0,
+                style: "HZTXT", alignH: 0, alignV: 0, mtextWidth: nil, color: nil)],
+            textContext: blockPrimCtx)
+        let blockInsert = CADEntity(
+            layerID: layer0.handle,
+            blockID: block.handle,
+            transform: .translated(by: Vector3(x: 400, y: 100, z: 0)),
+            localBoundingBox: block.localBoundingBox)
+
+        let doc = CADDocument()
+        doc.textStyles = styles
+        doc.importLayersBlocksEntities(
+            layers: [layer0],
+            blocks: [block],
+            entities: [missingText, missingMText, overrideMText, presentBFText, blockInsert])
+
+        let bounds = try XCTUnwrap(doc.renderableWorldBoundingBox())
+        XCTAssertLessThan(bounds.max.y, 50.0, "missing-BigFont entities at Y=100 must not expand renderable bounds")
+        XCTAssertGreaterThan(bounds.max.x, 299.0, "override MTEXT at X=300 must stay in bounds")
+
+        XCTAssertNil(CADHitTesting.hitTest(worldX: 100.5, worldY: 99.5, document: doc, threshold: 2.0))
+        XCTAssertNil(CADHitTesting.hitTest(worldX: 200.5, worldY: 99.5, document: doc, threshold: 2.0))
+        XCTAssertNil(CADHitTesting.hitTest(worldX: 400.5, worldY: 99.5, document: doc, threshold: 2.0))
+        XCTAssertEqual(CADHitTesting.hitTest(worldX: 10.5, worldY: -0.5, document: doc, threshold: 2.0), presentBFText.handle)
+
+        var selected = Set<UUID>()
+        CADRectSelect.selectInRect(
+            worldX: 95, worldY: 95, worldW: 20, worldH: 10,
+            document: doc, mode: .replace, style: .crossing, into: &selected)
+        XCTAssertFalse(selected.contains(missingText.handle))
+
+        selected.removeAll()
+        CADRectSelect.selectInRect(
+            worldX: 195, worldY: 95, worldW: 20, worldH: 10,
+            document: doc, mode: .replace, style: .crossing, into: &selected)
+        XCTAssertFalse(selected.contains(missingMText.handle))
+
+        selected.removeAll()
+        CADRectSelect.selectInRect(
+            worldX: 5, worldY: -5, worldW: 15, worldH: 10,
+            document: doc, mode: .replace, style: .crossing, into: &selected)
+        XCTAssertTrue(selected.contains(presentBFText.handle))
     }
 }

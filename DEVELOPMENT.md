@@ -196,9 +196,10 @@ Notes:
   binaries with `readelf`/`strings` — re-run that audit if SDL is upgraded.
 - Settings and `imgui.ini` live under the snap's private data dir
   (`~/snap/zephyr/...`), so the read-only squashfs is never written to.
-- The in-app ODA File Converter installer downloads and executes an external
-  installer, which strict confinement blocks; that menu action reports an
-  error inside the snap. Everything else is unaffected.
+- Native DWG read/write works out of the box inside the snap without any
+  external converter. The optional in-app ODA File Converter installer
+  (`INSTALLODA`) downloads and executes an external installer, which strict
+  confinement blocks; that action reports an error inside the snap.
 - `snap/gui/zephyr.png` is a placeholder badge until the real logo lands;
   `snap/gui/zephyr.svg` next to it is the editable source.
 ```

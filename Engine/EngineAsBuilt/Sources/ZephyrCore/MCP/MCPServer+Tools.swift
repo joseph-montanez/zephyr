@@ -661,7 +661,8 @@ extension MCPServer {
         }
         for batch in result.batches {
             let start = Int(batch.firstVertex)
-            let end = min(start + Int(batch.vertexCount), result.vertices.count)
+            let streamCount = batch.pipelineType == .gpuStroke ? result.strokes.count : result.vertices.count
+            let end = min(start + Int(batch.vertexCount), streamCount)
             guard start < end else { continue }
             switch batch.pipelineType {
             case .line:
@@ -698,6 +699,24 @@ extension MCPServer {
                                             (c.0, c.1, v2))
                     }
                     i += 3
+                }
+            case .gpuStroke:
+                for i in start..<end {
+                    let s = result.strokes[i]
+                    let r = Float(s.color & 0xFF) / 255.0
+                    let g = Float((s.color >> 8) & 0xFF) / 255.0
+                    let b = Float((s.color >> 16) & 0xFF) / 255.0
+                    let a = Float((s.color >> 24) & 0xFF) / 255.0
+                    let va = CADVertex(x: s.ax, y: s.ay, r: r, g: g, b: b, a: a)
+                    let vb = CADVertex(x: s.bx, y: s.by, r: r, g: g, b: b, a: a)
+                    if (s.flags & CADStrokeInstance.flagDot) != 0 {
+                        if let p = pt(va) {
+                            raster.drawPoint(x: p.0, y: p.1, r: r, g: g, b: b, a: a)
+                        }
+                    } else if let pa = pt(va), let pb = pt(vb) {
+                        raster.drawLine(x0: pa.0, y0: pa.1, x1: pb.0, y1: pb.1,
+                                        r: r, g: g, b: b, a: a)
+                    }
                 }
             }
         }

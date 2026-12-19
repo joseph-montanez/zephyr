@@ -162,6 +162,9 @@ public enum CADFontManager {
     internal static nonisolated(unsafe) var ttfPathCache: [String: String] = [:]
     /// Filenames with no resolvable TTF (avoids rescanning misses too).
     internal static nonisolated(unsafe) var ttfPathMiss: Set<String> = []
+    /// Cached file-presence results for SHX fonts (including BigFonts) so
+    /// missing-BigFont checks avoid parsing ~900 KB CJK SHX files.
+    internal static nonisolated(unsafe) var shxFileExistsCache: [String: Bool] = [:]
     /// Resolution announcements already printed (log once per mapping).
     internal static nonisolated(unsafe) var announcedTTFResolutions: Set<String> = []
 
@@ -199,6 +202,7 @@ public enum CADFontManager {
         }) else { return }
         registeredFontDirectories.insert(url, at: 0)
         shxMiss.removeAll()
+        shxFileExistsCache.removeAll()
     }
 
     /// Load (and cache) a TrueType font from a resolved file path.
@@ -306,6 +310,133 @@ public enum CADFontManager {
 #endif
     }()
 
+    private static func shxSearchDirectories() -> [URL] {
+        let exeDir = URL(fileURLWithPath: Bundle.main.executablePath ?? ".")
+            .deletingLastPathComponent()
+        var fontDirectories = registeredFontDirectories
+        fontDirectories.append(contentsOf: [
+            exeDir.appendingPathComponent("Fonts"),
+            URL(fileURLWithPath: "Fonts"),
+            exeDir,
+            URL(fileURLWithPath: ".")
+        ])
+        fontDirectories.append(contentsOf: platformSHXFontDirectories)
+        return fontDirectories
+    }
+
+    private static func shxCandidateFileNames(rawName: String, normName: String) -> [String] {
+        var fileNamesToTry: [String] = []
+        func add(_ name: String) {
+            guard !name.isEmpty else { return }
+            if !fileNamesToTry.contains(name) {
+                fileNamesToTry.append(name)
+            }
+        }
+        add(rawName)
+        add(normName)
+        if !normName.hasSuffix(".shx") {
+            add(rawName + ".shx")
+            add(rawName + ".SHX")
+            add(normName + ".shx")
+        }
+        return fileNamesToTry
+    }
+
+    /// Returns whether an SHX font file (including a BigFont) exists on disk in
+    /// the SHX search paths, without parsing the file.
+    public static func hasSHXFontFile(filename: String) -> Bool {
+        let rawName = filename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normName = rawName.lowercased()
+        guard !normName.isEmpty,
+              !normName.hasSuffix(".ttf"),
+              !normName.hasSuffix(".otf") else {
+            return false
+        }
+
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+
+        if let cached = shxFileExistsCache[normName] {
+            return cached
+        }
+        if shxFontCache[normName] != nil {
+            shxFileExistsCache[normName] = true
+            return true
+        }
+        if shxMiss.contains(normName) {
+            shxFileExistsCache[normName] = false
+            return false
+        }
+
+        let fontDirectories = shxSearchDirectories()
+        let fileNamesToTry = shxCandidateFileNames(rawName: rawName, normName: normName)
+        for dir in fontDirectories {
+            for name in fileNamesToTry {
+                let fileURL = dir.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: fileURL.path) {
+                    shxFileExistsCache[normName] = true
+                    return true
+                }
+            }
+        }
+
+        shxFileExistsCache[normName] = false
+        return false
+    }
+
+    /// Returns true when `textStyle` names a BigFont file that cannot be found
+    /// on disk. AutoCAD suppresses TEXT/MTEXT/ATTDEF rendering, bounds, and
+    /// selection on such styles unless overridden inline by formatted runs.
+    public static func hasMissingBigFont(for textStyle: CADTextStyle) -> Bool {
+        let bf = textStyle.bigFontFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !bf.isEmpty && !hasSHXFontFile(filename: bf)
+    }
+
+    /// Returns true when `textStyle` has a missing BigFont and `formatted` does
+    /// not override the font on any drawable run (`\f...;` inline override).
+    public static func hasMissingBigFont(for textStyle: CADTextStyle, formatted: FormattedText?) -> Bool {
+        guard hasMissingBigFont(for: textStyle) else { return false }
+        if let formatted {
+            let defaultFont = formatted.defaultFont.trimmingCharacters(in: .whitespacesAndNewlines)
+            let styleName = textStyle.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            for paragraph in formatted.paragraphs {
+                for run in paragraph.runs {
+                    guard !run.text.isEmpty || run.stack != nil else { continue }
+                    guard let rawName = run.fontName else { continue }
+                    let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !name.isEmpty else { continue }
+                    if (!defaultFont.isEmpty && name.caseInsensitiveCompare(defaultFont) == .orderedSame)
+                        || (!styleName.isEmpty && name.caseInsensitiveCompare(styleName) == .orderedSame) {
+                        continue
+                    }
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// Evaluates whether a text entity/primitive using `style` and `xdata` is
+    /// suppressed because its resolved `CADTextStyle` references a missing
+    /// BigFont with no inline formatted font override.
+    public static func isTextSuppressedByMissingBigFont(
+        style: String?,
+        textStyles: [String: CADTextStyle],
+        xdata: [String: XDataValue]
+    ) -> Bool {
+        guard !textStyles.isEmpty else { return false }
+        let textStyle = CADTextStyle.resolve(style, in: textStyles)
+        guard hasMissingBigFont(for: textStyle) else { return false }
+        let formatted: FormattedText?
+        if let value = xdata["dxf.formattedText"],
+           case .string(let json) = value {
+            formatted = try? JSONDecoder().decode(FormattedText.self, from: Data(json.utf8))
+        } else {
+            formatted = nil
+        }
+        return hasMissingBigFont(for: textStyle, formatted: formatted)
+    }
+
     public static func getOrLoadSHXFont(
         filename: String,
         allowFallback: Bool = true
@@ -331,35 +462,8 @@ public enum CADFontManager {
             return nil
         }
 
-        let exeDir = URL(fileURLWithPath: Bundle.main.executablePath ?? ".")
-            .deletingLastPathComponent()
-
-        var fontDirectories = registeredFontDirectories
-        fontDirectories.append(contentsOf: [
-            exeDir.appendingPathComponent("Fonts"),
-            URL(fileURLWithPath: "Fonts"),
-            exeDir,
-            URL(fileURLWithPath: ".")
-        ])
-        fontDirectories.append(contentsOf: platformSHXFontDirectories)
-
-        var fileNamesToTry: [String] = []
-
-        func add(_ name: String) {
-            guard !name.isEmpty else { return }
-            if !fileNamesToTry.contains(name) {
-                fileNamesToTry.append(name)
-            }
-        }
-
-        add(rawName)
-        add(normName)
-
-        if !normName.hasSuffix(".shx") {
-            add(rawName + ".shx")
-            add(rawName + ".SHX")
-            add(normName + ".shx")
-        }
+        let fontDirectories = shxSearchDirectories()
+        let fileNamesToTry = shxCandidateFileNames(rawName: rawName, normName: normName)
 
         for dir in fontDirectories {
             for name in fileNamesToTry {

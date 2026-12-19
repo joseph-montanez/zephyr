@@ -1435,6 +1435,7 @@ public enum DXFImporter {
             let style = CADTextStyle(
                 name: entry.name,
                 fontFile: entry.font.isEmpty ? "simplex.shx" : entry.font,
+                bigFontFile: entry.bigFont,
                 fixedHeight: entry.height,
                 widthFactor: entry.width == 0 ? 1 : entry.width,
                 obliqueAngle: entry.oblique,

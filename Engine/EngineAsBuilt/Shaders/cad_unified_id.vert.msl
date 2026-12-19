@@ -6,6 +6,7 @@ using namespace metal;
 struct type_UBO
 {
     float4x4 transform;
+    float4 viewportParams;
 };
 
 struct main0_out

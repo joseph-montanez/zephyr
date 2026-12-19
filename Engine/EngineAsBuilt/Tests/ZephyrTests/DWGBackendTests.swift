@@ -2,8 +2,7 @@ import XCTest
 import Foundation
 @testable import ZephyrCore
 
-/// Backend toggle + funnel wiring for DWG I/O. ODA stays the default;
-/// native paths throw `notImplemented` until their version tiers land.
+/// Backend toggle + funnel wiring for DWG I/O. ODA is the default.
 final class DWGBackendTests: XCTestCase {
 
     private static let backendKey = "Zephyr.DWGBackend"

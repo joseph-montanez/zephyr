@@ -124,6 +124,9 @@ extension EngineRenderer {
         cadUnifiedTexturedFragShader = loadGPUShader(name: "cad_unified_textured.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT, samplerCount: 1)
         cadUnifiedIDVertShader = loadGPUShader(name: "cad_unified_id.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
         cadUnifiedIDFragShader = loadGPUShader(name: "cad_unified_id.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT)
+        cadStrokeVertShader = loadGPUShader(name: "cad_stroke.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
+        cadStrokeFragShader = loadGPUShader(name: "cad_stroke.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT)
+        cadStrokeIDVertShader = loadGPUShader(name: "cad_stroke_id.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1, storageBufferCount: 0)
         imguiVertShader = loadGPUShader(name: "imgui.vert", stage: SDL_GPU_SHADERSTAGE_VERTEX, uniformBufferCount: 1)
         imguiFragShader = loadGPUShader(name: "imgui.frag", stage: SDL_GPU_SHADERSTAGE_FRAGMENT, samplerCount: 1)
 
@@ -318,6 +321,40 @@ extension EngineRenderer {
                         cadTexturedPipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &pipelineCreateInfo)
                     }
 
+                    if let strokeVert = cadStrokeVertShader, let strokeFrag = cadStrokeFragShader {
+                        let strokeAttributes = [
+                            SDL_GPUVertexAttribute(location: 0, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 0),
+                            SDL_GPUVertexAttribute(location: 1, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 8),
+                            SDL_GPUVertexAttribute(location: 2, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offset: 16),
+                            SDL_GPUVertexAttribute(location: 3, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, offset: 20),
+                            SDL_GPUVertexAttribute(location: 4, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 24),
+                            SDL_GPUVertexAttribute(location: 5, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 28)
+                        ]
+                        let strokeBindings = [
+                            SDL_GPUVertexBufferDescription(
+                                slot: 0,
+                                pitch: UInt32(CADStrokeInstance.stride),
+                                input_rate: SDL_GPU_VERTEXINPUTRATE_INSTANCE,
+                                instance_step_rate: 0)
+                        ]
+                        strokeAttributes.withUnsafeBufferPointer { sAttrBuf in
+                            strokeBindings.withUnsafeBufferPointer { sBindBuf in
+                                let strokeVertexInput = SDL_GPUVertexInputState(
+                                    vertex_buffer_descriptions: sBindBuf.baseAddress,
+                                    num_vertex_buffers: 1,
+                                    vertex_attributes: sAttrBuf.baseAddress,
+                                    num_vertex_attributes: 6
+                                )
+                                var strokeInfo = pipelineCreateInfo
+                                strokeInfo.vertex_shader = strokeVert
+                                strokeInfo.fragment_shader = strokeFrag
+                                strokeInfo.vertex_input_state = strokeVertexInput
+                                strokeInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST
+                                cadStrokePipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &strokeInfo)
+                            }
+                        }
+                    }
+
                     return cadLinePipeline != nil && cadPointPipeline != nil
                         && cadTrianglePipeline != nil
                 }
@@ -430,6 +467,40 @@ extension EngineRenderer {
                     var pointPipelineInfo = pipelineCreateInfo
                     pointPipelineInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_POINTLIST
                     cadIDPointPipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &pointPipelineInfo)
+
+                    if let strokeIDVert = cadStrokeIDVertShader {
+                        let strokeAttributes = [
+                            SDL_GPUVertexAttribute(location: 0, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 0),
+                            SDL_GPUVertexAttribute(location: 1, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offset: 8),
+                            SDL_GPUVertexAttribute(location: 2, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, offset: 16),
+                            SDL_GPUVertexAttribute(location: 3, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_FLOAT, offset: 20),
+                            SDL_GPUVertexAttribute(location: 4, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 24),
+                            SDL_GPUVertexAttribute(location: 5, buffer_slot: 0, format: SDL_GPU_VERTEXELEMENTFORMAT_UINT, offset: 28)
+                        ]
+                        let strokeBindings = [
+                            SDL_GPUVertexBufferDescription(
+                                slot: 0,
+                                pitch: UInt32(CADStrokeInstance.stride),
+                                input_rate: SDL_GPU_VERTEXINPUTRATE_INSTANCE,
+                                instance_step_rate: 0)
+                        ]
+                        strokeAttributes.withUnsafeBufferPointer { sAttrBuf in
+                            strokeBindings.withUnsafeBufferPointer { sBindBuf in
+                                let strokeVertexInput = SDL_GPUVertexInputState(
+                                    vertex_buffer_descriptions: sBindBuf.baseAddress,
+                                    num_vertex_buffers: 1,
+                                    vertex_attributes: sAttrBuf.baseAddress,
+                                    num_vertex_attributes: 6
+                                )
+                                var strokeIDInfo = pipelineCreateInfo
+                                strokeIDInfo.vertex_shader = strokeIDVert
+                                strokeIDInfo.fragment_shader = cadUnifiedIDFragShader
+                                strokeIDInfo.vertex_input_state = strokeVertexInput
+                                strokeIDInfo.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST
+                                cadIDStrokePipeline = SDL_CreateGPUGraphicsPipeline(engine.gpuDevice, &strokeIDInfo)
+                            }
+                        }
+                    }
 
                     return cadIDPipeline != nil
                 }
@@ -729,9 +800,11 @@ extension EngineRenderer {
         if let p = cadPointPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadTrianglePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadTexturedPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
+        if let p = cadStrokePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadIDPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadIDLinePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let p = cadIDPointPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
+        if let p = cadIDStrokePipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
         if let tex = unifiedAtlasTexture { SDL_ReleaseGPUTexture(engine.gpuDevice, tex) }
         unifiedAtlasTexture = nil
         if let p = imguiPipeline { SDL_ReleaseGPUGraphicsPipeline(engine.gpuDevice, p) }
@@ -740,6 +813,9 @@ extension EngineRenderer {
         if let s = cadUnifiedTexturedFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = cadUnifiedIDVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = cadUnifiedIDFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadStrokeVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadStrokeFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
+        if let s = cadStrokeIDVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = imguiVertShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = imguiFragShader { SDL_ReleaseGPUShader(engine.gpuDevice, s) }
         if let s = fontSampler { SDL_ReleaseGPUSampler(engine.gpuDevice, s) }

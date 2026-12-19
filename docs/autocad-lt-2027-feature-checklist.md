@@ -12,7 +12,7 @@
 
 A parity audit of **Zephyr** against **AutoCAD LT 2027** (Windows), not full AutoCAD.
 
-**Result at a glance (2026-11-18):** 239 of 766 workflow items present (31%), 188 partial, 305 missing, 34 N/A. Commands: 147 implemented, 69 partial, 290 missing. System variables: 103 supported of 644.
+**Result at a glance (2026-12-19):** 240 of 766 workflow items present (31%), 187 partial, 305 missing, 34 N/A. Commands: 147 implemented, 69 partial, 290 missing. System variables: 103 supported of 644.
 
 - **Baseline:** AutoCAD LT 2027 (R26.0) and its 2027.1.x updates, as documented in the AutoCAD LT 2027 Help. Recent additions are tagged `(2024+)`, `(2025+)`, `(2026+)`, `(2027)`, `(2027.1)`.
 - **Why this matters:** LT is deliberately a 2D product. It has no 3D modeler, no industry toolsets, no VBA/.NET/ObjectARX, no Action Recorder, no Data Extraction, no CAD Standards, and no Express Tools. Appendix C lists what LT does **not** have so you do not chase features that were never in scope.
@@ -39,7 +39,7 @@ Add short notes after the em dash. Items marked **(LT: …)** describe a behavio
 
 | Area | Present | Partial | Missing | N/A |
 |---|---:|---:|---:|---:|
-| 0. Scope/product | 4 | 4 | 2 | 5 |
+| 0. Scope/product | 5 | 3 | 2 | 5 |
 | 1. Installation/environment | 3 | 8 | 9 | 6 |
 | 2. User interface | 16 | 19 | 24 | 1 |
 | 3. Drawing files/formats | 13 | 15 | 24 | 1 |
@@ -59,7 +59,7 @@ Add short notes after the em dash. Items marked **(LT: …)** describe a behavio
 | 17. 3D | 0 | 0 | 19 | 0 |
 | 18. Customization/AutoLISP | 9 | 9 | 33 | 0 |
 | 19. Performance/security | 5 | 8 | 6 | 1 |
-| **Total (workflow)** | **239** | **188** | **305** | **34** |
+| **Total (workflow)** | **240** | **187** | **305** | **34** |
 | Appendix A — commands | 149 | 69 | 290 | 0 |
 | Appendix B — system variables | 103 | — | 541 | — |
 
@@ -97,11 +97,11 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 
 ## 0. Scope, product identity and compatibility
 
-> **Zephyr evaluation (15 items):** 4 present · 4 partial · 2 missing · 5 N/A.
-> DWG is handled through the ODA FileConverter (not native); no DWT templates or proxy graphics. DXF/EAB are native.
+> **Zephyr evaluation (15 items):** 5 present · 3 partial · 2 missing · 5 N/A.
+> DWG, DXF, and EAB are native (built-in pure-Swift DWG codec R12–R2018, with optional ODA FileConverter fallback); no DWT templates or proxy graphics.
 
 - [x] **2D drafting and documentation focus** — the product's primary purpose and default workflows.
-- [~] **Native DWG** — reads and writes DWG without translation; no intermediate format.
+- [x] **Native DWG** — reads and writes DWG without translation (built-in pure-Swift R12–R2018 codec, default backend; optional ODA fallback via `DWGBACKEND`).
 - [ ] **TrustedDWG** — Autodesk's DWG integrity/compatibility marker on save and open.
 - [~] **Full DWG compatibility with AutoCAD** — drawings round-trip; unsupported objects stay as proxy/graphics.
 - [~] **Open AutoCAD-created drawings that contain unsupported features** — 3D solids, surfaces, meshes, point clouds, constraints, dynamic blocks, annotative objects, etc. are preserved and displayable.
@@ -242,7 +242,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 ## 3. Drawing files, formats and recovery
 
 > **Zephyr evaluation (53 items):** 13 present · 15 partial · 24 missing · 1 N/A.
-> DXF + DWG (ODA) + EAB; PDF export/import. Autosave exists. No .bak, DWT, partial open, eTransmit, digital signatures or drawing recovery manager.
+> DXF + DWG (native, optional ODA fallback) + EAB; PDF export/import. Autosave exists. No .bak, DWT, partial open, eTransmit, digital signatures or drawing recovery manager.
 
 ### 3.1 Creating, opening and saving
 

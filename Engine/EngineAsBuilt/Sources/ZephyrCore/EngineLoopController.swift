@@ -197,13 +197,15 @@ internal struct RenderContextWorkSnapshot: Sendable {
 
     var bridgePending: Bool = false
 
+    var vertexCacheStale: Bool = false
+
 
 
     var needsRender: Bool {
 
         regenInFlight || vertexBuildInFlight || pendingVertexSwap
 
-            || generationMismatch || bridgePending
+            || generationMismatch || bridgePending || vertexCacheStale
 
     }
 
@@ -217,9 +219,27 @@ internal enum RenderGate {
 
     /// Sample one context. Check-only: never launches, applies, or clears.
 
-    static func snapshot(for ctx: WindowRenderContext) -> RenderContextWorkSnapshot {
+    static func snapshot(for ctx: WindowRenderContext, atlasGeneration: Int? = nil) -> RenderContextWorkSnapshot {
 
-        RenderContextWorkSnapshot(
+        let mutStale = (ctx.cachedMutationGen != ctx.geometry.mutationGeneration)
+
+            && (ctx.cachedMutationGen >= 0 || ctx.geometry.primitiveCount > 0)
+
+        let atlasStale: Bool
+
+        if let currentAtlasGen = atlasGeneration {
+
+            atlasStale = (ctx.builtAtlasGeneration != currentAtlasGen)
+
+                && (!ctx.vertexChunks.isEmpty || ctx.geometry.primitiveCount > 0)
+
+        } else {
+
+            atlasStale = false
+
+        }
+
+        return RenderContextWorkSnapshot(
 
             regenInFlight: ctx.regenInFlight != nil,
 
@@ -229,7 +249,9 @@ internal enum RenderGate {
 
             generationMismatch: ctx.regenGeneration != ctx.appliedGeneration,
 
-            bridgePending: ctx.bridge.hasPendingWork
+            bridgePending: ctx.bridge.hasPendingWork,
+
+            vertexCacheStale: mutStale || atlasStale
 
         )
 
@@ -409,6 +431,8 @@ public final class EngineLoopController {
 
             interaction.dragActive || interaction.panActive || interaction.touchPanActive
 
+            || engine.camera.isAnimating
+
             || engine.commandProcessor.activeCommand != nil
 
             || engine.commandProcessor.activeFeatureCommand != nil
@@ -427,7 +451,7 @@ public final class EngineLoopController {
 
         lastWakeLogTicks = now
 
-        let snaps = allContexts().map { RenderGate.snapshot(for: $0) }
+        let snaps = allContexts().map { RenderGate.snapshot(for: $0, atlasGeneration: engine.renderer.unifiedAtlas.generation) }
 
         let hasSwap = snaps.contains { $0.pendingVertexSwap }
 
@@ -439,7 +463,9 @@ public final class EngineLoopController {
 
         let hasInflight = snaps.contains { $0.regenInFlight || $0.vertexBuildInFlight }
 
-        print("[RenderWake] deferred-work render swap=\(hasSwap) mismatch=\(hasMismatch) bridge=\(hasBridge) visibleFlag=\(hasVisibleFlag) inflight=\(hasInflight)")
+        let hasStale = snaps.contains { $0.vertexCacheStale }
+
+        print("[RenderWake] deferred-work render swap=\(hasSwap) mismatch=\(hasMismatch) bridge=\(hasBridge) visibleFlag=\(hasVisibleFlag) inflight=\(hasInflight) stale=\(hasStale)")
 
     }
 
@@ -467,13 +493,13 @@ public final class EngineLoopController {
 
         let contexts = allContexts()
 
-        let snaps = contexts.map { RenderGate.snapshot(for: $0) }
+        let snaps = contexts.map { RenderGate.snapshot(for: $0, atlasGeneration: engine.renderer.unifiedAtlas.generation) }
 
         var contextNeedsRender = RenderGate.anyContextNeedsRender(snaps)
 
         if isLispEvaluating,
 
-           snaps.allSatisfy({ $0.generationMismatch && !$0.regenInFlight && !$0.vertexBuildInFlight && !$0.pendingVertexSwap && !$0.bridgePending }) {
+           snaps.allSatisfy({ $0.generationMismatch && !$0.regenInFlight && !$0.vertexBuildInFlight && !$0.pendingVertexSwap && !$0.bridgePending && !$0.vertexCacheStale }) {
 
             // Mismatch alone must not hold the loop at full rate while Lisp
 
@@ -486,6 +512,8 @@ public final class EngineLoopController {
         let visibleFlag = visibleDocuments().contains { $0.needsRegeneration }
 
         return interaction.dragActive || interaction.panActive || interaction.touchPanActive
+
+            || engine.camera.isAnimating
 
             || engine.commandProcessor.activeCommand != nil
 
@@ -525,7 +553,7 @@ public final class EngineLoopController {
 
         var frameCount: Int = 0
 
-        var lastTick: UInt64 = SDL_GetTicks()
+        var lastTickNs: UInt64 = SDL_GetTicksNS()
 
         let targetMs: Double = 1000.0 / 60.0
 
@@ -571,19 +599,15 @@ public final class EngineLoopController {
 
 
 
-            let now = SDL_GetTicks()
-
-            let deltaMs = Double(now &- lastTick)
-
-
+            let nowNs = SDL_GetTicksNS()
 
             // Clamp to 0.0001. If the frame took < 1ms, give ImGui a tiny
 
             // fractional time step so it bypasses the DeltaTime > 0.0f assertion.
 
-            let deltaSec = max(deltaMs / 1000.0, 0.0001)
+            let deltaSec = max(Double(nowNs &- lastTickNs) / 1_000_000_000.0, 0.0001)
 
-            lastTick = now
+            lastTickNs = nowNs
 
 
 
@@ -721,6 +745,12 @@ public final class EngineLoopController {
 
             engine.camera.updateFollow(spriteManager: engine.spriteManager)
 
+            if engine.camera.stepAnimation(deltaSec: deltaSec) {
+
+                framesToRender = max(framesToRender, 2)
+
+            }
+
 
 
             // Autosave tick
@@ -807,7 +837,17 @@ public final class EngineLoopController {
 
                 engine.renderer.render(deltaSec: deltaSec)
 
-                framesToRender -= 1
+                if framesToRender > 0 {
+
+                    framesToRender -= 1
+
+                }
+
+                if engine.renderer.consumeFollowUpRender() {
+
+                    framesToRender = max(framesToRender, 3)
+
+                }
 
             }
 
@@ -821,7 +861,7 @@ public final class EngineLoopController {
 
 
 
-            if sleepMs > 0 && (framesToRender > 0 || postActive) {
+            if sleepMs > 0 && !engine.camera.isAnimating && (framesToRender > 0 || postActive) {
 
                 SDL_Delay(UInt32(sleepMs))
 

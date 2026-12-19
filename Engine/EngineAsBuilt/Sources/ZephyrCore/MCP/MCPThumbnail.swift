@@ -175,6 +175,7 @@ enum MCPChecksum {
             case .aaLine: pipelineName = "aaLine"
             case .textured: pipelineName = "textured"
             case .glyphs: pipelineName = "glyphs"
+            case .gpuStroke: pipelineName = "gpuStroke"
             }
             out.append(MCPBatchChecksum(
                 pipeline: pipelineName, firstVertex: b.firstVertex,

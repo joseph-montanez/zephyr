@@ -7,7 +7,8 @@ struct SdfUniform
 {
     float atlasSize;
     float sdfSpreadPx;
-    float2 _pad;
+    float glyphFadeMinScale;
+    float glyphFadeMaxScale;
 };
 
 struct main0_out
@@ -48,7 +49,10 @@ fragment main0_out main0(main0_in in [[stage_in]],
         out.out_var_SV_Target0 = float4(color.rgb, color.a * aa);
     } else if (in.in_var_MODE == 1) {
         // SDF glyphs: smoothing derives from the uv derivatives (see HLSL).
-        float alpha = smoothstep(0.5f - smoothing, 0.5f + smoothing, sdfDist);
+        float zoomFade = (U.glyphFadeMaxScale > U.glyphFadeMinScale)
+            ? saturate((screenPxPerTexel - U.glyphFadeMinScale) / (U.glyphFadeMaxScale - U.glyphFadeMinScale))
+            : 1.0f;
+        float alpha = smoothstep(0.5f - smoothing, 0.5f + smoothing, sdfDist) * zoomFade;
         out.out_var_SV_Target0 = float4(color.rgb, color.a * alpha);
     } else {
         // Mode 0 (solid) falls through here.

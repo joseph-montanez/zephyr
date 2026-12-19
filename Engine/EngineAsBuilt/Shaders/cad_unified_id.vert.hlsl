@@ -15,6 +15,7 @@ struct VSOutput {
 
 cbuffer CameraUniform : register(b0, space1) {
     float4x4 u_matrix;
+    float4 viewportParams;
 };
 
 VSOutput main(VSInput input) {

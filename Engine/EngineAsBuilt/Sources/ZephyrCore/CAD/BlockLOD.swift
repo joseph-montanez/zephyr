@@ -128,6 +128,65 @@ public enum BlockLOD: Sendable {
         return CurveScreenTessellation.zoomBand(for: pixelsPerUnit)
     }
 
+    /// Exact flip boundary for zoom-gated block auto-collapse, mirroring
+    /// `TextLOD.FlipBoundary`. Avoids regenerating mega-drawings on 2x zoom
+    /// steps where no block insert crosses `collapseThresholdPx`.
+    public struct FlipBoundary: Sendable, Hashable {
+        public var largestCollapsedDiag: Double? = nil
+        public var smallestExpandedDiag: Double? = nil
+
+        public init(
+            largestCollapsedDiag: Double? = nil,
+            smallestExpandedDiag: Double? = nil
+        ) {
+            self.largestCollapsedDiag = largestCollapsedDiag
+            self.smallestExpandedDiag = smallestExpandedDiag
+        }
+
+        public mutating func record(worldDiagonal: Double, collapsed: Bool) {
+            guard worldDiagonal.isFinite, worldDiagonal > 0 else { return }
+            if collapsed {
+                if let prev = largestCollapsedDiag {
+                    if worldDiagonal > prev { largestCollapsedDiag = worldDiagonal }
+                } else {
+                    largestCollapsedDiag = worldDiagonal
+                }
+            } else {
+                if let prev = smallestExpandedDiag {
+                    if worldDiagonal < prev { smallestExpandedDiag = worldDiagonal }
+                } else {
+                    smallestExpandedDiag = worldDiagonal
+                }
+            }
+        }
+
+        public mutating func merge(_ other: FlipBoundary) {
+            if let d = other.largestCollapsedDiag { record(worldDiagonal: d, collapsed: true) }
+            if let d = other.smallestExpandedDiag { record(worldDiagonal: d, collapsed: false) }
+        }
+
+        public func wouldFlip(
+            atDesignZoom designZoom: Double,
+            collapseThresholdPx: Double = BlockLOD.collapseThresholdPx
+        ) -> Bool {
+            guard designZoom.isFinite, designZoom > 0 else { return false }
+            if let collapsed = largestCollapsedDiag, collapsed * designZoom >= collapseThresholdPx {
+                return true
+            }
+            if let expanded = smallestExpandedDiag, expanded * designZoom < collapseThresholdPx {
+                return true
+            }
+            return false
+        }
+    }
+
+    /// Gate for block auto-collapse on mega-drawings. Small/normal drawings
+    /// (<= 50k entities) always allow auto-collapse; larger drawings skip it
+    /// when block inserts represent less than 5% of all entities.
+    public static func shouldAutoCollapse(entityCount: Int, blockInsertCount: Int) -> Bool {
+        entityCount <= 50_000 || blockInsertCount * 20 >= entityCount
+    }
+
     /// Per-regen content census: what the drawing is made of. Drives the
     /// zoom-band regen gates (collapsed blocks by count, hatches by count,
     /// text by exact flip boundary) and the `PerfStats` breakdown.
@@ -139,18 +198,22 @@ public enum BlockLOD: Sendable {
         /// Detached-pass (SHX) text flip boundary for this regen. The TTF
         /// half is merged later during `applySpecs`.
         public var detachedTextFlipBoundary = TextLOD.FlipBoundary()
+        /// Exact block auto-collapse flip boundary for this regen.
+        public var blockFlipBoundary = BlockLOD.FlipBoundary()
         public init(
             blockInserts: Int = 0,
             textEntities: Int = 0,
             hatchEntities: Int = 0,
             dashedEntities: Int = 0,
-            detachedTextFlipBoundary: TextLOD.FlipBoundary = TextLOD.FlipBoundary()
+            detachedTextFlipBoundary: TextLOD.FlipBoundary = TextLOD.FlipBoundary(),
+            blockFlipBoundary: BlockLOD.FlipBoundary = BlockLOD.FlipBoundary()
         ) {
             self.blockInserts = blockInserts
             self.textEntities = textEntities
             self.hatchEntities = hatchEntities
             self.dashedEntities = dashedEntities
             self.detachedTextFlipBoundary = detachedTextFlipBoundary
+            self.blockFlipBoundary = blockFlipBoundary
         }
     }
 

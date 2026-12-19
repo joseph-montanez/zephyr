@@ -13,6 +13,7 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 ### DXF & File Formats
 - **Native DWG lineweights and polyline widths** - direct DWG import now preserves `LWPOLYLINE` constant widths, 2D polyline default start/end widths, and per-entity lineweight overrides, and defaults older R13/R14 drawings without a stored lineweight to `ByLayer` instead of `0.00 mm`.
 - **Native DWG hatch loop flags and island styles** - direct DWG import now reads each hatch's island-detection style and boundary loop flags (including textbox exclusion loops), matching DXF import behavior.
+- **Native DWG tables** - direct DWG import now decodes `ACAD_TABLE`, `TABLESTYLE`, and `CELLSTYLEMAP` records (including cell content formats, overrides, and legacy row styles), so tables with formatting survive a round-trip instead of being skipped.
 - **Nested dimension block offsets and style overrides** - DXF (`12/22/32` clone point) and native DWG dimension insertion offsets are now applied when placing anonymous `*D` dimension blocks so nested dimensions stay aligned with their definition points and keep AutoCAD's cached geometry; regenerated dimensions also honor per-dimension `DSTYLE` overrides (`DIMSCALE`, `DIMASZ`, `DIMTSZ`, `DIMTAD`, and arrowhead block names).
 
 ### Bug Fixes
@@ -32,6 +33,12 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 - **Zoom timing logs** - new `[ZoomPerf]` log lines show where zoom time goes. They split background build time from main-thread time, so slow zoom is easier to find and fix.
 - **Much faster rebuilds on large sheets** - text no longer rebuilds on a single CPU core, and missing fonts are remembered instead of re-checked for every text item. On one large housing plan, rebuilds dropped from about 2.1 seconds to about 0.6 seconds.
 - **Smoother pan and zoom after curve updates** - curves now update in place and keep the fast viewport index. Panning no longer falls back to scanning the whole drawing after each curve refresh.
+- **GPU-expanded strokes and dots** - line segments and screen-space dots are now expanded to quads on the GPU (a new `cad_stroke` pipeline with a 32-byte instance record) instead of being tessellated into geometry on the CPU. This shrinks vertex uploads on stroke-heavy drawings and keeps the fast index scan intact; `ZEPHYR_GPU_STROKES=0` restores the CPU-baked path for A/B comparison.
+- **Chunked vertex and stroke upload** - large buffers upload in fixed-size chunks (up to 4M vertices or stroke instances each) with byte-size budget checks instead of one monolithic allocation, so a single oversized draw no longer refuses to upload or drops work.
+- **Parallel text and curve chunk build** - text glyph and curve tessellation now fan out across CPU cores in cancellable chunks, so background full-detail rebuilds keep the UI responsive on large sheets.
+- **Smooth zoom animation** - wheel zoom eases toward its target and discrete `ZOOM`/view transitions animate with a cubic ease-out, cursor-anchored in log-zoom space; `ZEPHYR_SMOOTH_ZOOM=0` disables it.
+- **Zoom-free full detail** - with `ZEPHYR_ZOOM_FREE_LOD=1`, retained full-detail geometry keeps rendering through zoom instead of swapping LOD bands, eliminating zoom-time rebuild pauses on drawings that fit in the vertex budget.
+- **Clamped GPU viewport/scissor bounds** - viewport and scissor rectangles are clamped inside the render target so DPI rounding, ImGui clip rects, and one-frame resize lags can't produce `x + w > targetWidth` validation failures.
 
 ### Maintenance
 - **Version stamping for updates** - Windows and Linux stage a `VERSION` sidecar read by the app; macOS bundles are stamped from the release tag instead of a hardcoded `1.0`; version tags (`v*.*.*`) now trigger CI and publish stable releases alongside `nightly`. Windows installers gain `CloseApplications`/`RestartApplications` and `/LAUNCH` relaunch after silent update.

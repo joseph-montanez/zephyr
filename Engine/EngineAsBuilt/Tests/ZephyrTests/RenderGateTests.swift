@@ -81,5 +81,33 @@ final class RenderGateTests: XCTestCase {
         XCTAssertTrue(RenderGate.generationMismatchCounts(isLispActivelyEvaluating: false))
         XCTAssertFalse(RenderGate.generationMismatchCounts(isLispActivelyEvaluating: true))
     }
+
+    func testStaleVertexMutationGenAloneNeedsRender() {
+        let ctx = settledContext()
+        ctx.cachedMutationGen = 0
+        ctx.geometry.addLine(x1: 0, y1: 0, x2: 10, y2: 10)
+        let snap = RenderGate.snapshot(for: ctx)
+        XCTAssertTrue(snap.vertexCacheStale)
+        XCTAssertTrue(snap.needsRender)
+    }
+
+    func testUnbuiltNonEmptyGeometryAloneNeedsRender() {
+        let ctx = settledContext()
+        ctx.cachedMutationGen = -1
+        ctx.geometry.addPoint(x: 1, y: 2)
+        let snap = RenderGate.snapshot(for: ctx)
+        XCTAssertTrue(snap.vertexCacheStale)
+        XCTAssertTrue(snap.needsRender)
+    }
+
+    func testStaleAtlasGenerationAloneNeedsRender() {
+        let ctx = settledContext()
+        ctx.builtAtlasGeneration = 0
+        ctx.geometry.addPoint(x: 1, y: 2)
+        ctx.cachedMutationGen = ctx.geometry.mutationGeneration
+        let snap = RenderGate.snapshot(for: ctx, atlasGeneration: 1)
+        XCTAssertTrue(snap.vertexCacheStale)
+        XCTAssertTrue(snap.needsRender)
+    }
 }
 

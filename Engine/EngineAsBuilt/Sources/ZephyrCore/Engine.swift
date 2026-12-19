@@ -1,4 +1,5 @@
 import Foundation
+import CSDL3
 import ImGui
 import SwiftSDL
 import SwiftSDL_image
@@ -468,6 +469,19 @@ public final class PhrostEngine {
             return nil
         }
 
+        // Prevent SDL's default assertion handler from blocking the main thread
+        // with a modal dialog while mouse capture / hidden cursor is active
+        // (e.g. during middle-mouse pan), which freezes the app on Windows.
+        SDL_SetAssertionHandler({ data, _ in
+            if let d = data?.pointee {
+                let fn = d.function.map { String(cString: $0) } ?? "<unknown>"
+                let file = d.filename.map { String(cString: $0) } ?? "<unknown>"
+                let cond = d.condition.map { String(cString: $0) } ?? "<unknown>"
+                print("[SDL Assert] \(fn) (\(file):\(d.linenum)) count=\(d.trigger_count): \(cond)")
+            }
+            return SDL_ASSERTION_ALWAYS_IGNORE
+        }, nil)
+
         if !TTF_Init() {
             print("TTF_Init Error: \(String(cString: SDL_GetError()))")
             SDL_Quit()
@@ -509,7 +523,12 @@ public final class PhrostEngine {
         // Initialize GPU Device. The format follows the platform
         // convention shared with the shader loader (SPIR-V on Linux).
         let formats = EngineRenderer.gpuShaderConvention().format
-        let gpuDevicePtr = SDL_CreateGPUDevice(formats, true, nil)
+        #if DEBUG
+        let gpuDebugMode = true
+        #else
+        let gpuDebugMode = ProcessInfo.processInfo.environment["ZEPHYR_GPU_DEBUG"] == "1"
+        #endif
+        let gpuDevicePtr = SDL_CreateGPUDevice(formats, gpuDebugMode, nil)
 
         guard let gpuDevice = gpuDevicePtr else {
             print("SDL_CreateGPUDevice Error: \(String(cString: SDL_GetError()))")
@@ -726,9 +745,7 @@ public final class PhrostEngine {
         }
         tabManager.applyCameraState = { [weak self] state in
             guard let self = self else { return }
-            self.camera.offset = (state.offsetX, state.offsetY)
-            self.camera.zoom = state.zoom
-            self.camera.rotation = state.rotation
+            self.camera.applyState(state)
         }
         tabManager.captureSelectionState = { [weak self] in
             guard let self = self else { return .empty }
@@ -1076,6 +1093,11 @@ public final class PhrostEngine {
 
     /// Zoom to fit all visible, renderable CAD geometry in the unobscured viewport.
     public func zoomExtents() {
+        zoomExtents(animated: false)
+    }
+
+    /// Zoom to fit all visible, renderable CAD geometry in the unobscured viewport.
+    public func zoomExtents(animated: Bool) {
         guard let bounds = tabManager.activeDocument.renderableWorldBoundingBox() else {
             return
         }
@@ -1111,7 +1133,7 @@ public final class PhrostEngine {
         let fitZoom = min(
             viewportWidth / fittedWidth,
             viewportHeight / fittedHeight)
-        camera.zoom = max(0.000001, min(fitZoom * 0.92, 1e15))
+        let targetZoom = max(0.000001, min(fitZoom * 0.92, 1e15))
 
         let boundsCenterX = (bounds.min.x + bounds.max.x) * 0.5
         let boundsCenterY = (bounds.min.y + bounds.max.y) * 0.5
@@ -1119,16 +1141,22 @@ public final class PhrostEngine {
         let viewportCenterY = viewportY + viewportHeight * 0.5
         let windowCenterX = Double(windowWidth) * 0.5
         let windowCenterY = Double(windowHeight) * 0.5
-        let cameraSpaceX = (viewportCenterX - windowCenterX) / camera.zoom
-        let cameraSpaceY = (viewportCenterY - windowCenterY) / camera.zoom
+        let cameraSpaceX = (viewportCenterX - windowCenterX) / targetZoom
+        let cameraSpaceY = (viewportCenterY - windowCenterY) / targetZoom
         let rotationCos = cos(camera.rotation)
         let rotationSin = sin(camera.rotation)
         let worldShiftX = cameraSpaceX * rotationCos - cameraSpaceY * rotationSin
         let worldShiftY = cameraSpaceX * rotationSin + cameraSpaceY * rotationCos
 
-        camera.offset = (
-            boundsCenterX - worldShiftX,
-            boundsCenterY - worldShiftY)
+        let targetOffsetX = boundsCenterX - worldShiftX
+        let targetOffsetY = boundsCenterY - worldShiftY
+
+        if animated {
+            camera.animateTo(offsetX: targetOffsetX, offsetY: targetOffsetY, zoom: targetZoom)
+        } else {
+            camera.zoom = targetZoom
+            camera.offset = (targetOffsetX, targetOffsetY)
+        }
     }
 
     /// Live camera readout for the `VIEWCTR` / `VIEWSIZE` echo: the world

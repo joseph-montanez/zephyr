@@ -141,7 +141,9 @@ final class CurveLODE2EPerfTests: XCTestCase {
         }
         var slots: [CADRendererBridge.CurveLODSlot] = []
         for plan in full.curvePlans {
-            guard let ids = entityPrimitiveMap[plan.handle], !ids.isEmpty
+            let entityIDs = entityPrimitiveMap[plan.handle] ?? []
+            let ids = CADRendererBridge.curveSlotIDs(for: plan, entityIDs: entityIDs)
+            guard !ids.isEmpty || plan.clipPolygonWorld != nil
             else { continue }
             slots.append(CADRendererBridge.CurveLODSlot(
                 plan: plan, ids: ids,
@@ -152,13 +154,20 @@ final class CurveLODE2EPerfTests: XCTestCase {
         XCTAssertFalse(slots.isEmpty)
         let fullTime = fullComputeTime + fullApplyTime
 
-        // Point budget the full build spent on curve-bearing entities: the
+        // Point budget the full build spent on curve-bearing primitives: the
         // refresh must reproduce exactly this tessellation (same context,
         // same shared budget), never a coarser or finer shadow copy.
-        let curveHandles = Set(full.curvePlans.map { $0.handle })
-        let fullCurvePoints = full.results
-            .filter { curveHandles.contains($0.handle) }
-            .reduce(0) { $0 + $1.specs.reduce(0) { $0 + $1.points.count } }
+        let resultsByHandle = Dictionary(grouping: full.results, by: \.handle)
+        let fullCurvePoints = full.curvePlans.reduce(0) { partial, plan in
+            guard let entityResults = resultsByHandle[plan.handle],
+                  entityResults.count == 1 else { return partial }
+            let specs = entityResults[0].specs
+            return partial + plan.primitives.reduce(0) { inner, prim in
+                guard prim.specRange.lowerBound >= 0,
+                      prim.specRange.upperBound <= specs.count else { return inner }
+                return inner + specs[prim.specRange].reduce(0) { $0 + $1.points.count }
+            }
+        }
 
         // Measured curve-only settle at band B (median of 3 crossings),
         // split into re-tessellation compute and geometry apply.

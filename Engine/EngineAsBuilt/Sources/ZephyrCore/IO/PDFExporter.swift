@@ -1116,6 +1116,9 @@ public enum PDFExporter {
                     styleName = nil
                 }
                 let textStyle = CADTextStyle.resolve(styleName, in: document.textStyles)
+                if CADFontManager.hasMissingBigFont(for: textStyle, formatted: formatted) {
+                    continue
+                }
                 let fontFile = CADFontManager.resolveTextStyleFont(
                     styleName: styleName,
                     textStyleFonts: document.textStyleFonts)

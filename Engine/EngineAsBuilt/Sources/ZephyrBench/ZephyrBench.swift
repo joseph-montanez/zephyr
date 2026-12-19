@@ -142,14 +142,202 @@ enum Cases {
             print("skipped: no such file \(path)")
             return ""
         }
-        let imported = try DWGFileIO.syncReadImport(url: URL(fileURLWithPath: path))
+        let url = URL(fileURLWithPath: path)
+        let imported: DXFImportResult
+        var reportLines: [String] = []
+        if DWGBackend.useNative {
+            let (result, report) = try NativeDWGCodec.readImportWithReport(from: url)
+            imported = result
+            reportLines.append(
+                "buildReport: decoded=\(report.decodedEntities) layers=\(report.decodedLayers)"
+                + " blocks=\(report.decodedBlocks) failed=\(report.failedRecords)"
+                + " handleMismatches=\(report.handleMismatches) invisible=\(report.invisibleEntities)")
+            let skipped = report.skippedByType
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key):\($0.value)" }
+                .joined(separator: ",")
+            reportLines.append("skippedByType: \(skipped)")
+        } else {
+            imported = try DWGFileIO.syncReadImport(url: url)
+        }
         var lines: [String] = []
         lines.append("file: \((path as NSString).lastPathComponent)")
+        lines.append("backend: \(DWGBackend.current.rawValue)")
+        lines.append(contentsOf: reportLines)
         lines.append(contentsOf: canonicalDocumentLines(
             layers: imported.layers,
             blocks: imported.blocks,
             entities: imported.entities))
+        lines.append(contentsOf: renderedBoundsLines(imported: imported))
         return lines.joined(separator: "\n")
+    }
+
+    /// Rendered model bounds (the box `zoomExtents` fits, block
+    /// instances expanded) plus the entities that set each edge.
+    /// Bench-only diagnostic: not part of the shared canonical lines,
+    /// so DXF goldens are unaffected.
+    static func renderedBoundsLines(imported: DXFImportResult) -> [String] {
+        func fmt(_ v: Double) -> String { String(format: "%.3f", v) }
+        var lines: [String] = []
+        if let saved = imported.modelSavedView {
+            lines.append(
+                "modelSavedView: center=(\(fmt(saved.centerX)),\(fmt(saved.centerY)))"
+                + " height=\(fmt(saved.height))")
+        } else {
+            lines.append("modelSavedView: none")
+        }
+        let document = CADDocument()
+        document.textStyles = imported.textStyles
+        document.importLayersBlocksEntities(
+            layers: imported.layers,
+            blocks: imported.blocks,
+            entities: imported.entities)
+        if let bounds = document.renderableWorldBoundingBox() {
+            lines.append(
+                "renderedBounds: min=(\(fmt(bounds.min.x)),\(fmt(bounds.min.y)),\(fmt(bounds.min.z)))"
+                + " max=(\(fmt(bounds.max.x)),\(fmt(bounds.max.y)),\(fmt(bounds.max.z)))")
+        } else {
+            lines.append("renderedBounds: none")
+        }
+        let layerNamesByID = Dictionary(
+            uniqueKeysWithValues: imported.layers.map { ($0.handle, $0.name) })
+        let blockNamesByID = Dictionary(
+            uniqueKeysWithValues: imported.blocks.map { ($0.handle, $0.name) })
+        func describe(_ entity: CADEntity) -> String {
+            let kind = entity.localGeometry?.first
+                .map { Self.primitiveCaseName($0) } ?? "block-instance"
+            var handle = "-"
+            if case .string(let dxfHandle)? = entity.xdata["dxf.handle"] {
+                handle = dxfHandle
+            }
+            let bb = entity.worldBoundingBox
+            let box = bb.map {
+                "(\(fmt($0.min.x)),\(fmt($0.min.y)))-(\(fmt($0.max.x)),\(fmt($0.max.y)))"
+            } ?? "-"
+            return "kind=\(kind) handle=\(handle)"
+                + " layer=\(layerNamesByID[entity.layerID] ?? "?")"
+                + " block=\(entity.blockID.flatMap { blockNamesByID[$0] } ?? "-")"
+                + " bbox=\(box)"
+        }
+        var edges: [(label: String, entity: CADEntity?, value: Double)] = [
+            ("edgeMinX", nil, .infinity),
+            ("edgeMaxX", nil, -.infinity),
+            ("edgeMinY", nil, .infinity),
+            ("edgeMaxY", nil, -.infinity),
+        ]
+        for entity in document.entitiesView {
+            guard let bb = entity.worldBoundingBox else { continue }
+            if bb.min.x < edges[0].value { edges[0] = ("edgeMinX", entity, bb.min.x) }
+            if bb.max.x > edges[1].value { edges[1] = ("edgeMaxX", entity, bb.max.x) }
+            if bb.min.y < edges[2].value { edges[2] = ("edgeMinY", entity, bb.min.y) }
+            if bb.max.y > edges[3].value { edges[3] = ("edgeMaxY", entity, bb.max.y) }
+        }
+        for edge in edges {
+            guard let entity = edge.entity else { continue }
+            lines.append("\(edge.label): \(describe(entity))")
+        }
+        return lines
+    }
+
+    /// Dump one imported entity by DXF/DWG hex handle (both backends)
+    /// for differential debugging: transform, geometry, bounds, xdata.
+    static func dwgEntity(path: String, handle: String) throws {
+        let target = handle.uppercased()
+        let imported = try DWGFileIO.syncReadImport(url: URL(fileURLWithPath: path))
+        let layerNamesByID = Dictionary(
+            uniqueKeysWithValues: imported.layers.map { ($0.handle, $0.name) })
+        let blockNamesByID = Dictionary(
+            uniqueKeysWithValues: imported.blocks.map { ($0.handle, $0.name) })
+        func fmt(_ v: Double) -> String { String(format: "%.6f", v) }
+        var found = 0
+        func dump(_ entity: CADEntity, view: String) {
+            guard case .string(let dxfHandle)? = entity.xdata["dxf.handle"],
+                  dxfHandle.uppercased() == target else { return }
+            found += 1
+            print("backend: \(DWGBackend.current.rawValue)")
+            print("view: \(view)")
+            print("handle: \(dxfHandle)")
+            print("layer: \(layerNamesByID[entity.layerID] ?? "?")")
+            print("block: \(entity.blockID.flatMap { blockNamesByID[$0] } ?? "-")")
+            let t = entity.transform
+            print("transform.position: (\(fmt(t.position.x)),\(fmt(t.position.y)),\(fmt(t.position.z)))")
+            print("transform: \(String(describing: t))")
+            if let bb = entity.worldBoundingBox {
+                print("worldBoundingBox: min=(\(fmt(bb.min.x)),\(fmt(bb.min.y)),\(fmt(bb.min.z))) max=(\(fmt(bb.max.x)),\(fmt(bb.max.y)),\(fmt(bb.max.z)))")
+            } else {
+                print("worldBoundingBox: none")
+            }
+            if let lb = entity.localBoundingBox {
+                print("localBoundingBox: min=(\(fmt(lb.min.x)),\(fmt(lb.min.y)),\(fmt(lb.min.z))) max=(\(fmt(lb.max.x)),\(fmt(lb.max.y)),\(fmt(lb.max.z)))")
+            }
+            for (i, prim) in (entity.localGeometry ?? []).enumerated() {
+                print("prim[\(i)]: \(String(describing: prim))")
+            }
+            for key in entity.xdata.keys.sorted() {
+                print("xdata \(key): \(String(describing: entity.xdata[key]!))")
+            }
+        }
+        for entity in imported.entities { dump(entity, view: "entities") }
+        for view in imported.views {
+            for entity in view.entities { dump(entity, view: view.name) }
+        }
+        print("matches: \(found)")
+    }
+
+    /// DWG block-header owned-entity membership probe: which block
+    /// headers' owned-entity handle lists contain each requested
+    /// handle (AutoCAD iterates these lists, not owner back-refs).
+    static func dwgOwned(path: String, handles: String) throws {
+        let bytes = [UInt8](try Data(contentsOf: URL(fileURLWithPath: path)))
+        let info = try DWGFileHeader.parseHeaderInfo(bytes: bytes)
+        let objectsData = try DWGSectionReader.extract(
+            bytes: bytes, info: info, name: "AcDb:AcDbObjects").data
+        let handlesData = try DWGSectionReader.extract(
+            bytes: bytes, info: info, name: "AcDb:Handles").data
+        let handleMap = try DWGHandleReader.readHandles(data: handlesData)
+        let baseOffset: Int64 = info.sectionLocators.isEmpty ? 0 : info.objectsBaseOffset
+        let reader = DWGObjectReader(
+            data: objectsData, tier: info.tier,
+            dxfVersionRaw: info.versionString,
+            handleMap: handleMap, objectsBaseOffset: baseOffset)
+        let targets = handles.split(separator: ",")
+            .compactMap { UInt64($0.trimmingCharacters(in: .whitespaces), radix: 16) }
+        var blockControl: (entries: [UInt64], modelSpace: UInt64, paperSpace: UInt64)?
+        var headers: [(handle: UInt64, data: DWGBlockHeaderData)] = []
+        for (handle, offset) in reader.handlesByOffset() {
+            guard let record = try? reader.readRecordAt(offset: offset) else { continue }
+            let merged = record.reader
+            if record.typeCode == DWGObjectType.blockControl {
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: record.typeCode)
+                blockControl = DWGTableDecoders.readBlockControl(merged)
+            } else if record.typeCode == DWGObjectType.blockHeader {
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: record.typeCode)
+                let data = DWGTableDecoders.readBlockHeader(
+                    merged, r2000Plus: reader.r2000Plus,
+                    r2004Plus: reader.r2004Plus, r2007Plus: reader.r2007Plus,
+                    r13_15Only: info.tier == .ac12 || info.tier == .ac15)
+                if !merged.hasError { headers.append((handle, data)) }
+            }
+        }
+        func hex(_ v: UInt64) -> String { String(v, radix: 16).uppercased() }
+        print("file: \((path as NSString).lastPathComponent)")
+        if let control = blockControl {
+            print("blockControl: model=\(hex(control.modelSpace)) paper=\(hex(control.paperSpace)) regular=\(control.entries.count)")
+        }
+        print("blockHeaders decoded: \(headers.count)")
+        for header in headers
+        where header.handle == blockControl?.modelSpace
+            || header.handle == blockControl?.paperSpace {
+            print("space \(header.data.name) [\(hex(header.handle))]: owned=\(header.data.entityHandles.count) anonymous=\(header.data.anonymous) xref=\(header.data.isXref)")
+        }
+        let totalOwned = headers.reduce(0) { $0 + $1.data.entityHandles.count }
+        print("total owned references across headers: \(totalOwned)")
+        for target in targets {
+            let owners = headers
+                .filter { $0.data.entityHandles.contains(target) }
+                .map { "\($0.data.name)[\(hex($0.handle))]" }
+            print("target \(hex(target)): inHandleMap=\(handleMap[target] != nil) owners=\(owners.isEmpty ? "NONE" : owners.joined(separator: ","))")
+        }
     }
 
     static func dwgDigest(path: String, printDigest: Bool = true) throws -> String {
@@ -630,6 +818,18 @@ struct ZephyrBench {
                 index += 1
                 let path = index < arguments.count ? arguments[index] : ""
                 run("dwg-digest") { _ = try Cases.dwgDigest(path: path) }
+            case "dwg-entity":
+                index += 1
+                let path = index < arguments.count ? arguments[index] : ""
+                index += 1
+                let handle = index < arguments.count ? arguments[index] : ""
+                run("dwg-entity") { try Cases.dwgEntity(path: path, handle: handle) }
+            case "dwg-owned":
+                index += 1
+                let path = index < arguments.count ? arguments[index] : ""
+                index += 1
+                let handles = index < arguments.count ? arguments[index] : ""
+                run("dwg-owned") { try Cases.dwgOwned(path: path, handles: handles) }
             case "dwg-backend":
                 if index + 1 < arguments.count,
                    let backend = DWGBackend(rawValue: arguments[index + 1]) {

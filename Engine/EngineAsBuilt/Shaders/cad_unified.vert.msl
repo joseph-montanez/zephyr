@@ -9,6 +9,7 @@ struct type_UBO
     uint hiddenHandleCount;
     uint3 hiddenPadding;
     uint4 hiddenHandles[4];
+    float4 viewportParams;
 };
 
 struct main0_out

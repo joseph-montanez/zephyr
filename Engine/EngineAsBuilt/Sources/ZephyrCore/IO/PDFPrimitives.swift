@@ -400,6 +400,9 @@ enum PDFPrimitives {
         // style, never the simplex.shx filename fallback that would force
         // SHX strokes for style-less primitives such as ACAD_TABLE cells.
         let resolvedTextStyle = CADTextStyle.resolve(style, in: document.textStyles)
+        if CADFontManager.hasMissingBigFont(for: resolvedTextStyle, formatted: formatted) {
+            return
+        }
         let styleRef: String = {
             if let formatted, !formatted.defaultFont.isEmpty { return formatted.defaultFont }
             if let style, !style.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return style }

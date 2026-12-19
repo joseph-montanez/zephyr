@@ -170,7 +170,8 @@ struct TabBarUI {
                         isActive: isActive,
                         tabItemClicked: tabItemClicked,
                         tabItemVisible: tabVisible,
-                        activeTabIsFloated: activeTabIsFloated
+                        activeTabIsFloated: activeTabIsFloated,
+                        forceSelectingNewTab: shouldForceSelection
                     ) {
                         requestedActivateIndex = i
                     }

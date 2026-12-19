@@ -43,4 +43,24 @@ final class TabBarActivationPolicyTests: XCTestCase {
             activeTabIsFloated: true
         ))
     }
+
+    func testVisibleTabDoesNotBounceWhileForceSelectingNewTab() {
+        XCTAssertFalse(TabBarActivationPolicy.shouldActivateTab(
+            isActive: false,
+            tabItemClicked: false,
+            tabItemVisible: true,
+            activeTabIsFloated: false,
+            forceSelectingNewTab: true
+        ))
+    }
+
+    func testClickedTabStillActivatesWhileForceSelectingNewTab() {
+        XCTAssertTrue(TabBarActivationPolicy.shouldActivateTab(
+            isActive: false,
+            tabItemClicked: true,
+            tabItemVisible: false,
+            activeTabIsFloated: false,
+            forceSelectingNewTab: true
+        ))
+    }
 }

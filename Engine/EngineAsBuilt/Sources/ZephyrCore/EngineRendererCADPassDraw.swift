@@ -25,6 +25,12 @@ extension EngineRenderer {
         assert(actual == expected, "Swapchain format mismatch in \(label): pipelines built for \(expected), window uses \(actual)")
     }
 
+    private enum BoundChunkBuffer {
+        case none
+        case vertex
+        case stroke
+    }
+
     /// Draw one chunk list into an open CAD color render pass.
     internal func drawCADChunks(
         _ chunks: [WindowRenderContext.VertexGPUChunk],
@@ -35,18 +41,37 @@ extension EngineRenderer {
         // Fragment uniform + atlas sampler for the uber-shader draws.
         // Pushed/bound once per pass; the binding is re-established after
         // any textured batch rebinds slot 0 (tracked via atlasBound).
+        let gpuGlyphFade = usesGPUStrokes && usesFullDrawingRetention && usesZoomFreeFullDetail
         var uniform = UnifiedFragUniform(
             atlasSize: Float(UnifiedAtlas.size),
-            sdfSpreadPx: unifiedAtlas.sdfSpreadPx)
+            sdfSpreadPx: unifiedAtlas.sdfSpreadPx,
+            glyphFadeMinScale: gpuGlyphFade ? (3.0 / 64.0) : 0.0,
+            glyphFadeMaxScale: gpuGlyphFade ? (5.0 / 64.0) : 0.0)
         SDL_PushGPUFragmentUniformData(
             cmd, 0, &uniform, UInt32(MemoryLayout<UnifiedFragUniform>.size))
         var atlasBound = false
         var lastBoundPipeline: CADPipelineType? = nil
         for chunk in chunks {
-            guard let vertexBuf = chunk.buffer else { continue }
-            var vertexBinding = SDL_GPUBufferBinding(buffer: vertexBuf, offset: 0)
-            SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1)
+            var boundBuffer: BoundChunkBuffer = .none
             for (bi, batch) in chunk.batches.enumerated() {
+                if batch.pipelineType == .gpuStroke {
+                    guard let strokeBuf = chunk.strokeBuffer,
+                          let strokePipe = cadStrokePipeline else { continue }
+                    if boundBuffer != .stroke {
+                        var strokeBinding = SDL_GPUBufferBinding(buffer: strokeBuf, offset: 0)
+                        SDL_BindGPUVertexBuffers(renderPass, 0, &strokeBinding, 1)
+                        boundBuffer = .stroke
+                    }
+                    if lastBoundPipeline != .gpuStroke {
+                        SDL_BindGPUGraphicsPipeline(renderPass, strokePipe)
+                        lastBoundPipeline = .gpuStroke
+                    }
+                    SDL_DrawGPUPrimitives(renderPass, 6, batch.vertexCount, 0, batch.firstVertex)
+                    _statUnifiedDraws += 1
+                    continue
+                }
+
+                guard let vertexBuf = chunk.buffer else { continue }
                 var batchTexture: OpaquePointer? = nil
                 if batch.pipelineType == .textured {
                     guard batch.entityIndex != 0,
@@ -55,12 +80,18 @@ extension EngineRenderer {
                           let tex = chunk.batchTextures[bi] else { continue }
                     batchTexture = tex
                 }
+                if boundBuffer != .vertex {
+                    var vertexBinding = SDL_GPUBufferBinding(buffer: vertexBuf, offset: 0)
+                    SDL_BindGPUVertexBuffers(renderPass, 0, &vertexBinding, 1)
+                    boundBuffer = .vertex
+                }
                 let pipeline: OpaquePointer?
                 switch batch.pipelineType {
                 case .point: pipeline = cadPointPipeline
                 case .triangle, .aaLine, .glyphs: pipeline = cadTrianglePipeline
                 case .line: pipeline = cadLinePipeline
                 case .textured: pipeline = cadTexturedPipeline
+                case .gpuStroke: pipeline = cadStrokePipeline
                 }
                 if lastBoundPipeline != batch.pipelineType {
                     SDL_BindGPUGraphicsPipeline(renderPass, pipeline)
@@ -96,15 +127,36 @@ extension EngineRenderer {
     ) {
         var lastBoundType: CADPipelineType? = nil
         for chunk in chunks {
-            guard let chunkBuf = chunk.buffer else { continue }
-            var vertexBinding = SDL_GPUBufferBinding(buffer: chunkBuf, offset: 0)
-            SDL_BindGPUVertexBuffers(pickPass, 0, &vertexBinding, 1)
+            var boundBuffer: BoundChunkBuffer = .none
             for batch in chunk.batches {
+                if batch.pipelineType == .gpuStroke {
+                    guard let strokeBuf = chunk.strokeBuffer,
+                          let strokePipe = cadIDStrokePipeline else { continue }
+                    if boundBuffer != .stroke {
+                        var strokeBinding = SDL_GPUBufferBinding(buffer: strokeBuf, offset: 0)
+                        SDL_BindGPUVertexBuffers(pickPass, 0, &strokeBinding, 1)
+                        boundBuffer = .stroke
+                    }
+                    if lastBoundType != .gpuStroke {
+                        SDL_BindGPUGraphicsPipeline(pickPass, strokePipe)
+                        lastBoundType = .gpuStroke
+                    }
+                    SDL_DrawGPUPrimitives(pickPass, 6, batch.vertexCount, 0, batch.firstVertex)
+                    continue
+                }
+
+                guard let chunkBuf = chunk.buffer else { continue }
+                if boundBuffer != .vertex {
+                    var vertexBinding = SDL_GPUBufferBinding(buffer: chunkBuf, offset: 0)
+                    SDL_BindGPUVertexBuffers(pickPass, 0, &vertexBinding, 1)
+                    boundBuffer = .vertex
+                }
                 let pipe: OpaquePointer?
                 switch batch.pipelineType {
                 case .line: pipe = cadIDLinePipeline
                 case .point: pipe = cadIDPointPipeline
                 case .triangle, .aaLine, .textured, .glyphs: pipe = cadIDPipeline
+                case .gpuStroke: pipe = cadIDStrokePipeline
                 }
                 if lastBoundType != batch.pipelineType {
                     SDL_BindGPUGraphicsPipeline(pickPass, pipe)

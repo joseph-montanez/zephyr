@@ -1,4 +1,4 @@
-# compile.ps1
+﻿# compile.ps1
 # This script forces PowerShell to execute the build inside an initialized MSVC CMD context.
 # Usage: .\compile.ps1 [-Release] [-DevRoot "D:\workspace"]
 
@@ -197,6 +197,9 @@ if ($dxcCandidates) {
         "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad_unified_id.vert.dxil`" `"$swiftBuildDir\Shaders\cad_unified_id.vert.hlsl`"",
         "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_unified_id.frag.dxil`" `"$swiftBuildDir\Shaders\cad_unified_id.frag.hlsl`"",
         "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_unified_textured.frag.dxil`" `"$swiftBuildDir\Shaders\cad_unified_textured.frag.hlsl`"",
+        "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad_stroke.vert.dxil`" `"$swiftBuildDir\Shaders\cad_stroke.vert.hlsl`"",
+        "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\cad_stroke.frag.dxil`" `"$swiftBuildDir\Shaders\cad_stroke.frag.hlsl`"",
+        "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\cad_stroke_id.vert.dxil`" `"$swiftBuildDir\Shaders\cad_stroke_id.vert.hlsl`"",
         "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$dllDest\imgui.vert.dxil`" `"$swiftBuildDir\Shaders\imgui.vert.hlsl`"",
         "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$dllDest\imgui.frag.dxil`" `"$swiftBuildDir\Shaders\imgui.frag.hlsl`""
     )

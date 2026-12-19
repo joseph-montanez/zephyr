@@ -304,7 +304,7 @@
         Zephyr is free, open-source (GPL v3) 2D drafting software in active development — v0.1, updated nightly. It is not finished, and it is not the right move for every AutoCAD LT seat today.
       </p>
       <p style="margin:0;">
-        So here is the honest version, role by role: what works now, what to check on your own files before you rely on it, and where you should keep LT for the time being. Status as of November 2026; this page changes as the software does.
+        So here is the honest version, role by role: what works now, what to check on your own files before you rely on it, and where you should keep LT for the time being. Status as of December 2026; this page changes as the software does.
       </p>
     </div>
     <p style="font-size:14px; line-height:1.6; color:var(--text-3); max-width:820px; margin:0 0 56px;">
@@ -325,7 +325,7 @@
           <div style="font-family:'Geist Mono'; font-size:11px; color:var(--accent); margin-bottom:8px;">WORKS IN ZEPHYR TODAY</div>
           <p style="margin:0 0 20px;">The aliases your fingers know (<span style="font-family:'Geist Mono'; font-size:13px;">L · PL · C · REC · M · O · TR · J · MI · S · BR · EX</span> and the rest), snaps with aspect spacing, polar and object-snap tracking, selection cycling, grips, layers with viewport overrides plus multi-select and bulk actions, blocks with in-place editing (<span style="font-family:'Geist Mono'; font-size:13px;">BEDIT</span>) and a <span style="font-family:'Geist Mono'; font-size:13px;">BLOCKSPALETTE</span> library with previews and search, dimensions, multileaders, tables, layouts, and <span style="font-family:'Geist Mono'; font-size:13px;">PLOT</span>/<span style="font-family:'Geist Mono'; font-size:13px;">PUBLISH</span> to PDF — including Model-space plotting and batch <span style="font-family:'Geist Mono'; font-size:13px;">PUBLISH</span>. DWG and DXF round-trip; core AutoLISP routines run.</p>
           <div style="font-family:'Geist Mono'; font-size:11px; color:var(--accent); margin-bottom:8px;">CHECK BEFORE YOU RELY ON IT</div>
-          <p style="margin:0;">DWG needs a one-time ODA converter install (<span style="font-family:'Geist Mono'; font-size:13px;">INSTALLODA</span>) — native in-process DWG is on the roadmap, not shipped. Test-plot a sheet with your own CTB/STB tables, and work on copies while you learn where the rough edges are. Nightly builds move fast.</p>
+          <p style="margin:0;">DWG reads and writes natively in-process (R12–R2018) with no external converter install; if a tricky file disagrees, <span style="font-family:'Geist Mono'; font-size:13px;">DWGBACKEND</span> can still switch to the optional ODA FileConverter (<span style="font-family:'Geist Mono'; font-size:13px;">INSTALLODA</span>) to compare. Test-plot a sheet with your own CTB/STB tables, and work on copies while you learn where the rough edges are. Nightly builds move fast.</p>
         </div>
       </div>
 
@@ -398,7 +398,6 @@
       <div style="border:1px solid var(--border-soft); border-radius:12px; padding:28px; background:var(--bg-elev);">
         <div style="font-size:17px; font-weight:600; margin-bottom:14px;">Not ready yet — for every role</div>
         <ul style="list-style:none; padding:0; margin:0; display:flex; flex-direction:column; gap:10px; font-size:14px; line-height:1.55; color:var(--text-2);">
-          <li style="display:flex; gap:10px;"><span style="color:var(--text-3); flex-shrink:0;">—</span><span><strong style="color:var(--text); font-weight:500;">Native DWG.</strong> Today DWG goes through the ODA FileConverter (one install command). An in-process Swift DWG codec is planned.</span></li>
           <li style="display:flex; gap:10px;"><span style="color:var(--text-3); flex-shrink:0;">—</span><span><strong style="color:var(--text); font-weight:500;">REFEDIT</strong> in-place editing of referenced drawings.</span></li>
           <li style="display:flex; gap:10px;"><span style="color:var(--text-3); flex-shrink:0;">—</span><span><strong style="color:var(--text); font-weight:500;">AutoLISP Tier 2.</strong> DCL dialogs, reactors and most of the <span style="font-family:'Geist Mono'; font-size:12px;">vla-*</span>/<span style="font-family:'Geist Mono'; font-size:12px;">vlax-*</span> object model report clean errors today instead of running.</span></li>
           <li style="display:flex; gap:10px;"><span style="color:var(--text-3); flex-shrink:0;">—</span><span><strong style="color:var(--text); font-weight:500;">DWF/DGN underlays</strong> parse but don't render; PDF underlays don't re-render on zoom.</span></li>
@@ -418,7 +417,7 @@
     </div>
 
     <p style="font-size:13px; line-height:1.6; color:var(--text-3); margin:28px 0 0; max-width:820px;">
-      Runs natively on macOS (Metal, universal binary), Windows (Direct3D 12, x64 and ARM64 — including Snapdragon/Surface machines) and Linux (Vulkan, x64 and ARM64; AppImage, Flatpak, Snap or portable zip). Portable downloads, no account, no telemetry. Other free 2D tools are worth your time too — QCAD, LibreCAD, FreeCAD and SolveSpace among them; try more than one on the same pilot job and keep the one that survives your files.
+      Runs natively on macOS (Metal, universal binary), Windows (Direct3D 12, x64 and ARM64 — including Snapdragon/Surface machines) and Linux (Vulkan, x64 and ARM64; AppImage, Flatpak, Snap or portable zip). Portable downloads, no account, no telemetry. Other free 2D tools are worth your time too — QCAD, LibreCAD, FreeCAD, SolveSpace, CADCraft and DraftCraft among them; try more than one on the same pilot job and keep the one that survives your files.
     </p>
   </div>
 </section>
@@ -440,7 +439,7 @@
           <span style="font-family:'Geist Mono'; font-size:10px; padding:2px 7px; background:var(--accent); color:var(--navy); border-radius:3px;">IMPORT</span>
           <span style="font-family:'Geist Mono'; font-size:10px; padding:2px 7px; background:var(--accent); color:var(--navy); border-radius:3px;">EXPORT</span>
         </div>
-        <div style="font-size:13px; color:var(--text-2); line-height:1.5;">Read/write via ODA FileConverter. All entity types, blocks, layers, text styles, hatches.</div>
+        <div style="font-size:13px; color:var(--text-2); line-height:1.5;">Native pure‑Swift read/write (R12–R2018) — no external converter needed. Optional ODA fallback via <span style="font-family:'Geist Mono'; font-size:12px;">DWGBACKEND</span>.</div>
       </div>
       <div style="border:1px solid var(--border-soft); border-radius:12px; padding:24px; background:var(--bg-elev);">
         <div style="font-family:'Geist Mono'; font-size:32px; font-weight:500; letter-spacing:-0.02em;">DXF</div>

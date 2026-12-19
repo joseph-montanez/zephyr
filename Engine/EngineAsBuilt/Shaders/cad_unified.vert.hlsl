@@ -20,6 +20,7 @@ cbuffer CameraUniform : register(b0, space1) {
     uint hiddenHandleCount;
     uint3 hiddenPadding;
     uint4 hiddenHandles[4]; // 16 hidden entities max
+    float4 viewportParams;  // x = viewportW_px, y = viewportH_px, z = aaEnabled, w = widthScale
 };
 
 VSOutput main(VSInput input) {

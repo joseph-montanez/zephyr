@@ -38,9 +38,10 @@ public enum TabBarActivationPolicy {
         isActive: Bool,
         tabItemClicked: Bool,
         tabItemVisible: Bool,
-        activeTabIsFloated: Bool
+        activeTabIsFloated: Bool,
+        forceSelectingNewTab: Bool = false
     ) -> Bool {
-        !isActive && (tabItemClicked || (tabItemVisible && !activeTabIsFloated))
+        !isActive && (tabItemClicked || (tabItemVisible && !activeTabIsFloated && !forceSelectingNewTab))
     }
 }
 

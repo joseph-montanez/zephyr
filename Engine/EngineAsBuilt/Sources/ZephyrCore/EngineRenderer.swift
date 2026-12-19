@@ -52,6 +52,33 @@ struct CameraUniformData {
 
     var h30: UInt32 = 0, h31: UInt32 = 0, h32: UInt32 = 0, h33: UInt32 = 0
 
+    var viewportW: Float = 1
+    var viewportH: Float = 1
+    var aaEnabled: Float = 0
+    var widthScale: Float = 1
+
+}
+
+struct PickUniformData {
+    var m00: Float = 0, m01: Float = 0, m02: Float = 0, m03: Float = 0
+    var m10: Float = 0, m11: Float = 0, m12: Float = 0, m13: Float = 0
+    var m20: Float = 0, m21: Float = 0, m22: Float = 0, m23: Float = 0
+    var m30: Float = 0, m31: Float = 0, m32: Float = 0, m33: Float = 0
+    var viewportW: Float = 9
+    var viewportH: Float = 9
+    var aaEnabled: Float = 0
+    var widthScale: Float = 1
+
+    init(matrix: [Float], viewportW: Float, viewportH: Float, aaEnabled: Float = 0, widthScale: Float = 1) {
+        m00 = matrix[0]; m01 = matrix[1]; m02 = matrix[2]; m03 = matrix[3]
+        m10 = matrix[4]; m11 = matrix[5]; m12 = matrix[6]; m13 = matrix[7]
+        m20 = matrix[8]; m21 = matrix[9]; m22 = matrix[10]; m23 = matrix[11]
+        m30 = matrix[12]; m31 = matrix[13]; m32 = matrix[14]; m33 = matrix[15]
+        self.viewportW = viewportW
+        self.viewportH = viewportH
+        self.aaEnabled = aaEnabled
+        self.widthScale = widthScale
+    }
 }
 
 
@@ -226,6 +253,12 @@ public final class EngineRenderer {
 
     internal var cadUnifiedIDVertShader: OpaquePointer?
 
+    internal var cadStrokeVertShader: OpaquePointer?
+
+    internal var cadStrokeFragShader: OpaquePointer?
+
+    internal var cadStrokeIDVertShader: OpaquePointer?
+
     internal var imguiVertShader: OpaquePointer?
 
     internal var imguiFragShader: OpaquePointer?
@@ -239,6 +272,10 @@ public final class EngineRenderer {
     internal var cadTrianglePipeline: OpaquePointer?
 
     internal var cadTexturedPipeline: OpaquePointer?
+
+    internal var cadStrokePipeline: OpaquePointer?
+
+    internal var cadIDStrokePipeline: OpaquePointer?
 
     /// Swapchain pixel format the pipelines were built for. Step 1 asserts
     /// aux windows share the primary format instead of assuming one global
@@ -315,6 +352,28 @@ public final class EngineRenderer {
 
 
 
+    private static let envHairlineQuads: Bool = ProcessInfo.processInfo.environment["ZEPHYR_HAIRLINE_QUADS"] != "0"
+    private static let envGPUStrokes: Bool = ProcessInfo.processInfo.environment["ZEPHYR_GPU_STROKES"] != "0"
+    private static let envFullDrawing: Bool = ProcessInfo.processInfo.environment["ZEPHYR_FULL_DRAWING"] != "0"
+    private static let envBatchCoalescing: Bool = ProcessInfo.processInfo.environment["ZEPHYR_COALESCE_BATCHES"] != "0"
+    private static let envZoomFreeFullDetail: Bool = ProcessInfo.processInfo.environment["ZEPHYR_ZOOM_FREE_LOD"] != "0"
+    private static let envDebugRenderWake: Bool = ProcessInfo.processInfo.environment["ZEPHYR_DEBUG_RENDERWAKE"] != nil
+    private static let envFullDrawingBudget: Int = {
+        if let raw = ProcessInfo.processInfo.environment["ZEPHYR_FULL_DRAWING_BUDGET"],
+           let parsed = Int(raw), parsed > 0 {
+            return parsed
+        }
+        return defaultFullDrawingElementBudget
+    }()
+    internal static let defaultStaticFullDetailEntityLimit = 50_000
+    private static let envStaticFullDetailEntityLimit: Int = {
+        if let raw = ProcessInfo.processInfo.environment["ZEPHYR_STATIC_FULL_DETAIL_ENTITIES"],
+           let parsed = Int(raw), parsed > 0 {
+            return parsed
+        }
+        return defaultStaticFullDetailEntityLimit
+    }()
+
     /// Thin (hairline) strokes render as 1px world-space quads through the
     /// triangle pipeline instead of 1px LINELIST lines. Widths are baked
     /// per-vertex, so this is what lets consecutive same-pipeline runs
@@ -324,7 +383,70 @@ public final class EngineRenderer {
     internal var usesTriangleHairlines: Bool {
         // Diagnostic override: ZEPHYR_HAIRLINE_QUADS=0 restores the old
         // 1px LINELIST path for A/B comparison against quad tessellation.
-        ProcessInfo.processInfo.environment["ZEPHYR_HAIRLINE_QUADS"] != "0"
+        Self.envHairlineQuads
+    }
+
+    internal var usesGPUStrokes: Bool {
+        // Diagnostic override: ZEPHYR_GPU_STROKES=0 restores CPU-baked
+        // stroke quad tessellation for A/B comparison.
+        Self.envGPUStrokes && cadStrokePipeline != nil
+    }
+
+    internal static let defaultFullDrawingElementBudget = 1_000_000
+
+    internal var usesFullDrawingRetention: Bool {
+        Self.envFullDrawing
+    }
+
+    internal var needsFollowUpRender: Bool = false
+
+    internal func consumeFollowUpRender() -> Bool {
+        let needed = needsFollowUpRender
+        needsFollowUpRender = false
+        return needed
+    }
+
+    internal var usesBatchCoalescing: Bool {
+        Self.envBatchCoalescing
+    }
+
+    internal var usesZoomFreeFullDetail: Bool {
+        Self.envZoomFreeFullDetail
+    }
+
+    internal var fullDrawingElementBudget: Int {
+        Self.envFullDrawingBudget
+    }
+
+    internal var staticFullDetailEntityLimit: Int {
+        Self.envStaticFullDetailEntityLimit
+    }
+
+    internal func usesStaticFullDetail(for doc: CADDocument, ctx: WindowRenderContext) -> Bool {
+        guard usesZoomFreeFullDetail, usesFullDrawingRetention, usesGPUStrokes else { return false }
+        guard ctx.fullDrawingCappedMutationGen != ctx.geometry.mutationGeneration else { return false }
+        guard doc.entityCount <= staticFullDetailEntityLimit else { return false }
+        return ctx.geometry.primitiveCount == 0 || shouldRetainFullDrawing(ctx: ctx, geometry: ctx.geometry)
+    }
+
+    internal nonisolated static func shouldRetainFullDrawing(
+        estimatedElements: Int,
+        budget: Int,
+        enabled: Bool,
+        cappedForCurrentMutation: Bool
+    ) -> Bool {
+        enabled && !cappedForCurrentMutation && estimatedElements <= budget
+    }
+
+    internal func shouldRetainFullDrawing(ctx: WindowRenderContext, geometry: GeometryManager) -> Bool {
+        let geomElems = geometry.estimatedGPUElemCount(usingAA: antiAliasLines, gpuStrokes: usesGPUStrokes)
+        let imgElems = ctx.bridge.imageTessInputs.count * 6
+        let glyphElems = ctx.bridge.cachedGlyphQuadCount * 6
+        return Self.shouldRetainFullDrawing(
+            estimatedElements: geomElems + imgElems + glyphElems,
+            budget: fullDrawingElementBudget,
+            enabled: usesFullDrawingRetention,
+            cappedForCurrentMutation: ctx.fullDrawingCappedMutationGen == geometry.mutationGeneration)
     }
 
 
@@ -426,6 +548,24 @@ public final class EngineRenderer {
 
     }
 
+    internal static func isZoomStable(
+        _ zoom: Double,
+        _ referenceZoom: Double,
+        hasZoomDependentGeometry: Bool,
+        gpuStrokes: Bool
+    ) -> Bool {
+        guard zoom > 0, referenceZoom > 0 else { return false }
+        if !gpuStrokes {
+            return isLineWidthZoomStable(zoom, referenceZoom)
+        }
+        if !hasZoomDependentGeometry {
+            return true
+        }
+        if Int(floor(log2(zoom))) == Int(floor(log2(referenceZoom))) { return true }
+        let ratio = zoom / referenceZoom
+        return ratio > 1.0 / 1.15 && ratio < 1.15
+    }
+
 
 
     internal func noteCameraMovement(ctx: WindowRenderContext, camera: EngineCameraManager) {
@@ -451,7 +591,7 @@ public final class EngineRenderer {
             nowTicks: SDL_GetTicks(),
             lastMoveTicks: ctx.lastCameraMoveTicks,
             panActive: engine.interaction.panActive || engine.interaction.touchPanActive || engine.interaction.radialPanActive,
-            zoomActive: false)
+            zoomActive: engine.camera.isAnimating)
     }
 
     /// Live zoom context for block auto-LOD hit-test/highlight decisions.
@@ -474,12 +614,22 @@ public final class EngineRenderer {
 
         didSet {
 
-            primaryCtx.invalidateBuiltState(device: engine.gpuDevice)
+            if !usesGPUStrokes || primaryCtx.cachedHasZoomDependentGeometry {
+                primaryCtx.invalidateBuiltState(device: engine.gpuDevice)
+            }
 
             for ctx in secondaryCtxs.values {
 
-                ctx.invalidateBuiltState(device: engine.gpuDevice)
+                if !usesGPUStrokes || ctx.cachedHasZoomDependentGeometry {
+                    ctx.invalidateBuiltState(device: engine.gpuDevice)
+                }
 
+            }
+
+            for ctx in paneCtxs.values {
+                if !usesGPUStrokes || ctx.cachedHasZoomDependentGeometry {
+                    ctx.invalidateBuiltState(device: engine.gpuDevice)
+                }
             }
 
         }
@@ -637,11 +787,16 @@ public final class EngineRenderer {
         ctx.vbInFlightToken = nil
 
         ctx.vbInFlightRegion = nil
+        ctx.vbInFlightCoversEntireDrawing = false
 
         ctx.vbBuilder.cancelPending()
         for f in ctx.pendingSwapFences { if let f = f { SDL_ReleaseGPUFence(engine.gpuDevice, f) } }
         for tb in ctx.pendingSwapTransfers { SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, tb) }
-        for chunk in ctx.pendingSwapChunks { if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) } }
+        for chunk in ctx.pendingSwapChunks {
+            if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) }
+            if let sbuf = chunk.strokeBuffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, sbuf) }
+        }
+        ctx.releaseChunkTextures(ctx.pendingSwapChunks)
         ctx.pendingSwapFences.removeAll()
         ctx.pendingSwapTransfers.removeAll()
         ctx.pendingSwapChunks.removeAll()
@@ -662,10 +817,12 @@ public final class EngineRenderer {
 
 
         let region = (minX: cullMinX, minY: cullMinY, maxX: cullMaxX, maxY: cullMaxY)
+        let retainFull = shouldRetainFullDrawing(ctx: ctx, geometry: geometry)
+        let viewportHeightWorld = max(1e-6, vp.maxY - vp.minY)
 
         let inputs = gatherTessInputs(
 
-            region: region, from: geometry, into: ctx,
+            region: retainFull ? nil : region, from: geometry, into: ctx,
 
             useLightDisplayPalette: useLightDisplayPalette,
 
@@ -697,7 +854,19 @@ public final class EngineRenderer {
 
             mutationGen: geometry.mutationGeneration,
 
-            atlasGeneration: unifiedAtlas.generation
+            atlasGeneration: unifiedAtlas.generation,
+
+            gpuStrokes: usesGPUStrokes,
+
+            coversEntireDrawing: retainFull,
+
+            pointReferenceHeight: viewportHeightWorld,
+
+            preconvertUnified: true,
+
+            coalesceBatches: usesBatchCoalescing,
+
+            zoomFreeGPU: retainFull && usesZoomFreeFullDetail
 
         ) else {
 
@@ -713,7 +882,7 @@ public final class EngineRenderer {
 
         let syncApplyMs = Double(DispatchTime.now().uptimeNanoseconds &- syncApplyStart) / 1_000_000.0
 
-        print("[ZoomPerf] vertex sync tessMs=\(String(format: "%.2f", tessMs)) applyMs=\(String(format: "%.2f", syncApplyMs)) inputs=\(inputs.count) verts=\(result.vertices.count)")
+        print("[ZoomPerf] vertex sync tessMs=\(String(format: "%.2f", tessMs)) applyMs=\(String(format: "%.2f", syncApplyMs)) inputs=\(inputs.count) verts=\(result.vertexCount) strokes=\(result.strokeCount) full=\(retainFull ? 1 : 0)")
 
     }
 
@@ -981,64 +1150,49 @@ public final class EngineRenderer {
 
         // one async regen per 2x zoom step in block-bearing drawings.
 
-        if !engine.commandProcessor.isLispActivelyEvaluating,
+        let staticFullDetail = usesStaticFullDetail(for: doc, ctx: ctx)
 
+        if !staticFullDetail,
+           !engine.commandProcessor.isLispActivelyEvaluating,
            cameraSettled, ctx.bridge.desiredBlockLODBand(
-
                pixelsPerUnit: pixelsPerUnit,
-
                autoEnabled: engine.autoCollapseSmallBlocks) != nil
-
         {
-
             ctx.regenGeneration &+= 1
-
         }
 
         // Zoom-gated dense-hatch solidification: a band change can flip the
-
         // solid-vs-pattern choice, and only a full regen can add or remove
-
         // hatch specs (curve-only refresh cannot — plain hatches are not
-
         // curve-bearing). Independent of block auto-collapse; the hatch
-
         // census gate keeps this to one async regen per 2x zoom step in
-
         // hatch-bearing drawings.
-
-        if !engine.commandProcessor.isLispActivelyEvaluating,
-
+        if !staticFullDetail,
+           !engine.commandProcessor.isLispActivelyEvaluating,
            cameraSettled, ctx.bridge.desiredHatchBand(pixelsPerUnit: pixelsPerUnit) != nil
-
         {
-
             ctx.regenGeneration &+= 1
-
         }
 
         // Zoom-gated far-text solidification: the exact flip boundary from
         // the last applied regen proves some text changes solid state at the
         // wanted band; otherwise no regen. Independent of block
         // auto-collapse so `BLOCKLOD OFF` cannot strand solid text.
-
-        if !engine.commandProcessor.isLispActivelyEvaluating,
-
+        if !staticFullDetail,
+           !engine.commandProcessor.isLispActivelyEvaluating,
            cameraSettled, ctx.bridge.desiredTextBand(pixelsPerUnit: pixelsPerUnit) != nil
-
         {
-
             ctx.regenGeneration &+= 1
-
         }
 
         let wantGen = ctx.regenGeneration
-
+        let useUnboundedCurveLOD = staticFullDetail || (usesFullDrawingRetention
+            && ctx.geometry.primitiveCount > 0
+            && shouldRetainFullDrawing(ctx: ctx, geometry: ctx.geometry))
         let desiredCurveLOD = ctx.bridge.desiredCurveLOD(
-
             pixelsPerUnit: pixelsPerUnit,
-
-            viewport: paddedViewport)
+            viewport: useUnboundedCurveLOD ? nil : paddedViewport,
+            allowSolidification: !staticFullDetail)
 
 
 
@@ -1088,7 +1242,7 @@ public final class EngineRenderer {
 
                 current: ctx.bridge.blockLODBandInFlight ?? ctx.bridge.appliedBlockLODBand)
 
-            let blockLODForRegen: BlockLODContext? = engine.autoCollapseSmallBlocks
+            let blockLODForRegen: BlockLODContext? = (!staticFullDetail && engine.autoCollapseSmallBlocks)
 
                 ? BlockLODContext(
 
@@ -1136,11 +1290,15 @@ public final class EngineRenderer {
 
             spriteManager: ctx.sprites, imageStore: doc.effectiveImageStore,
 
-            viewportBackground: bgTuple(background), engine: engine)
+            viewportBackground: bgTuple(background), engine: engine,
+
+            skipSpatialGrid: useUnboundedCurveLOD)
 
 
 
         if pendingApplied {
+
+            needsFollowUpRender = true
 
             ctx.appliedGeneration = wantGen
 
@@ -1236,6 +1394,9 @@ public final class EngineRenderer {
         interactive: Bool
 
     ) {
+        engine.profileSample(\.swapPollMs) {
+            pollPendingVertexSwap(ctx: ctx)
+        }
 
         let mutationGen = ctx.geometry.mutationGeneration
 
@@ -1243,24 +1404,27 @@ public final class EngineRenderer {
 
 
 
-        let insideBuffer =
-
+        let insideBuffer = ctx.cachedCoversEntireDrawing || (
             vp.minX >= ctx.cachedViewportMinX && vp.maxX <= ctx.cachedViewportMaxX &&
-
-            vp.minY >= ctx.cachedViewportMinY && vp.maxY <= ctx.cachedViewportMaxY
+            vp.minY >= ctx.cachedViewportMinY && vp.maxY <= ctx.cachedViewportMaxY)
 
         let lineZoom = camera.zoom * Double(pixelScale)
 
-        let zoomStable = Self.isLineWidthZoomStable(lineZoom, ctx.bufferedZoom)
+        let zoomStable = Self.isZoomStable(
+            lineZoom,
+            ctx.bufferedZoom,
+            hasZoomDependentGeometry: ctx.cachedHasZoomDependentGeometry,
+            gpuStrokes: usesGPUStrokes)
+        let effectiveZoomStable = zoomStable || (camera.isAnimating && insideBuffer)
         let bufferRect = ScreenTessellationViewport(minX: ctx.cachedViewportMinX, minY: ctx.cachedViewportMinY, maxX: ctx.cachedViewportMaxX, maxY: ctx.cachedViewportMaxY)
         let vpRect = ScreenTessellationViewport(minX: vp.minX, minY: vp.minY, maxX: vp.maxX, maxY: vp.maxY)
-        let wantPrefetch = ctx.cachedMutationGen != -1 && Self.needsPrefetch(viewport: vpRect, buffer: bufferRect, threshold: cadPrefetchThreshold)
+        let wantPrefetch = !ctx.cachedCoversEntireDrawing && ctx.cachedMutationGen != -1 && Self.needsPrefetch(viewport: vpRect, buffer: bufferRect, threshold: cadPrefetchThreshold)
 
 
 
         let renderCacheHit = !pendingApplied && interactive && insideBuffer
 
-            && zoomStable
+            && effectiveZoomStable
 
             && ctx.cachedMutationGen == mutationGen
 
@@ -1276,7 +1440,7 @@ public final class EngineRenderer {
 
         // render pass acquires its command buffer below.
 
-        if ProcessInfo.processInfo.environment["ZEPHYR_DEBUG_RENDERWAKE"] != nil {
+        if Self.envDebugRenderWake {
             let pendingSwap = ctx.pendingSwapResult != nil
             let gen = "\(ctx.regenGeneration)/\(ctx.appliedGeneration)"
             print("[RenderWake] route cachedMutationGen=\(ctx.cachedMutationGen) mutationGen=\(mutationGen) pendingSwap=\(pendingSwap) gen=\(gen)")
@@ -2599,7 +2763,14 @@ public final class EngineRenderer {
 
                         renderOrigin: actx.geometry.renderOrigin)
 
-                    SDL_PushGPUVertexUniformData(pickCmd, 0, &pickMatrix, UInt32(pickMatrix.count * 4))
+                    var pickUniform = PickUniformData(
+                        matrix: pickMatrix,
+                        viewportW: 9.0,
+                        viewportH: 9.0,
+                        aaEnabled: 0.0,
+                        widthScale: 1.0 / lineWidthPixelScale)
+
+                    SDL_PushGPUVertexUniformData(pickCmd, 0, &pickUniform, UInt32(MemoryLayout<PickUniformData>.size))
 
 
 
@@ -2710,9 +2881,11 @@ public final class EngineRenderer {
 
 
         var swapchainTexture: OpaquePointer? = nil
+        var swapW: UInt32 = 0
+        var swapH: UInt32 = 0
 
         let swapWaitStartNs = SDL_GetTicksNS()
-        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil)
+        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, &swapW, &swapH)
         engine._frameProfile.swapWaitMs += Double(SDL_GetTicksNS() &- swapWaitStartNs) / 1_000_000.0
         if !swapAcquired {
 
@@ -2720,13 +2893,15 @@ public final class EngineRenderer {
 
             SDL_CancelGPUCommandBuffer(cmd)
 
+            needsFollowUpRender = true
+
             return
 
         }
 
 
 
-        if let swapchainTexture = swapchainTexture {
+        if let swapchainTexture = swapchainTexture, swapW > 0, swapH > 0 {
 
             for (index, leaf) in leaves.enumerated() {
 
@@ -2734,7 +2909,9 @@ public final class EngineRenderer {
 
                     cmd: cmd, swapchainTexture: swapchainTexture, leaf: leaf,
 
-                    leafIndex: index, isFirst: index == 0, plan: plans[index])
+                    leafIndex: index, isFirst: index == 0, plan: plans[index],
+
+                    targetWidth: swapW, targetHeight: swapH)
 
             }
 
@@ -2766,9 +2943,9 @@ public final class EngineRenderer {
 
                 fullViewport.y = 0
 
-                fullViewport.w = Float(engine.pixelWidth)
+                fullViewport.w = Float(swapW)
 
-                fullViewport.h = Float(engine.pixelHeight)
+                fullViewport.h = Float(swapH)
 
                 fullViewport.min_depth = 0
 
@@ -2778,19 +2955,27 @@ public final class EngineRenderer {
 
                 var fullScissor = SDL_Rect(
 
-                    x: 0, y: 0, w: engine.pixelWidth, h: engine.pixelHeight)
+                    x: 0, y: 0,
+
+                    w: Int32(min(swapW, UInt32(Int32.max))),
+
+                    h: Int32(min(swapH, UInt32(Int32.max))))
 
                 SDL_SetGPUScissor(imguiPass, &fullScissor)
 
                 if imguiDrawDataReady {
 
-                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: imguiPass, renderer: self, fontTexture: engine.fontTexture)
+                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: imguiPass, renderer: self, fontTexture: engine.fontTexture, targetWidth: swapW, targetHeight: swapH)
 
                 }
 
                 SDL_EndGPURenderPass(imguiPass)
 
             }
+
+        } else {
+
+            needsFollowUpRender = true
 
         }
 
@@ -3443,7 +3628,11 @@ public final class EngineRenderer {
 
         isFirst: Bool,
 
-        plan: LeafPassPlan
+        plan: LeafPassPlan,
+
+        targetWidth: UInt32,
+
+        targetHeight: UInt32
 
     ) {
 
@@ -3481,33 +3670,22 @@ public final class EngineRenderer {
 
         guard let renderPass = SDL_BeginGPURenderPass(cmd, &colorTarget, 1, nil) else { return }
 
+        guard let bounds = GPURenderBounds.clampedLeafViewportAndScissor(
+            rect: leaf.rect,
+            scaleX: engine.scaleX,
+            scaleY: engine.scaleY,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        ) else {
+            SDL_EndGPURenderPass(renderPass)
+            return
+        }
 
-
-        var viewport = SDL_GPUViewport()
-
-        viewport.x = leaf.rect.x * engine.scaleX
-
-        viewport.y = leaf.rect.y * engine.scaleY
-
-        viewport.w = leaf.rect.w * engine.scaleX
-
-        viewport.h = leaf.rect.h * engine.scaleY
-
-        viewport.min_depth = 0
-
-        viewport.max_depth = 1
+        var viewport = bounds.viewport
 
         SDL_SetGPUViewport(renderPass, &viewport)
 
-        var scissor = SDL_Rect(
-
-            x: Int32((leaf.rect.x * engine.scaleX).rounded()),
-
-            y: Int32((leaf.rect.y * engine.scaleY).rounded()),
-
-            w: max(1, Int32((leaf.rect.w * engine.scaleX).rounded())),
-
-            h: max(1, Int32((leaf.rect.h * engine.scaleY).rounded())))
+        var scissor = bounds.scissor
 
         SDL_SetGPUScissor(renderPass, &scissor)
 
@@ -3521,7 +3699,12 @@ public final class EngineRenderer {
 
             renderOrigin: plan.renderOrigin)
 
-        pushCADUniforms(cmd: cmd, matrix: matrix, includeHiddenHandles: plan.isPrimaryLeaf)
+        pushCADUniforms(
+            cmd: cmd,
+            matrix: matrix,
+            viewportW: viewport.w,
+            viewportH: viewport.h,
+            includeHiddenHandles: plan.isPrimaryLeaf)
 
 
 
@@ -3964,7 +4147,13 @@ public final class EngineRenderer {
 
     /// views) as vertex uniforms.
 
-    private func pushCADUniforms(cmd: OpaquePointer, matrix: [Float], includeHiddenHandles: Bool) {
+    private func pushCADUniforms(
+        cmd: OpaquePointer,
+        matrix: [Float],
+        viewportW: Float,
+        viewportH: Float,
+        includeHiddenHandles: Bool
+    ) {
 
         var uniformData = CameraUniformData()
 
@@ -3975,6 +4164,11 @@ public final class EngineRenderer {
         uniformData.m20 = matrix[8]; uniformData.m21 = matrix[9]; uniformData.m22 = matrix[10]; uniformData.m23 = matrix[11]
 
         uniformData.m30 = matrix[12]; uniformData.m31 = matrix[13]; uniformData.m32 = matrix[14]; uniformData.m33 = matrix[15]
+
+        uniformData.viewportW = max(viewportW, 1.0)
+        uniformData.viewportH = max(viewportH, 1.0)
+        uniformData.aaEnabled = antiAliasLines ? 1.0 : 0.0
+        uniformData.widthScale = 1.0
 
 
 
@@ -4372,7 +4566,14 @@ public final class EngineRenderer {
 
                         renderOrigin: engine.geometryManager.renderOrigin)
 
-                    SDL_PushGPUVertexUniformData(pickCmd, 0, &pickMatrix, UInt32(pickMatrix.count * 4))
+                    var pickUniform = PickUniformData(
+                        matrix: pickMatrix,
+                        viewportW: 9.0,
+                        viewportH: 9.0,
+                        aaEnabled: 0.0,
+                        widthScale: 1.0 / lineWidthPixelScale)
+
+                    SDL_PushGPUVertexUniformData(pickCmd, 0, &pickUniform, UInt32(MemoryLayout<PickUniformData>.size))
 
 
 
@@ -4466,15 +4667,19 @@ public final class EngineRenderer {
 
 
         var swapchainTexture: OpaquePointer? = nil
+        var swapW: UInt32 = 0
+        var swapH: UInt32 = 0
 
         let swapWaitStartNs = SDL_GetTicksNS()
-        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil)
+        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, &swapW, &swapH)
         engine._frameProfile.swapWaitMs += Double(SDL_GetTicksNS() &- swapWaitStartNs) / 1_000_000.0
         if !swapAcquired {
 
             print("Failed to acquire swapchain texture")
 
             SDL_CancelGPUCommandBuffer(cmd)
+
+            needsFollowUpRender = true
 
             return
 
@@ -4486,7 +4691,7 @@ public final class EngineRenderer {
 
 
 
-        if let swapchainTexture = swapchainTexture {
+        if let swapchainTexture = swapchainTexture, swapW > 0, swapH > 0 {
 
             var colorTarget = SDL_GPUColorTargetInfo()
 
@@ -4522,7 +4727,12 @@ public final class EngineRenderer {
 
 
 
-                    pushCADUniforms(cmd: cmd, matrix: cameraMatrix, includeHiddenHandles: true)
+                    pushCADUniforms(
+                        cmd: cmd,
+                        matrix: cameraMatrix,
+                        viewportW: Float(engine.windowWidth) * engine.scaleX,
+                        viewportH: Float(engine.windowHeight) * engine.scaleY,
+                        includeHiddenHandles: true)
 
 
 
@@ -4537,7 +4747,7 @@ public final class EngineRenderer {
 
                 if imguiDrawDataReady {
 
-                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: renderPass!, renderer: self, fontTexture: engine.fontTexture)
+                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: renderPass!, renderer: self, fontTexture: engine.fontTexture, targetWidth: swapW, targetHeight: swapH)
 
                 }
 
@@ -4546,6 +4756,10 @@ public final class EngineRenderer {
                 SDL_EndGPURenderPass(renderPass)
 
             }
+
+        } else {
+
+            needsFollowUpRender = true
 
         }
 
@@ -4860,15 +5074,19 @@ public final class EngineRenderer {
 
 
         var swapchainTexture: OpaquePointer? = nil
+        var swapW: UInt32 = 0
+        var swapH: UInt32 = 0
 
         let swapWaitStartNs = SDL_GetTicksNS()
-        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, nil, nil)
+        let swapAcquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, target.handle, &swapchainTexture, &swapW, &swapH)
         engine._frameProfile.swapWaitMs += Double(SDL_GetTicksNS() &- swapWaitStartNs) / 1_000_000.0
         if !swapAcquired {
 
             print("Failed to acquire swapchain texture (secondary window)")
 
             SDL_CancelGPUCommandBuffer(cmd)
+
+            needsFollowUpRender = true
 
             return
 
@@ -4877,7 +5095,7 @@ public final class EngineRenderer {
 
 
 
-        if let swapchainTexture = swapchainTexture {
+        if let swapchainTexture = swapchainTexture, swapW > 0, swapH > 0 {
 
             var colorTarget = SDL_GPUColorTargetInfo()
 
@@ -4921,6 +5139,11 @@ public final class EngineRenderer {
 
                     uniformData.m30 = cameraMatrix[12]; uniformData.m31 = cameraMatrix[13]; uniformData.m32 = cameraMatrix[14]; uniformData.m33 = cameraMatrix[15]
 
+                    uniformData.viewportW = max(Float(swapW), 1.0)
+                    uniformData.viewportH = max(Float(swapH), 1.0)
+                    uniformData.aaEnabled = antiAliasLines ? 1.0 : 0.0
+                    uniformData.widthScale = 1.0
+
 
 
                     SDL_PushGPUVertexUniformData(cmd, 0, &uniformData, UInt32(MemoryLayout<CameraUniformData>.size))
@@ -4936,7 +5159,7 @@ public final class EngineRenderer {
 
                 if imguiDrawDataReady {
 
-                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: renderPass, renderer: self, fontTexture: engine.fontTexture)
+                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: renderPass, renderer: self, fontTexture: engine.fontTexture, targetWidth: swapW, targetHeight: swapH)
 
                 }
 
@@ -4945,6 +5168,10 @@ public final class EngineRenderer {
                 SDL_EndGPURenderPass(renderPass)
 
             }
+
+        } else {
+
+            needsFollowUpRender = true
 
         }
 
@@ -5399,8 +5626,10 @@ public final class EngineRenderer {
 
 
         var swapchainTexture: OpaquePointer? = nil
+        var swapW: UInt32 = 0
+        var swapH: UInt32 = 0
 
-        if !SDL_WaitAndAcquireGPUSwapchainTexture(cmd, aux.handle, &swapchainTexture, nil, nil) {
+        if !SDL_WaitAndAcquireGPUSwapchainTexture(cmd, aux.handle, &swapchainTexture, &swapW, &swapH) {
 
             print("Failed to acquire swapchain texture (aux window)")
 
@@ -5413,7 +5642,7 @@ public final class EngineRenderer {
 
 
 
-        if let swapchainTexture = swapchainTexture {
+        if let swapchainTexture = swapchainTexture, swapW > 0, swapH > 0 {
 
             var colorTarget = SDL_GPUColorTargetInfo()
 
@@ -5437,13 +5666,17 @@ public final class EngineRenderer {
 
                 if imguiDrawDataReady {
 
-                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: renderPass, renderer: self, fontTexture: engine.fontTexture)
+                    engine.ui.renderImGuiDrawData(cmd: cmd, renderPass: renderPass, renderer: self, fontTexture: engine.fontTexture, targetWidth: swapW, targetHeight: swapH)
 
                 }
 
                 SDL_EndGPURenderPass(renderPass)
 
             }
+
+        } else {
+
+            needsFollowUpRender = true
 
         }
 

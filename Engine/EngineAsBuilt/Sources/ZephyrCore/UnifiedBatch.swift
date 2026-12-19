@@ -99,6 +99,81 @@ public struct UnifiedCADVertex: Sendable {
     }
 }
 
+/// 32-byte instance record for GPU-expanded screen-space strokes and dots.
+/// Field order is the cross-language contract (ax@0 ay@4 bx@8 by@12
+/// color@16 widthPx@20 entityIndex@24 flags@28, stride 32).
+public struct CADStrokeInstance: Sendable {
+    public var ax: Float
+    public var ay: Float
+    public var bx: Float
+    public var by: Float
+    /// Packed little-endian RGBA8 (matches UBYTE4_NORM fetch).
+    public var color: UInt32
+    /// Physical screen-space width in pixels (>= 1.0).
+    public var widthPx: Float
+    public var entityIndex: UInt32
+    /// Bit 0 = antiAliasEligible, Bit 1 = isDot.
+    public var flags: UInt32
+
+    public static let stride = 32
+    public static let offAx = 0
+    public static let offAy = 4
+    public static let offBx = 8
+    public static let offBy = 12
+    public static let offColor = 16
+    public static let offWidthPx = 20
+    public static let offEntityIndex = 24
+    public static let offFlags = 28
+
+    public static let flagAntiAlias: UInt32 = 1 << 0
+    public static let flagDot: UInt32 = 1 << 1
+
+    public init(
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float,
+        packedColor: UInt32,
+        widthPx: Float,
+        entityIndex: UInt32 = 0,
+        flags: UInt32 = 0
+    ) {
+        self.ax = ax
+        self.ay = ay
+        self.bx = bx
+        self.by = by
+        self.color = packedColor
+        self.widthPx = widthPx
+        self.entityIndex = entityIndex
+        self.flags = flags
+    }
+
+    public init(
+        ax: Float,
+        ay: Float,
+        bx: Float,
+        by: Float,
+        r: Float,
+        g: Float,
+        b: Float,
+        a: Float,
+        widthPx: Float,
+        entityIndex: UInt32 = 0,
+        flags: UInt32 = 0
+    ) {
+        self.init(
+            ax: ax,
+            ay: ay,
+            bx: bx,
+            by: by,
+            packedColor: UnifiedCADVertex.packColor(r: r, g: g, b: b, a: a),
+            widthPx: widthPx,
+            entityIndex: entityIndex,
+            flags: flags
+        )
+    }
+}
+
 /// The unified batcher is the only CAD draw path. It shipped behind the
 /// `ZEPHYR_UNIFIED_BATCH` gate through Checkpoint 3; the gate and the
 /// legacy 36-byte CAD pipelines were removed with it.
@@ -160,11 +235,18 @@ public struct GlyphEntry: Sendable {
 public struct UnifiedFragUniform: Sendable {
     public var atlasSize: Float
     public var sdfSpreadPx: Float
-    public var pad0: Float = 0
-    public var pad1: Float = 0
-    public init(atlasSize: Float, sdfSpreadPx: Float) {
+    public var glyphFadeMinScale: Float
+    public var glyphFadeMaxScale: Float
+    public init(
+        atlasSize: Float,
+        sdfSpreadPx: Float,
+        glyphFadeMinScale: Float = 0,
+        glyphFadeMaxScale: Float = 0
+    ) {
         self.atlasSize = atlasSize
         self.sdfSpreadPx = sdfSpreadPx
+        self.glyphFadeMinScale = glyphFadeMinScale
+        self.glyphFadeMaxScale = glyphFadeMaxScale
     }
 }
 

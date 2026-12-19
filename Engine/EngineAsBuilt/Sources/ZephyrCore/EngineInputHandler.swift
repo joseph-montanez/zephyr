@@ -384,7 +384,7 @@ internal final class EngineInputHandler {
                 engine.interaction.lastMouseX = motionLocal.x
                 engine.interaction.lastMouseY = motionLocal.y
                 lastMotionWasOverUI = handledByImGui
-                if !handledByImGui {
+                if !handledByImGui || engine.interaction.panActive {
                     handleMouseMotion(x: motionLocal.x, y: motionLocal.y, xrel: e.motion.xrel, yrel: e.motion.yrel)
                 }
 
@@ -444,6 +444,7 @@ internal final class EngineInputHandler {
                         engine.commandProcessor.confirmObjectSelection()
                     }
                 } else if Int(e.button.button) == SDL_BUTTON_MIDDLE && !handledByImGui {
+                    engine.camera.cancelAnimation()
                     engine.interaction.beginWindowGesture(
                         windowID: target.id, tabID: engine.tabManager.activeTab?.id)
                     engine.interaction.panActive = true
@@ -482,11 +483,13 @@ internal final class EngineInputHandler {
                     let wy = e.wheel.y
                     let dir = e.wheel.direction.rawValue == SDL_MouseWheelDirection.flipped.rawValue
                         ? -wy : wy
-                    let factor = dir > 0 ? 1.375 : 1.0 / 1.375
+                    guard abs(dir) > 1e-6 else { break }
+                    let steps = max(-3.0, min(3.0, Double(dir)))
+                    let factor = pow(1.375, steps)
                     if let floating = engine.tabManager.floatingViewport(), !floating.isLocked {
                         engine.tabManager.updateActiveSheetViewport(id: floating.id, scale: floating.scale * factor)
                     } else {
-                        engine.camera.zoomView(factor: factor, screenX: engine.interaction.lastMouseX, screenY: engine.interaction.lastMouseY, windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
+                        engine.camera.smoothZoomView(factor: factor, screenX: engine.interaction.lastMouseX, screenY: engine.interaction.lastMouseY, windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
                     }
                     engine.interaction.clearSelectionCyclingTransient()
                 }
@@ -1058,12 +1061,12 @@ internal final class EngineInputHandler {
                 case SDL_SCANCODE_BACKSLASH:
                     engine.camera.rotation = 0
                 case SDL_SCANCODE_EQUALS, SDL_SCANCODE_KP_PLUS:
-                    engine.camera.zoomView(factor: 1.375, screenX: engine.interaction.lastMouseX, screenY: engine.interaction.lastMouseY, windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
+                    engine.camera.smoothZoomView(factor: 1.375, screenX: engine.interaction.lastMouseX, screenY: engine.interaction.lastMouseY, windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
                 case SDL_SCANCODE_MINUS, SDL_SCANCODE_KP_MINUS:
                     if engine.commandProcessor.activeCommand == "MOVE", engine.commandProcessor.commandRefPoint != nil {
                         appendDistanceChar("-")
                     } else {
-                        engine.camera.zoomView(factor: 1.0 / 1.375, screenX: engine.interaction.lastMouseX, screenY: engine.interaction.lastMouseY, windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
+                        engine.camera.smoothZoomView(factor: 1.0 / 1.375, screenX: engine.interaction.lastMouseX, screenY: engine.interaction.lastMouseY, windowWidth: engine.windowWidth, windowHeight: engine.windowHeight)
                     }
                 case SDL_SCANCODE_0:
                     if engine.commandProcessor.activeCommand == "MOVE", engine.commandProcessor.commandRefPoint != nil {

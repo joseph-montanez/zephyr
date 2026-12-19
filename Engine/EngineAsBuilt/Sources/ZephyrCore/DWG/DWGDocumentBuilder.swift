@@ -19,6 +19,13 @@ public struct DWGBuildReport: Sendable {
     public var decodedBlocks: Int = 0
     public var skippedByType: [Int16: Int] = [:]
     public var failedRecords: Int = 0
+    /// Records whose self handle decoded from the record stream did
+    /// not match the AcDb:Handles map key used to locate them. The
+    /// map key wins (it is what every other record references).
+    public var handleMismatches: Int = 0
+    /// Entities carrying the DWG invisible flag. Counted so a file
+    /// that relies on it is diagnosable; placement is unchanged.
+    public var invisibleEntities: Int = 0
 }
 
 private struct DWGDecodedEntity {
@@ -127,6 +134,22 @@ private struct DWGDecodedEntity {
 
 public enum DWGDocumentBuilder {
 
+    /// Align a record's self handle with the AcDb:Handles map key it
+    /// was located by (the handle every cross-reference uses), and
+    /// account for the invisible flag in the report.
+    private static func normalized(
+        _ common: DWGEntityCommon, mapHandle: UInt64,
+        report: inout DWGBuildReport
+    ) -> DWGEntityCommon {
+        var aligned = common
+        if aligned.common.handle != mapHandle {
+            report.handleMismatches += 1
+            aligned.common.handle = mapHandle
+        }
+        if aligned.invisible { report.invisibleEntities += 1 }
+        return aligned
+    }
+
     public static func build(
         bytes: [UInt8]
     ) throws -> (result: DXFImportResult, report: DWGBuildReport) {
@@ -167,14 +190,18 @@ public enum DWGDocumentBuilder {
         var decoded: [DWGDecodedEntity] = []
         var vertices2DByOwner: [UInt64: [CADPolylineVertex]] = [:]
         var vertices3DByOwner: [UInt64: [Vector3]] = [:]
-        var polylines2D: [(common: DWGEntityCommon, flags: Int16, elevation: Double, startWidth: Double, endWidth: Double)] = []
+        var polylines2D: [(common: DWGEntityCommon, flags: Int16, elevation: Double, startWidth: Double, endWidth: Double, normal: Vector3)] = []
         var polylines3D: [(common: DWGEntityCommon, closedFlag: UInt8)] = []
         var inserts: [(common: DWGEntityCommon, data: DWGInsertData)] = []
         var attribsByOwner: [UInt64: [(tag: String, text: DWGTextData)]] = [:]
         var attdefsByOwner: [UInt64: [(common: DWGEntityCommon, data: DWGAttDefData)]] = [:]
         var attdefByHandle: [UInt64: DWGAttDefData] = [:]
         var multiLeaders: [(common: DWGEntityCommon, data: DWGEntityDecoders.DWGMultiLeaderData)] = []
+        var acadTables: [(common: DWGEntityCommon, data: DWGTableEntityData)] = []
+        var tableStylesByHandle: [UInt64: (common: DWGNonEntityCommon, data: DWGTableStyleData)] = [:]
+        var cellStyleMapsByHandle: [UInt64: [DWGNamedTableCellStyle]] = [:]
         var layouts: [DWGLayoutData] = []
+        var activeVPort: DWGVPortData?
         var dictionariesByHandle: [UInt64: [(name: String, handle: UInt64)]] = [:]
         var xrecordTextByHandle: [UInt64: String] = [:]
 
@@ -215,13 +242,16 @@ public enum DWGDocumentBuilder {
                 if merged.hasError { report.failedRecords += 1; continue }
                 blockControl = control
             case DWGObjectType.blockHeader:
-                let common = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                let headerCommon = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                if headerCommon.common.handle != handle {
+                    report.handleMismatches += 1
+                }
                 let data = DWGTableDecoders.readBlockHeader(
                     merged, r2000Plus: reader.r2000Plus,
                     r2004Plus: reader.r2004Plus, r2007Plus: reader.r2007Plus,
                     r13_15Only: info.tier == .ac12 || info.tier == .ac15)
                 if merged.hasError { report.failedRecords += 1; continue }
-                blockHeaders.append((common.common.handle, data))
+                blockHeaders.append((handle, data))
                 report.decodedBlocks += 1
             case DWGObjectType.style:
                 _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
@@ -230,11 +260,21 @@ public enum DWGDocumentBuilder {
                 textStyles[style.name] = CADTextStyle(
                     name: style.name,
                     fontFile: style.fontFile.isEmpty ? "simplex.shx" : style.fontFile,
+                    bigFontFile: style.bigFontFile,
                     fixedHeight: style.height,
                     widthFactor: style.widthFactor == 0 ? 1 : style.widthFactor,
                     obliqueAngle: style.obliqueAngle * 180.0 / .pi
                 ).normalized
                 styleNameByHandle[handle] = style.name
+            case DWGObjectType.vport:
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                let vport = DWGTableDecoders.readVPort(
+                    merged, r2007Plus: reader.r2007Plus)
+                if merged.hasError { report.failedRecords += 1; continue }
+                if activeVPort == nil,
+                   vport.name.caseInsensitiveCompare("*ACTIVE") == .orderedSame {
+                    activeVPort = vport
+                }
             case let t where t == 82
                 || (t >= 500 && classNameByNumber[t]?.uppercased() == "LAYOUT"):
                 _ = reader.readCommonNonEntityData(reader: merged, typeCode: t)
@@ -268,43 +308,57 @@ public enum DWGDocumentBuilder {
                     continue
                 }
             case 20, 21, 22, 23, 24, 25, 26:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let data = DWGEntityDecoders.readDimension(merged, typeCode: type)
                 if merged.hasError { report.failedRecords += 1; continue }
                 dimensions.append((common, type, data))
             case DWGObjectType.leader:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let data = DWGEntityDecoders.readLeader(
                     merged, r13_14Only: info.tier == .ac12,
                     r2010Plus: reader.r2010Plus)
                 if merged.hasError { report.failedRecords += 1; continue }
                 leaders.append((common, data))
             case DWGObjectType.polyline2D:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let header = DWGEntityDecoders.readPolyline2DHeader(
                     merged, r2004Plus: reader.r2004Plus)
                 if merged.hasError { report.failedRecords += 1; continue }
-                polylines2D.append((common, header.flags, header.elevation, header.startWidth, header.endWidth))
+                polylines2D.append((common, header.flags, header.elevation, header.startWidth, header.endWidth, header.normal))
             case DWGObjectType.vertex2D:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
-                var vertex = DWGEntityDecoders.readVertex2D(merged, r2010Plus: reader.r2010Plus)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
+                let vertex = DWGEntityDecoders.readVertex2D(merged, r2010Plus: reader.r2010Plus)
                 if merged.hasError { report.failedRecords += 1; continue }
-                vertex.position = yflip(vertex.position)
-                vertex.bulge = -vertex.bulge
+                // Raw OCS coordinates; the owning polyline header's
+                // extrusion is applied at assembly time.
                 vertices2DByOwner[common.ownerHandle, default: []].append(vertex)
             case DWGObjectType.polyline3D:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let closedFlag = DWGEntityDecoders.readPolyline3DHeader(
                     merged, r2004Plus: reader.r2004Plus)
                 if merged.hasError { report.failedRecords += 1; continue }
                 polylines3D.append((common, closedFlag))
             case DWGObjectType.vertex3D:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let pos = DWGEntityDecoders.readVertex3D(merged)
                 if merged.hasError { report.failedRecords += 1; continue }
                 vertices3DByOwner[common.ownerHandle, default: []].append(yflip(pos))
             case DWGObjectType.insert, DWGObjectType.minsert:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let data = DWGEntityDecoders.readInsert(
                     merged, r13_14Only: info.tier == .ac12, r2004Plus: reader.r2004Plus)
                 if type == DWGObjectType.minsert {
@@ -316,7 +370,9 @@ public enum DWGDocumentBuilder {
                 if merged.hasError { report.failedRecords += 1; continue }
                 inserts.append((common, data))
             case DWGObjectType.attrib:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let attrib = DWGEntityDecoders.readAttrib(
                     merged, r13_14Only: info.tier == .ac12,
                     r2007Plus: reader.r2007Plus, r2010Plus: reader.r2010Plus,
@@ -324,7 +380,9 @@ public enum DWGDocumentBuilder {
                 if merged.hasError { report.failedRecords += 1; continue }
                 attribsByOwner[common.ownerHandle, default: []].append(attrib)
             case DWGObjectType.attdef:
-                let common = reader.readCommonEntityData(reader: merged, typeCode: type)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
                 let attdef = DWGEntityDecoders.readAttDef(
                     merged, r13_14Only: info.tier == .ac12,
                     r2007Plus: reader.r2007Plus, r2010Plus: reader.r2010Plus,
@@ -334,12 +392,43 @@ public enum DWGDocumentBuilder {
                 attdefByHandle[handle] = attdef
             case let t where t >= 500
                 && classNameByNumber[t]?.uppercased() == "MULTILEADER":
-                let common = reader.readCommonEntityData(reader: merged, typeCode: t)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: t),
+                    mapHandle: handle, report: &report)
                 let data = DWGEntityDecoders.readMultiLeader(merged)
                 if merged.hasError { report.failedRecords += 1; continue }
                 multiLeaders.append((common, data))
+            case let t where t >= 500
+                && classNameByNumber[t]?.uppercased() == "ACAD_TABLE":
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: t),
+                    mapHandle: handle, report: &report)
+                let data = DWGEntityDecoders.readTable(
+                    merged,
+                    r13_14Only: info.tier == .ac12,
+                    r2004Plus: reader.r2004Plus,
+                    r2007Plus: reader.r2007Plus,
+                    r2010Plus: reader.r2010Plus,
+                    r2013Plus: reader.r2013Plus)
+                if merged.hasError { report.failedRecords += 1; continue }
+                acadTables.append((common, data))
+            case let t where t >= 500
+                && classNameByNumber[t]?.uppercased() == "TABLESTYLE":
+                let common = reader.readCommonNonEntityData(reader: merged, typeCode: t)
+                let style = DWGTableDecoders.readTableStyle(
+                    merged, r2007Plus: reader.r2007Plus, r2010Plus: reader.r2010Plus)
+                if merged.hasError { report.failedRecords += 1; continue }
+                tableStylesByHandle[handle] = (common, style)
+            case let t where t >= 500
+                && classNameByNumber[t]?.uppercased() == "CELLSTYLEMAP":
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: t)
+                let styles = DWGTableDecoders.readCellStyleMap(merged)
+                if merged.hasError { report.failedRecords += 1; continue }
+                cellStyleMapsByHandle[handle] = styles
             case let t where supportedEntities.contains(t):
-                let common = reader.readCommonEntityData(reader: merged, typeCode: t)
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: t),
+                    mapHandle: handle, report: &report)
                 let body = decodeEntityBody(type: t, reader: merged, r13_14Only: info.tier == .ac12)
                 if merged.hasError { report.failedRecords += 1; continue }
                 decoded.append(DWGDecodedEntity(common: common, body: body))
@@ -452,6 +541,13 @@ public enum DWGDocumentBuilder {
                 }
                 var entity = makeEntity(layerID, entityColored)
                 if let entityTransform { entity.transform = entityTransform }
+                // Mirror DXFImporter's dxf.handle stamp so every
+                // native-produced entity is traceable to its DWG/DXF
+                // handle (Properties panel, handle-based lookups).
+                if common.common.handle != 0 {
+                    entity.xdata["dxf.handle"] = .string(
+                        String(common.common.handle, radix: 16).uppercased())
+                }
                 if common.lineWeight < 24 {
                     entity.xdata["dxf.lineWeight"] = .double(lineWeightMM(index: common.lineWeight))
                 }
@@ -462,19 +558,27 @@ public enum DWGDocumentBuilder {
                     entity.xdata.merge(textXData) { _, new in new }
                 }
                 if isPaper {
+                    entity.drawOrder = paperEntities.count
                     paperEntities.append(entity)
                     let key = mode == 0 && paperHandles.contains(owner)
                         ? owner : defaultPaperHandle
                     paperByBlock[key, default: []].append(entity)
                 } else {
+                    entity.drawOrder = modelEntities.count
                     modelEntities.append(entity)
                 }
             } else {
                 let startIndex = blockPrims[owner, default: []].count
                 blockPrims[owner, default: []].append(contentsOf: colored)
-                if !textXData.isEmpty {
+                // Per-primitive source handle, like DXF block prims.
+                var primXData = textXData
+                if common.common.handle != 0 {
+                    primXData["dxf.handle"] = .string(
+                        String(common.common.handle, radix: 16).uppercased())
+                }
+                if !primXData.isEmpty {
                     for offset in 0..<colored.count {
-                        blockPrimXData[owner, default: [:]][startIndex + offset] = textXData
+                        blockPrimXData[owner, default: [:]][startIndex + offset] = primXData
                     }
                 }
                 if isDimensionDefpoint {
@@ -487,9 +591,9 @@ public enum DWGDocumentBuilder {
                         blockPrimStyles[owner, default: [:]][startIndex + offset] = CADPrimitiveStyle(
                             layerName: defpointsLayerName,
                             isColorByBlock: isByBlock)
-                        blockPrimXData[owner, default: [:]][startIndex + offset] = [
-                            "dxf.dimensionDefpoint": .int(1)
-                        ]
+                        var xd = blockPrimXData[owner]?[startIndex + offset] ?? [:]
+                        xd["dxf.dimensionDefpoint"] = .int(1)
+                        blockPrimXData[owner, default: [:]][startIndex + offset] = xd
                     }
                 }
             }
@@ -575,8 +679,15 @@ public enum DWGDocumentBuilder {
 
         for polyline in polylines2D {
             let handle = polyline.common.common.handle
-            var vertices = vertices2DByOwner[handle] ?? []
-            guard !vertices.isEmpty else { continue }
+            let rawVertices = vertices2DByOwner[handle] ?? []
+            guard !rawVertices.isEmpty else { continue }
+            let polylineMirrored = isMirroredOCS(polyline.normal)
+            var vertices = rawVertices.map { v in
+                CADPolylineVertex(
+                    position: cadOCSPoint(v.position, normal: polyline.normal),
+                    bulge: polylineMirrored ? v.bulge : -v.bulge,
+                    startWidth: v.startWidth, endWidth: v.endWidth)
+            }
             let hasVertexWidths = vertices.contains { $0.startWidth > 1e-12 || $0.endWidth > 1e-12 }
             let defaultStart = abs(polyline.startWidth)
             let defaultEnd = abs(polyline.endWidth)
@@ -612,6 +723,91 @@ public enum DWGDocumentBuilder {
             place([.polyline(path: path)], common: polyline.common) { layerID, colored in
                 CADEntity(layerID: layerID, localGeometry: colored)
             }
+        }
+
+        // Merge any referenced CELLSTYLEMAP entries into TABLESTYLE records
+        // before converting ACAD_TABLE entities so named styles and margins
+        // are available even when stored only in the extension dictionary.
+        for (handle, var entry) in tableStylesByHandle {
+            var mapHandles: [UInt64] = []
+            if entry.data.cellStyleMapHandle != 0 {
+                mapHandles.append(entry.data.cellStyleMapHandle)
+            }
+            if let dictHandle = entry.common.xdictionaryHandle,
+               let dictEntries = dictionariesByHandle[dictHandle],
+               let mapEntry = dictEntries.first(where: {
+                   $0.name.caseInsensitiveCompare("ACAD_ROUNDTRIP_2008_TABLESTYLE_CELLSTYLEMAP") == .orderedSame
+               }),
+               mapEntry.handle != 0,
+               !mapHandles.contains(mapEntry.handle) {
+                mapHandles.append(mapEntry.handle)
+            }
+            var changed = false
+            for mapHandle in mapHandles {
+                guard let styles = cellStyleMapsByHandle[mapHandle] else { continue }
+                for named in styles {
+                    if named.id != 0, entry.data.namedCellStylesByID[named.id] == nil {
+                        entry.data.namedCellStylesByID[named.id] = named
+                        changed = true
+                    }
+                    guard let cs = named.cellStyle else { continue }
+                    switch named.name.uppercased() {
+                    case "_TITLE":
+                        if entry.data.titleRowStyle.alignment == nil {
+                            DWGTableStreamHelpers.applyCellStyle(cs, to: &entry.data.titleRowStyle)
+                            changed = true
+                        }
+                    case "_HEADER":
+                        if entry.data.headerRowStyle.alignment == nil {
+                            DWGTableStreamHelpers.applyCellStyle(cs, to: &entry.data.headerRowStyle)
+                            changed = true
+                        }
+                    case "_DATA":
+                        if entry.data.horizontalMargin == nil && cs.hasMargins {
+                            entry.data.horizontalMargin = cs.horizontalMargin
+                            changed = true
+                        }
+                        if entry.data.verticalMargin == nil && cs.hasMargins {
+                            entry.data.verticalMargin = cs.verticalMargin
+                            changed = true
+                        }
+                        if entry.data.dataRowStyle.alignment == nil {
+                            DWGTableStreamHelpers.applyCellStyle(cs, to: &entry.data.dataRowStyle)
+                            changed = true
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+            if changed {
+                tableStylesByHandle[handle] = entry
+            }
+        }
+
+        for table in acadTables {
+            let tableStyle = tableStylesByHandle[table.data.styleHandle]?.data
+            let displayBlockPrims = table.data.insert.blockHandle != 0
+                ? (blockPrims[table.data.insert.blockHandle] ?? [])
+                : []
+            guard let tableData = Self.buildDataTableData(
+                from: table.data,
+                tableStyle: tableStyle,
+                styleNameByHandle: styleNameByHandle,
+                displayBlockPrims: displayBlockPrims
+            ) else {
+                if table.data.insert.blockHandle != 0 {
+                    inserts.append((table.common, table.data.insert))
+                }
+                continue
+            }
+            place(
+                [.table(data: tableData, origin: yflip(table.data.insert.insertPoint))],
+                common: table.common
+            ) { layerID, colored in
+                CADEntity(layerID: layerID, localGeometry: colored)
+            }
+            report.decodedEntities += 1
         }
 
         var blocks: [CADBlock] = []
@@ -1026,14 +1222,332 @@ public enum DWGDocumentBuilder {
             layers: layers, blocks: blocks, entities: modelEntities,
             textStyles: textStyles, linetypePatterns: [:],
             dimensionStyles: ["Standard": .default],
-            views: views)
+            views: views,
+            modelSavedView: activeVPort.flatMap(savedModelView(from:)))
         return (result, report)
+    }
+
+    /// Saved model view from a VPORT entry, with the same sanity
+    /// gates as DXFImporter (normalized top-down direction, no
+    /// twist, finite center/height), center only, Y-flipped.
+    static func savedModelView(from vport: DWGVPortData) -> SavedModelView? {
+        let dir = vport.viewDirection
+        let dirLen = (dir.x * dir.x + dir.y * dir.y + dir.z * dir.z).squareRoot()
+        guard dirLen.isFinite, dirLen > 1e-12,
+              abs(dir.x / dirLen) < 1e-9,
+              abs(dir.y / dirLen) < 1e-9,
+              dir.z / dirLen > 1 - 1e-9,
+              abs(vport.twistAngle) < 1e-9,
+              vport.viewCenter.x.isFinite,
+              vport.viewCenter.y.isFinite,
+              vport.viewHeight.isFinite,
+              vport.viewHeight > 1e-9 else { return nil }
+        let center = yflip(vport.viewCenter)
+        return SavedModelView(
+            centerX: center.x, centerY: center.y, height: vport.viewHeight)
+    }
+
+    // MARK: - ACAD_TABLE -> DataTableData
+
+    /// Maps an ACAD_TABLE alignment code (1...9: TL TC TR / ML MC MR / BL BC BR)
+    /// to horizontal/vertical alignment, matching DXFReader.tableAlignment.
+    private static func tableAlignment(
+        fromCode code: Int
+    ) -> (horizontal: DataTableCellAlignment, vertical: DataTableCellVerticalAlignment) {
+        let horizontal: DataTableCellAlignment
+        switch (code - 1) % 3 {
+        case 1: horizontal = .center
+        case 2: horizontal = .right
+        default: horizontal = .left
+        }
+        let vertical: DataTableCellVerticalAlignment
+        switch code {
+        case 1...3: vertical = .top
+        case 7...9: vertical = .bottom
+        default: vertical = .middle
+        }
+        return (horizontal, vertical)
+    }
+
+    private static func tableColumnName(_ index: Int) -> String {
+        var value = index + 1
+        var result = ""
+        while value > 0 {
+            value -= 1
+            result.insert(Character(UnicodeScalar(65 + value % 26)!), at: result.startIndex)
+            value /= 26
+        }
+        return result
+    }
+
+    internal static func buildDataTableData(
+        from table: DWGTableEntityData,
+        tableStyle: DWGTableStyleData?,
+        styleNameByHandle: [UInt64: String],
+        displayBlockPrims: [CADPrimitive]
+    ) -> DataTableData? {
+        let safeRowCount = max(0, min(table.rows.count, 100_000))
+        let safeColumnCount = max(0, min(table.columns.count, 256))
+        guard safeRowCount > 0, safeColumnCount > 0 else { return nil }
+
+        let validHeights = table.rows.prefix(safeRowCount).map { max(0.001, $0.height) }
+        let validWidths = table.columns.prefix(safeColumnCount).map { max(0.001, $0.width) }
+
+        // Compute merged spans and covered cell set from both R2010+
+        // mergedRanges and legacy per-cell mergeWidth/mergeHeight/isMerged.
+        let totalCells = safeRowCount * safeColumnCount
+        var colSpans = [Int](repeating: 1, count: totalCells)
+        var rowSpans = [Int](repeating: 1, count: totalCells)
+        var coveredCells = Set<Int>()
+
+        for range in table.mergedRanges {
+            let top = max(0, min(range.topRow, safeRowCount - 1))
+            let bottom = max(0, min(range.bottomRow, safeRowCount - 1))
+            let left = max(0, min(range.leftCol, safeColumnCount - 1))
+            let right = max(0, min(range.rightCol, safeColumnCount - 1))
+            guard top <= bottom, left <= right else { continue }
+            let anchorIdx = top * safeColumnCount + left
+            colSpans[anchorIdx] = max(colSpans[anchorIdx], right - left + 1)
+            rowSpans[anchorIdx] = max(rowSpans[anchorIdx], bottom - top + 1)
+            for r in top...bottom {
+                for c in left...right where r != top || c != left {
+                    coveredCells.insert(r * safeColumnCount + c)
+                }
+            }
+        }
+
+        for r in 0..<safeRowCount {
+            let rowCells = table.rows[r].cells
+            for c in 0..<min(safeColumnCount, rowCells.count) {
+                let cell = rowCells[c]
+                let idx = r * safeColumnCount + c
+                if cell.isMerged {
+                    coveredCells.insert(idx)
+                }
+                let spanC = max(1, min(cell.mergeWidth, safeColumnCount - c))
+                let spanR = max(1, min(cell.mergeHeight, safeRowCount - r))
+                if spanC > 1 || spanR > 1 {
+                    colSpans[idx] = max(colSpans[idx], spanC)
+                    rowSpans[idx] = max(rowSpans[idx], spanR)
+                    for cr in r..<(r + spanR) {
+                        for cc in c..<(c + spanC) where cr != r || cc != c {
+                            coveredCells.insert(cr * safeColumnCount + cc)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Row-role suppression flags for TABLESTYLE alignment inheritance.
+        let titleSuppressed = (tableStyle?.titleSuppressed ?? false)
+            || (table.legacyStyleOverride?.titleSuppressed ?? false)
+        let headerSuppressed = (tableStyle?.headerSuppressed ?? false)
+            || (table.legacyStyleOverride?.headerSuppressed ?? false)
+        let titleRowIndex: Int? = titleSuppressed ? nil : 0
+        let headerRowIndex: Int? = headerSuppressed ? nil : (titleSuppressed ? 0 : 1)
+
+        func rowRoleAlignment(forRow rowIndex: Int) -> Int? {
+            if rowIndex == titleRowIndex {
+                return table.legacyStyleOverride?.rowAlignmentsBySlot[1]
+                    ?? tableStyle?.titleRowStyle.alignment
+            } else if rowIndex == headerRowIndex {
+                return table.legacyStyleOverride?.rowAlignmentsBySlot[2]
+                    ?? tableStyle?.headerRowStyle.alignment
+            }
+            return table.legacyStyleOverride?.rowAlignmentsBySlot[0]
+                ?? tableStyle?.dataRowStyle.alignment
+        }
+
+        func resolvedAlignmentCode(rowIndex: Int, colIndex: Int, cell: DWGTableCellData?) -> Int? {
+            let row = table.rows[rowIndex]
+            let col = table.columns[colIndex]
+            let primaryContent = cell?.contents.first(where: { $0.contentType == 1 })
+                ?? cell?.contents.first
+            if let code = primaryContent?.format?.explicitAlignment() { return code }
+            if let code = cell?.style?.explicitAlignment() { return code }
+            if let code = row.style?.explicitAlignment() { return code }
+            if let code = col.style?.explicitAlignment() { return code }
+            if let code = table.baseStyle?.explicitAlignment() { return code }
+            if let cellStyleID = cell?.styleID, cellStyleID != 0,
+               let code = tableStyle?.namedCellStylesByID[cellStyleID]?.cellStyle?.explicitAlignment() {
+                return code
+            }
+            if row.styleID != 0,
+               let code = tableStyle?.namedCellStylesByID[row.styleID]?.cellStyle?.explicitAlignment() {
+                return code
+            }
+            return rowRoleAlignment(forRow: rowIndex)
+        }
+
+        // Gather explicit text height & text style from cells/rows/cols/baseStyle.
+        var firstExplicitHeight: Double?
+        var firstExplicitStyleName: String?
+        outer: for r in 0..<safeRowCount {
+            let row = table.rows[r]
+            for c in 0..<safeColumnCount {
+                let col = table.columns[c]
+                let cell = c < row.cells.count ? row.cells[c] : nil
+                let primaryContent = cell?.contents.first(where: { $0.contentType == 1 })
+                    ?? cell?.contents.first
+                if firstExplicitHeight == nil {
+                    firstExplicitHeight = primaryContent?.format?.explicitTextHeight()
+                        ?? cell?.style?.explicitTextHeight()
+                        ?? row.style?.explicitTextHeight()
+                        ?? col.style?.explicitTextHeight()
+                        ?? table.baseStyle?.explicitTextHeight()
+                }
+                if firstExplicitStyleName == nil {
+                    let styleHandle = primaryContent?.format?.explicitTextStyleHandle()
+                        ?? cell?.style?.explicitTextStyleHandle()
+                        ?? row.style?.explicitTextStyleHandle()
+                        ?? col.style?.explicitTextStyleHandle()
+                        ?? table.baseStyle?.explicitTextStyleHandle()
+                    if let h = styleHandle, let name = styleNameByHandle[h], !name.isEmpty {
+                        firstExplicitStyleName = name
+                    }
+                }
+                if firstExplicitHeight != nil && firstExplicitStyleName != nil {
+                    break outer
+                }
+            }
+        }
+
+        // Recover missing text height/style from the *T display block, mirroring
+        // DXFReader.parseTable.
+        if firstExplicitHeight == nil || firstExplicitStyleName == nil {
+            for prim in displayBlockPrims {
+                guard case .text(_, _, let h, _, let style, _, _, _, _) = prim,
+                      h > 1e-9 else { continue }
+                if firstExplicitHeight == nil { firstExplicitHeight = h }
+                if firstExplicitStyleName == nil, let style, !style.isEmpty {
+                    firstExplicitStyleName = style
+                }
+                if firstExplicitHeight != nil && firstExplicitStyleName != nil { break }
+            }
+        }
+
+        let defaultRowHeight = validHeights.first
+            ?? firstExplicitHeight.map { max(0.001, $0 * 1.5) }
+            ?? 2.0
+        let defaultColumnWidth = validWidths.first ?? 5.0
+        let textHeight = firstExplicitHeight
+            ?? (tableStyle?.dataRowStyle.textHeight).flatMap { $0 > 1e-9 ? $0 : nil }
+            ?? max(0.1, defaultRowHeight * 0.6)
+
+        // Precompute alignments so column defaults can match visible cells.
+        var cellAlignments = [(horizontal: DataTableCellAlignment, vertical: DataTableCellVerticalAlignment)?](
+            repeating: nil, count: totalCells)
+        for r in 0..<safeRowCount {
+            let rowCells = table.rows[r].cells
+            for c in 0..<safeColumnCount {
+                let cell = c < rowCells.count ? rowCells[c] : nil
+                if let code = resolvedAlignmentCode(rowIndex: r, colIndex: c, cell: cell),
+                   (1...9).contains(code) {
+                    cellAlignments[r * safeColumnCount + c] = tableAlignment(fromCode: code)
+                }
+            }
+        }
+
+        var columns: [DataTableColumn] = []
+        columns.reserveCapacity(safeColumnCount)
+        for c in 0..<safeColumnCount {
+            let visibleHorizontals = Set((0..<safeRowCount).compactMap { r -> DataTableCellAlignment? in
+                let idx = r * safeColumnCount + c
+                guard !coveredCells.contains(idx) else { return nil }
+                return cellAlignments[idx]?.horizontal
+            })
+            let firstHorizontal = (0..<safeRowCount).compactMap { r in
+                cellAlignments[r * safeColumnCount + c]?.horizontal
+            }.first
+            let colAlignment = visibleHorizontals.count == 1
+                ? visibleHorizontals.first!
+                : (firstHorizontal ?? .left)
+            columns.append(DataTableColumn(
+                name: tableColumnName(c),
+                width: validWidths[c],
+                alignment: colAlignment))
+        }
+
+        var rows: [DataTableRow] = []
+        rows.reserveCapacity(safeRowCount)
+        for r in 0..<safeRowCount {
+            let rowCells = table.rows[r].cells
+            var cells: [DataTableCell] = []
+            cells.reserveCapacity(safeColumnCount)
+            for c in 0..<safeColumnCount {
+                let idx = r * safeColumnCount + c
+                let rawCell = c < rowCells.count ? rowCells[c] : nil
+                let primaryContent = rawCell?.contents.first(where: { $0.contentType == 1 })
+                    ?? rawCell?.contents.first
+                let display = primaryContent?.value.displayText ?? ""
+                let rawText = primaryContent?.value.rawText ?? ""
+                let formula = rawText.hasPrefix("=") ? rawText : nil
+                let covered = coveredCells.contains(idx)
+                let align = cellAlignments[idx]
+                cells.append(DataTableCell(
+                    columnID: columns[c].id,
+                    value: display.isEmpty ? .empty : .string(display),
+                    formulaExpression: formula,
+                    cachedDisplayText: display.isEmpty ? nil : display,
+                    rowSpan: covered ? 1 : rowSpans[idx],
+                    colSpan: covered ? 1 : colSpans[idx],
+                    coveredByMerge: covered,
+                    horizontalAlignment: align?.horizontal,
+                    verticalAlignment: align?.vertical ?? .middle))
+            }
+            rows.append(DataTableRow(cells: cells))
+        }
+
+        let horizontalMargin = table.legacyStyleOverride?.horizontalCellMargin
+            ?? tableStyle?.horizontalMargin
+        let verticalMargin = table.legacyStyleOverride?.verticalCellMargin
+            ?? tableStyle?.verticalMargin
+        let defaultTableAlignment = tableStyle?.dataRowStyle.alignment
+            .flatMap { (1...9).contains($0) ? tableAlignment(fromCode: $0).horizontal : nil }
+            ?? columns.first?.alignment
+            ?? .left
+
+        return DataTableData(
+            columns: columns,
+            rows: rows,
+            title: nil,
+            rowHeights: Array(validHeights),
+            defaultRowHeight: defaultRowHeight,
+            defaultColumnWidth: defaultColumnWidth,
+            headerRowCount: 0,
+            cellMargin: 0,
+            horizontalTextMargin: horizontalMargin,
+            verticalTextMargin: verticalMargin,
+            textHeight: textHeight,
+            textStyleName: firstExplicitStyleName,
+            textColor: nil,
+            gridColor: nil,
+            gridLineWeight: nil,
+            headerFillColor: nil,
+            backgroundFillColor: nil,
+            cellAlignment: defaultTableAlignment)
     }
 
     // MARK: - Entity bodies -> primitives (DXF Y-flip conventions)
 
     private static func yflip(_ v: Vector3) -> Vector3 {
         Vector3(x: v.x, y: -v.y, z: v.z)
+    }
+
+    /// DWG/DXF planar-entity OCS point -> Zephyr internal point,
+    /// mirroring DXFEntityConverter.cadPoint: OCS->WCS then Y-flip.
+    /// Default extrusion (0,0,1) is a plain Y-flip.
+    static func cadOCSPoint(_ point: Vector3, normal: Vector3) -> Vector3 {
+        guard !DXFEntityConverter.isDefaultExtrusion(normal) else {
+            return yflip(point)
+        }
+        return yflip(DXFEntityConverter.ocsToWcs(point, extrusion: normal))
+    }
+
+    /// Extrusion whose OCS->WCS map mirrors in-plane handedness
+    /// (DXF bulge/angle mirror rule: non-default with negative Z).
+    static func isMirroredOCS(_ normal: Vector3) -> Bool {
+        !DXFEntityConverter.isDefaultExtrusion(normal) && normal.z < 0
     }
 
     private static func resolveColor(_ color: DWGColorValue, layerColor: ColorRGBA?) -> ColorRGBA? {
@@ -1081,6 +1595,7 @@ public enum DWGDocumentBuilder {
                               scale: scale, angle: angle, color: resolved, backgroundColor: bg)
         case .ray(let s, let d, _): return .ray(start: s, direction: d, color: resolved)
         case .xline(let p, let d, _): return .xline(point: p, direction: d, color: resolved)
+        case .table(let data, let origin, _): return .table(data: data, origin: origin, color: resolved)
         default: return prim
         }
     }
@@ -1270,6 +1785,8 @@ public enum DWGDocumentBuilder {
         case .text(let pos, let text, let h, let rot, let style, let ah, let av, let w, let col):
             return .text(position: shift(pos), text: text, height: h, rotation: rot,
                          style: style, alignH: ah, alignV: av, mtextWidth: w, color: col)
+        case .table(let data, let origin, let col):
+            return .table(data: data, origin: shift(origin), color: col)
         default: return prim
         }
     }
@@ -1303,22 +1820,40 @@ public enum DWGDocumentBuilder {
     ) -> DWGDecodedEntity.Body {
         switch type {
         case DWGObjectType.point:
-            let location = DWGEntityDecoders.readPoint(reader)
-            return .prims([.point(position: yflip(location))])
+            let point = DWGEntityDecoders.readPoint(reader)
+            return .prims([.point(
+                position: cadOCSPoint(point.location, normal: point.normal))])
         case DWGObjectType.line:
             let line = DWGEntityDecoders.readLine(reader, r13_14Only: r13_14Only)
             return .prims([.line(start: yflip(line.start), end: yflip(line.end))])
         case DWGObjectType.circle:
             let circle = DWGEntityDecoders.readCircle(reader)
-            return .prims([.circle(center: yflip(circle.center), radius: circle.radius)])
+            return .prims([.circle(
+                center: cadOCSPoint(circle.center, normal: circle.normal),
+                radius: circle.radius)])
         case DWGObjectType.arc:
             let arc = DWGEntityDecoders.readArc(reader)
+            // Angles mirror DXFEntityConverter.arcPrimitiveAngles:
+            // planar negative-Z extrusion remaps start/end through
+            // pi - angle (swapped) before the internal Y-flip swap.
+            var start = arc.startAngle
+            var end = arc.endAngle
+            let mirroredPlanar = abs(arc.normal.x) < 0.015625
+                && abs(arc.normal.y) < 0.015625 && arc.normal.z < 0
+            if mirroredPlanar {
+                start = .pi - arc.endAngle
+                end = .pi - arc.startAngle
+            }
             return .prims([.arc(
-                center: yflip(arc.center), radius: arc.radius,
-                startAngle: -arc.endAngle, endAngle: -arc.startAngle)])
+                center: cadOCSPoint(arc.center, normal: arc.normal),
+                radius: arc.radius,
+                startAngle: -end, endAngle: -start)])
         case DWGObjectType.solid:
-            let corners = DWGEntityDecoders.readSolid(reader)
-            return .prims([.fillPolygon(points: corners.map(yflip))])
+            let solid = DWGEntityDecoders.readSolid(reader)
+            return .prims([.fillPolygon(
+                points: solid.corners.map {
+                    cadOCSPoint($0, normal: solid.normal)
+                })])
         case DWGObjectType.face3D:
             let corners = DWGEntityDecoders.readFace3D(reader, r13_14Only: r13_14Only)
             return .prims([.polygon(points: corners.map(yflip))])
@@ -1344,11 +1879,20 @@ public enum DWGDocumentBuilder {
                 reader, r2004Plus: reader.main.isAtLeast("AC1018"),
                 r2010Plus: reader.main.isAtLeast("AC1024"))
             guard !hatch.loops.isEmpty else { return .prims([]) }
+            let hatchMirrored = isMirroredOCS(hatch.normal)
+            let hatchDefaultOCS = DXFEntityConverter.isDefaultExtrusion(hatch.normal)
             func flippedLoop(_ loop: CADPolyline) -> CADPolyline {
                 CADPolyline(
                     vertices: loop.vertices.map { v in
-                        CADPolylineVertex(
-                            position: yflip(v.position), bulge: -v.bulge,
+                        // Loop points are OCS at the hatch elevation;
+                        // the default-extrusion path keeps z verbatim
+                        // exactly like before.
+                        let raw = hatchDefaultOCS
+                            ? v.position
+                            : Vector3(x: v.position.x, y: v.position.y, z: hatch.elevation)
+                        return CADPolylineVertex(
+                            position: cadOCSPoint(raw, normal: hatch.normal),
+                            bulge: hatchMirrored ? v.bulge : -v.bulge,
                             startWidth: v.startWidth, endWidth: v.endWidth)
                     },
                     isClosed: loop.isClosed,
@@ -1393,12 +1937,15 @@ public enum DWGDocumentBuilder {
             let lw = DWGEntityDecoders.readLWPolyline(reader, r13_14Only: r13_14Only)
             if lw.vertices.isEmpty { return .prims([]) }
             if lw.vertices.count == 1 {
-                return .prims([.point(position: yflip(lw.vertices[0].position))])
+                return .prims([.point(
+                    position: cadOCSPoint(lw.vertices[0].position, normal: lw.normal))])
             }
+            let mirrored = isMirroredOCS(lw.normal)
             let path = CADPolyline(
                 vertices: lw.vertices.map { v in
                     CADPolylineVertex(
-                        position: yflip(v.position), bulge: -v.bulge,
+                        position: cadOCSPoint(v.position, normal: lw.normal),
+                        bulge: mirrored ? v.bulge : -v.bulge,
                         startWidth: v.startWidth, endWidth: v.endWidth)
                 },
                 isClosed: lw.isClosed,

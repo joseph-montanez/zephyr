@@ -579,6 +579,9 @@ jobs:
               "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad_unified_id.vert.dxil`" `"$shaderDir\cad_unified_id.vert.hlsl`"",
               "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_unified_id.frag.dxil`" `"$shaderDir\cad_unified_id.frag.hlsl`"",
               "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_unified_textured.frag.dxil`" `"$shaderDir\cad_unified_textured.frag.hlsl`"",
+              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad_stroke.vert.dxil`" `"$shaderDir\cad_stroke.vert.hlsl`"",
+              "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\cad_stroke.frag.dxil`" `"$shaderDir\cad_stroke.frag.hlsl`"",
+              "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\cad_stroke_id.vert.dxil`" `"$shaderDir\cad_stroke_id.vert.hlsl`"",
               "`"$dxcPath`" -T vs_6_0 -E main -Fo `"$outputDir\imgui.vert.dxil`" `"$shaderDir\imgui.vert.hlsl`"",
               "`"$dxcPath`" -T ps_6_0 -E main -Fo `"$outputDir\imgui.frag.dxil`" `"$shaderDir\imgui.frag.hlsl`""
             )

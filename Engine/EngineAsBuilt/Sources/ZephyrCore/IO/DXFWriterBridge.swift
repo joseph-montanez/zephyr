@@ -1778,6 +1778,7 @@ public enum DXFWriterBridge {
             let entry = DXFStyleEntry()
             entry.name = normalized.name
             entry.font = normalized.fontFile
+            entry.bigFont = normalized.bigFontFile
             entry.height = normalized.fixedHeight
             entry.width = normalized.widthFactor
             entry.oblique = normalized.obliqueAngle

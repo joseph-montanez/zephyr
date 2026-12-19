@@ -27,12 +27,12 @@ public enum DrawingViewFactory {
     ) -> [DrawingView] {
         imported.views.map { view -> DrawingView in
             let doc = CADDocument()
+            doc.textStyles = imported.textStyles
             doc.importLayersBlocksEntities(
                 layers: imported.layers,
                 blocks: imported.blocks,
                 entities: view.entities
             )
-            doc.textStyles = imported.textStyles
             doc.importMediaDefinitions(
                 image: imported.imageDefinitions, pdf: imported.pdfDefinitions)
             doc.linetypePatterns = imported.linetypePatterns

@@ -56,6 +56,8 @@ public final class CADRendererBridge {
     /// images). Populated by the main-actor pre-pass in `applySpecs`;
     /// merged into the tessellator stream in `mergeImageInputs`.
     internal var glyphTessInputs: [TessInput] = []
+    /// Cached total glyph quad count across `glyphTessInputs` (updated in `applySpecs` / `clear`).
+    internal var cachedGlyphQuadCount: Int = 0
     /// Image asset snapshot backing `imageTessInputs`, for main-thread GPU
     /// texture resolution at vertex-buffer upload time. Main-thread only.
     internal var imageAssetsForGPU: [String: CADImageAsset] = [:]
@@ -80,12 +82,16 @@ public final class CADRendererBridge {
         unsupportedCurveEntities: Int,
         blockLODBand: Int?,
         hatchLODBand: Int?,
-        census: BlockLOD.ContentCensus
+        census: BlockLOD.ContentCensus,
+        handleDrawOrders: [UUID: Int]
     )? = nil
     private let pendingLock = NSLock()
     /// Block-LOD band applied by the last full regen (nil = unknown).
     /// Main-thread only, like `appliedCurveLOD`.
     var appliedBlockLODBand: Int?
+    /// Exact block auto-collapse flip boundary from the last applied regen.
+    /// Main-thread only, like `appliedTextFlipBoundary`.
+    var appliedBlockFlipBoundary = BlockLOD.FlipBoundary()
     /// Band of the regen currently in flight (optimistic; cleared on apply).
     /// Main-thread only.
     var blockLODBandInFlight: Int?
@@ -111,10 +117,15 @@ public final class CADRendererBridge {
     func desiredBlockLODBand(pixelsPerUnit: Double, autoEnabled: Bool) -> Int? {
         guard autoEnabled, lastContentCensus.blockInserts > 0
         else { return nil }
+        guard appliedBlockLODBand != nil, pixelsPerUnit.isFinite, pixelsPerUnit > 0
+        else { return nil }
         let want = BlockLOD.stickyBand(
             pixelsPerUnit: pixelsPerUnit,
             current: blockLODBandInFlight ?? appliedBlockLODBand)
         if want == appliedBlockLODBand || want == blockLODBandInFlight { return nil }
+        let designZoom = CurveScreenTessellation.designZoom(for: want)
+        guard appliedBlockFlipBoundary.wouldFlip(atDesignZoom: designZoom)
+        else { return nil }
         return want
     }
 
@@ -164,6 +175,7 @@ public final class CADRendererBridge {
         var plan: CurveLODEntityPlan
         var ids: [SpriteID]
         var entityIndex: UInt32
+        var drawOrder: Int = 0
     }
     private var curveSlots: [CurveLODSlot] = []
     private var appliedCurveLOD: CurveScreenTessellationContext?
@@ -226,7 +238,7 @@ public final class CADRendererBridge {
                 generation, revision, renderOrigin, snapshot.autoContrastTrueColor,
                 snapshot.pointDisplayMode, snapshot.pointDisplaySize, plan.results,
                 curveTessellation, plan.curvePlans, plan.unsupportedCurveEntities,
-                blockLOD?.band, curveTessellation?.band, plan.census)
+                blockLOD?.band, curveTessellation?.band, plan.census, plan.handleDrawOrders)
         }
     }
 
@@ -243,12 +255,13 @@ public final class CADRendererBridge {
         imageStore: [String: CADImageAsset],
         viewportBackground: (UInt8, UInt8, UInt8, UInt8),
         splineTessellationDivisor: Double = 5000.0,
-        engine: PhrostEngine
+        engine: PhrostEngine,
+        skipSpatialGrid: Bool = false
     ) -> Bool {
         let applied = pendingLock.withLock { () -> (
             CADRenderOrigin, Bool, Int, Double, [EntityResult],
             UInt64, CurveScreenTessellationContext?, [CurveLODEntityPlan], Int,
-            Int?, Int?, BlockLOD.ContentCensus
+            Int?, Int?, BlockLOD.ContentCensus, [UUID: Int]
         )? in
             guard let p = pendingResults else { return nil }
             if p.generation != wantGen {
@@ -263,12 +276,12 @@ public final class CADRendererBridge {
                 p.renderOrigin, p.autoContrastTrueColor, p.pointDisplayMode,
                 p.pointDisplaySize, p.results, p.revision, p.curveLOD,
                 p.curvePlans, p.unsupportedCurveEntities,
-                p.blockLODBand, p.hatchLODBand, p.census)
+                p.blockLODBand, p.hatchLODBand, p.census, p.handleDrawOrders)
         }
         guard let (
             renderOrigin, autoContrastTrueColor, pointDisplayMode, pointDisplaySize,
             results, revision, curveLOD, curvePlans, unsupportedCurveEntities,
-            blockLODBand, hatchLODBand, census
+            blockLODBand, hatchLODBand, census, handleDrawOrders
         ) = applied else { return false }
         geometryManager.renderOrigin = renderOrigin
         geometryManager.autoContrastTrueColor = autoContrastTrueColor
@@ -280,13 +293,19 @@ public final class CADRendererBridge {
             results, into: geometryManager, spriteManager: spriteManager,
             imageStore: imageStore, viewportBackground: viewportBackground,
             engine: engine, curveLODContext: curveLOD,
-            detachedTextBoundary: census.detachedTextFlipBoundary)
+            detachedTextBoundary: census.detachedTextFlipBoundary,
+            handleDrawOrders: handleDrawOrders,
+            skipSpatialGrid: skipSpatialGrid)
         let applyMs = Double(DispatchTime.now().uptimeNanoseconds &- applyStart) / 1_000_000.0
         print("[ZoomPerf] regen applyMs=\(String(format: "%.2f", applyMs)) gen=\(wantGen) primitives=\(geometryManager.primitiveCount) textBoundary:solid=\(appliedTextFlipBoundary.largestSolidHeight.map { String(format: "%.4f", $0) } ?? "none") legible=\(appliedTextFlipBoundary.smallestLegibleHeight.map { String(format: "%.4f", $0) } ?? "none")")
         curveSlots = curvePlans.compactMap { plan in
-            guard let ids = entityPrimitiveMap[plan.handle], !ids.isEmpty,
-                  let entityIndex = handleToEntityIndex[plan.handle] else { return nil }
-            return CurveLODSlot(plan: plan, ids: ids, entityIndex: entityIndex)
+            guard let entityIndex = handleToEntityIndex[plan.handle] else { return nil }
+            let entityIDs = entityPrimitiveMap[plan.handle] ?? []
+            let ids = Self.curveSlotIDs(for: plan, entityIDs: entityIDs)
+            guard !ids.isEmpty || plan.clipPolygonWorld != nil else { return nil }
+            return CurveLODSlot(
+                plan: plan, ids: ids, entityIndex: entityIndex,
+                drawOrder: handleDrawOrders[plan.handle] ?? 0)
         }
         appliedCurveLOD = curveLOD
         appliedRevision = revision
@@ -294,6 +313,7 @@ public final class CADRendererBridge {
         curveUnsupportedCount = unsupportedCurveEntities
         curveInFlight = nil
         appliedBlockLODBand = blockLODBand
+        appliedBlockFlipBoundary = census.blockFlipBoundary
         blockLODBandInFlight = nil
         appliedHatchBand = hatchLODBand
         hatchBandInFlight = nil
@@ -344,6 +364,7 @@ public final class CADRendererBridge {
         curveUnsupportedCount = 0
         curveInFlight = nil
         appliedBlockLODBand = nil
+        appliedBlockFlipBoundary = BlockLOD.FlipBoundary()
         blockLODBandInFlight = nil
         appliedHatchBand = nil
         hatchBandInFlight = nil
@@ -377,12 +398,14 @@ public final class CADRendererBridge {
     /// caller so small pans stay inside the previously tessellated region.
     func desiredCurveLOD(
         pixelsPerUnit: Double,
-        viewport: ScreenTessellationViewport
+        viewport: ScreenTessellationViewport?,
+        allowSolidification: Bool = true
     ) -> CurveScreenTessellationContext? {
         CurveScreenTessellationContext.forPixelsPerUnit(
             pixelsPerUnit,
             currentBand: curveInFlight?.band ?? appliedCurveLOD?.band,
-            viewport: viewport)
+            viewport: viewport,
+            allowSolidification: allowSolidification)
     }
 
     /// Decide whether the applied curve tessellation is still valid for a new
@@ -410,6 +433,7 @@ public final class CADRendererBridge {
 
     static func isCurveLODContainedSatisfied(applied: CurveScreenTessellationContext, desired: CurveScreenTessellationContext) -> Bool {
         guard desired.band == applied.band else { return false }
+        if applied.viewport == nil { return true }
         guard let appliedViewport = applied.viewport, let desiredViewport = desired.viewport else { return false }
         return appliedViewport.contains(desiredViewport)
     }
@@ -438,12 +462,6 @@ public final class CADRendererBridge {
         // next full regen; the live count is reported in [PerfStats].
         guard !curveSlots.isEmpty else {
             appliedCurveLOD = desired
-            return .none
-        }
-        if desired.band == applied.band,
-           let appliedViewport = applied.viewport,
-           let desiredViewport = desired.viewport,
-           appliedViewport.contains(desiredViewport) {
             return .none
         }
         curveTask?.cancel()
@@ -525,7 +543,8 @@ public final class CADRendererBridge {
             viewport: context.viewport,
             maximumSegments: perPrimitive,
             maximumDepth: context.maximumDepth,
-            totalMaximumSegments: context.totalMaximumSegments)
+            totalMaximumSegments: context.totalMaximumSegments,
+            allowSolidification: context.allowSolidification)
         let orderedPlans = plans.sorted(by: { $0.orderIndex < $1.orderIndex })
         var updates: [CurveLODUpdate] = []
         updates.reserveCapacity(orderedPlans.count)
@@ -642,19 +661,8 @@ public final class CADRendererBridge {
                 specs: specs,
                 polygon: renderPolygon,
                 inverted: plan.clipInverted)
-            if plan.showClipFrame, let first = renderPolygon.first {
-                specs.append(PrimitiveSpec(
-                    type: .lines,
-                    points: renderPolygon + [first],
-                    rects: [],
-                    corners: [],
-                    z: plan.baseZ + 1_500_000.0,
-                    color: (plan.color.r, plan.color.g, plan.color.b, plan.color.a),
-                    lineWeight: 0.0,
-                    geomWidth: 0.0))
-            }
         }
-        guard !specs.isEmpty else { return nil }
+        guard !specs.isEmpty || plan.clipPolygonWorld != nil else { return nil }
         return CurveLODUpdate(
             handle: plan.handle,
             orderIndex: plan.orderIndex,
@@ -753,7 +761,23 @@ public final class CADRendererBridge {
         }
     }
 
-    /// Replace whole-entity spec ranges for curve-bearing entities. When an
+    /// Collect the primitive IDs belonging to a plan's curve-bearing spec ranges.
+    static func curveSlotIDs(
+        for plan: CurveLODEntityPlan,
+        entityIDs: [SpriteID]
+    ) -> [SpriteID] {
+        var ids: [SpriteID] = []
+        let total = plan.primitives.reduce(0) { $0 + $1.specRange.count }
+        ids.reserveCapacity(total)
+        for prim in plan.primitives {
+            guard prim.specRange.lowerBound >= 0,
+                  prim.specRange.upperBound <= entityIDs.count else { continue }
+            ids.append(contentsOf: entityIDs[prim.specRange])
+        }
+        return ids
+    }
+
+    /// Replace curve-bearing spec slices for curve-bearing entities. When an
     /// update has the same spec count, types, and styles as the stored
     /// primitives, payloads swap in place: sprite IDs, z order, and grid
     /// filing survive. Any mismatch takes the remove/add path, which also
@@ -774,6 +798,11 @@ public final class CADRendererBridge {
         for update in updates.sorted(by: { $0.orderIndex < $1.orderIndex }) {
             guard let slotIndex = slotIndexesByHandle[update.handle] else { continue }
             let oldIDs = slots[slotIndex].ids
+
+            if oldIDs.isEmpty && update.specs.isEmpty {
+                outcome.applied += 1
+                continue
+            }
 
             var payloads: [(points: [SDL_FPoint], rects: [SDL_FRect], corners: [SDL_FPoint])]?
             if oldIDs.count == update.specs.count, !oldIDs.isEmpty {
@@ -825,11 +854,21 @@ public final class CADRendererBridge {
                     viewportBackground: viewportBackground)
                 if let prim = geometryManager.getPrimitive(id: id) {
                     prim.entityIndex = slots[slotIndex].entityIndex
+                    prim.drawOrder = slots[slotIndex].drawOrder
                 }
                 newIDs.append(id)
             }
             slots[slotIndex].ids = newIDs
-            entityPrimitiveMap[update.handle] = newIDs
+            if var existing = entityPrimitiveMap[update.handle] {
+                if !oldIDs.isEmpty {
+                    let removed = Set(oldIDs)
+                    existing.removeAll { removed.contains($0) }
+                }
+                existing.append(contentsOf: newIDs)
+                entityPrimitiveMap[update.handle] = existing
+            } else {
+                entityPrimitiveMap[update.handle] = newIDs
+            }
             outcome.gridNeedsRebuild = true
             outcome.applied += 1
         }
@@ -866,6 +905,7 @@ public final class CADRendererBridge {
         let brush: PenStrokeBrushSettings?
         let stabilization: PenStrokeStabilizationSettings?
         let z: Double
+        let specRange: Range<Int>
 
         init(
             primitive: CADPrimitive,
@@ -881,7 +921,8 @@ public final class CADRendererBridge {
             isDimensionDefpoint: Bool = false,
             brush: PenStrokeBrushSettings?,
             stabilization: PenStrokeStabilizationSettings?,
-            z: Double
+            z: Double,
+            specRange: Range<Int> = 0..<0
         ) {
             self.primitive = primitive
             self.color = color
@@ -897,6 +938,7 @@ public final class CADRendererBridge {
             self.brush = brush
             self.stabilization = stabilization
             self.z = z
+            self.specRange = specRange
         }
     }
 
@@ -1322,6 +1364,26 @@ public final class CADRendererBridge {
         return plan.results
     }
 
+    /// Allocation-free lexicographic comparison matching uppercase `UUID.uuidString` order.
+    nonisolated static func uuidLessThan(_ a: UUID, _ b: UUID) -> Bool {
+        let ab = a.uuid
+        let bb = b.uuid
+        let aHi: UInt64 =
+            (UInt64(ab.0) << 56) | (UInt64(ab.1) << 48) | (UInt64(ab.2) << 40) | (UInt64(ab.3) << 32) |
+            (UInt64(ab.4) << 24) | (UInt64(ab.5) << 16) | (UInt64(ab.6) << 8)  | UInt64(ab.7)
+        let bHi: UInt64 =
+            (UInt64(bb.0) << 56) | (UInt64(bb.1) << 48) | (UInt64(bb.2) << 40) | (UInt64(bb.3) << 32) |
+            (UInt64(bb.4) << 24) | (UInt64(bb.5) << 16) | (UInt64(bb.6) << 8)  | UInt64(bb.7)
+        if aHi != bHi { return aHi < bHi }
+        let aLo: UInt64 =
+            (UInt64(ab.8) << 56) | (UInt64(ab.9) << 48) | (UInt64(ab.10) << 40) | (UInt64(ab.11) << 32) |
+            (UInt64(ab.12) << 24) | (UInt64(ab.13) << 16) | (UInt64(ab.14) << 8) | UInt64(ab.15)
+        let bLo: UInt64 =
+            (UInt64(bb.8) << 56) | (UInt64(bb.9) << 48) | (UInt64(bb.10) << 40) | (UInt64(bb.11) << 32) |
+            (UInt64(bb.12) << 24) | (UInt64(bb.13) << 16) | (UInt64(bb.14) << 8) | UInt64(bb.15)
+        return aLo < bLo
+    }
+
     nonisolated static func computeSpecsWithCurvePlan(
         fromSnapshot snapshot: CADDocumentSnapshot,
         simplifyComplexBlocks: Bool,
@@ -1334,7 +1396,8 @@ public final class CADRendererBridge {
         results: [EntityResult],
         curvePlans: [CurveLODEntityPlan],
         unsupportedCurveEntities: Int,
-        census: BlockLOD.ContentCensus
+        census: BlockLOD.ContentCensus,
+        handleDrawOrders: [UUID: Int]
     ) {
         let perfEntryNs = DispatchTime.now().uptimeNanoseconds
         var visible:
@@ -1376,14 +1439,29 @@ public final class CADRendererBridge {
             snapshot.layers.values.map { ($0.name.uppercased(), $0) },
             uniquingKeysWith: { first, _ in first })
 
-        let sortedEntities = snapshot.entities.values.sorted { e1, e2 in
-            let o1 = e1.drawOrder
-            let o2 = e2.drawOrder
-            
-            if o1 != o2 {
-                return o1 < o2
-            }
-            return e1.handle.uuidString < e2.handle.uuidString
+        let allEntities = Array(snapshot.entities.values)
+        var entityOrder: [(drawOrder: Int, handle: UUID, idx: Int)] = []
+        entityOrder.reserveCapacity(allEntities.count)
+        var blockInsertEntityCount = 0
+        for (idx, entity) in allEntities.enumerated() {
+            if entity.blockID != nil { blockInsertEntityCount += 1 }
+            entityOrder.append((entity.drawOrder, entity.handle, idx))
+        }
+        let effectiveBlockLOD: BlockLODContext? = (blockLOD != nil
+            && BlockLOD.shouldAutoCollapse(
+                entityCount: allEntities.count,
+                blockInsertCount: blockInsertEntityCount))
+            ? blockLOD
+            : nil
+        if Task.isCancelled {
+            return ([], [], 0, BlockLOD.ContentCensus(), [:])
+        }
+        entityOrder.sort { lhs, rhs in
+            if lhs.drawOrder != rhs.drawOrder { return lhs.drawOrder < rhs.drawOrder }
+            return Self.uuidLessThan(lhs.handle, rhs.handle)
+        }
+        if Task.isCancelled {
+            return ([], [], 0, BlockLOD.ContentCensus(), [:])
         }
 
         // Phase 2 split: frozen layers are excluded from regeneration
@@ -1391,11 +1469,27 @@ public final class CADRendererBridge {
         // free) but emit no draw output. `display` rides into the chunk
         // tasks for lock fade and transparency/lineweight toggles.
         let display = snapshot.layerDisplay
-        let hiddenHandles: Set<UUID> = Set(sortedEntities.lazy.filter({ entity in
-            guard let layer = snapshot.layers[entity.layerID] else { return false }
-            return LayerAccess.isRegenerated(layer) && !LayerAccess.isDrawn(layer)
-        }).map(\.handle))
-        for entity in sortedEntities {
+        let hasHiddenLayers = snapshot.layers.values.contains {
+            LayerAccess.isRegenerated($0) && !LayerAccess.isDrawn($0)
+        }
+        var mutableHiddenHandles: Set<UUID> = []
+        var handleDrawOrders: [UUID: Int] = [:]
+        handleDrawOrders.reserveCapacity(allEntities.count)
+        visible.reserveCapacity(allEntities.count)
+        let shouldCountCurves = curveTessellation != nil
+        var curvePrimitiveCount = 0
+        for (orderIdx, entry) in entityOrder.enumerated() {
+            if (orderIdx & 0xFFF) == 0 && Task.isCancelled {
+                return ([], [], 0, BlockLOD.ContentCensus(), [:])
+            }
+            let entity = allEntities[entry.idx]
+            if hasHiddenLayers,
+               let baseLayer = snapshot.layers[entity.layerID],
+               LayerAccess.isRegenerated(baseLayer),
+               !LayerAccess.isDrawn(baseLayer) {
+                mutableHiddenHandles.insert(entity.handle)
+            }
+            handleDrawOrders[entity.handle] = entity.drawOrder
             guard let baseLayer = snapshot.layers[entity.layerID], LayerAccess.isRegenerated(baseLayer) else {
                 continue
             }
@@ -1683,12 +1777,21 @@ public final class CADRendererBridge {
                 snapshot.blocks[$0]?.isXref == true
             } ?? false
             let worldDiag = entity.worldBoundingBox.map { hypot($0.size.x, $0.size.y) }
-            if let lodKind = BlockLOD.collapseKind(
+            let lodKind = BlockLOD.collapseKind(
                 worldDiagonal: worldDiag,
                 geometryCount: geometry.count,
                 isXref: isXrefEntity,
                 manualSimplify: simplifyComplexBlocks,
-                context: blockLOD)
+                context: effectiveBlockLOD)
+            if effectiveBlockLOD != nil, !isXrefEntity,
+               geometry.count > BlockLOD.minCollapsiblePrimitives,
+               !simplifyComplexBlocks,
+               let diag = worldDiag, diag.isFinite, diag > 0 {
+                census.blockFlipBoundary.record(
+                    worldDiagonal: diag,
+                    collapsed: lodKind == .solidBox)
+            }
+            if let lodKind
             {
                 // Prefer the visible-only box: hidden construction geometry
                 // (clearance circles, DEFPOINTS frames) must not inflate the
@@ -1777,12 +1880,19 @@ public final class CADRendererBridge {
             let penStrokeStabilizationSettings = PenStrokeStabilizationSettings.from(
                 xdata: entity.xdata)
 
+            var entityCurves = 0
+            if shouldCountCurves {
+                for p in geometry where CADPrimitiveGenerator.isCurveBearing(p) {
+                    entityCurves += 1
+                }
+            }
             if let array = entity.arrayData {
                 let path = CADArrayPathResolver.points(
                     for: array,
                     containerTransform: entity.transform,
                     snapshot: snapshot)
                 for instance in array.evaluatedInstances(pathPoints: path) {
+                    curvePrimitiveCount += entityCurves
                     visible.append((index, entity.handle, geometry, primitiveStyles,
                                     primitiveXData, entity.transform.multiplying(by: instance.transform),
                                     entityColor, entityIsTrueColor, lineType, lineWeight, lineTypeScale, geomWidth,
@@ -1794,6 +1904,7 @@ public final class CADRendererBridge {
                     index += 1
                 }
             } else {
+                curvePrimitiveCount += entityCurves
                 visible.append((index, entity.handle, geometry, primitiveStyles,
                                 primitiveXData, entity.transform, entityColor, entityIsTrueColor, lineType, lineWeight,
                                 lineTypeScale, geomWidth, penStrokeBrushSettings,
@@ -1805,6 +1916,7 @@ public final class CADRendererBridge {
                 index += 1
             }
         }
+        let hiddenHandles = mutableHiddenHandles
 
         let zBand: Double = 100.0
         let numProcessors = ProcessInfo.processInfo.activeProcessorCount
@@ -1820,11 +1932,6 @@ public final class CADRendererBridge {
 
         let curveBudgetContext: CurveScreenTessellationContext? = {
             guard let lod = curveTessellation else { return nil }
-            let curvePrimitiveCount = visible.reduce(0) { partial, entity in
-                partial + entity.geometry.filter {
-                    CADPrimitiveGenerator.isCurveBearing($0)
-                }.count
-            }
             guard curvePrimitiveCount > 0 else { return lod }
             return CurveScreenTessellationContext(
                 pixelsPerUnit: lod.pixelsPerUnit,
@@ -1833,8 +1940,12 @@ public final class CADRendererBridge {
                 viewport: lod.viewport,
                 maximumSegments: lod.budgetedMaximumSegments(curveCount: curvePrimitiveCount),
                 maximumDepth: lod.maximumDepth,
-                totalMaximumSegments: lod.totalMaximumSegments)
+                totalMaximumSegments: lod.totalMaximumSegments,
+                allowSolidification: lod.allowSolidification)
         }()
+        if Task.isCancelled {
+            return ([], [], 0, BlockLOD.ContentCensus(), [:])
+        }
 
         return await withTaskGroup(of: (
             results: [EntityResult],
@@ -1876,7 +1987,8 @@ public final class CADRendererBridge {
                         var chunkUnsupportedCurves = 0
                         var chunkDiagnostics = CurveTessellationDiagnostics()
                         var chunkTextBoundary = TextLOD.FlipBoundary()
-                        for v in chunk {
+                        for (chunkIter, v) in chunk.enumerated() {
+                            if (chunkIter & 0x3FF) == 0 && Task.isCancelled { break }
                             guard !hiddenHandles.contains(v.handle) else { continue }
                             let baseZ = Double(v.index) * zBand
                             var specs: [PrimitiveSpec] = []
@@ -1908,11 +2020,17 @@ public final class CADRendererBridge {
                             var textSprites: [TextSpriteSpec] = []
                             var lodPrimitives: [CurveLODPrimitive] = []
                             var lodHasCurve = false
-                            let lodSupported = v.geometry.allSatisfy { primitive in
-                                if case .table = primitive { return false }
-                                if case .image = primitive { return false }
-                                if case .text = primitive { return false }
-                                return true
+
+                            var clipPolygonWorld: [Vector3]? = nil
+                            var renderClipPolygon: [SDL_FPoint]? = nil
+                            var clipInverted = false
+                            if let clip = v.clipData, clip.isEnabled, clip.boundary.count >= 3 {
+                                let world = clip.boundary.map(v.transform.transformPoint)
+                                renderClipPolygon = world.map {
+                                    SDL_FPoint(x: renderOrigin.localX($0.x), y: renderOrigin.localY($0.y))
+                                }
+                                clipPolygonWorld = world
+                                clipInverted = clip.isInverted
                             }
 
                             for item in orderedGeometry {
@@ -1951,6 +2069,13 @@ public final class CADRendererBridge {
 
                                 if case .text(let pos, let text, let height, let rotation, let style, let alignH, let alignV, let mtextWidth, _) = primitive {
                                     let textStyle = CADTextStyle.resolve(style, in: snapshot.textStyles)
+                                    if CADFontManager.isTextSuppressedByMissingBigFont(
+                                        style: style,
+                                        textStyles: snapshot.textStyles,
+                                        xdata: primitiveXData) {
+                                        currentZ += 0.01
+                                        continue
+                                    }
                                     let fontFile = textStyle.fontFile
                                     let resolvedColor = drawStyle.color
                                     let spriteColor = (resolvedColor.r, resolvedColor.g, resolvedColor.b, resolvedColor.a)
@@ -2078,7 +2203,7 @@ public final class CADRendererBridge {
                                     // height; TTF (`willSprite`) text records at
                                     // apply time and the two halves merge there.
                                     let solidifiesHere = curveTessellation.map {
-                                        !willSprite && TextLOD.shouldSolidify(
+                                        $0.allowSolidification && !willSprite && TextLOD.shouldSolidify(
                                             worldHeight: worldHeight,
                                             designZoom: $0.designZoom)
                                     } ?? false
@@ -2206,7 +2331,14 @@ public final class CADRendererBridge {
                                         mirrorX: primitiveMirrorX, mirrorY: primitiveMirrorY,
                                         textVertical: primitiveVertical,
                                         lineSpacingFactor: primitiveLineSpacing) {
-                                        specs.append(mask)
+                                        if let renderClipPolygon {
+                                            specs.append(contentsOf: CADRenderClipper.clip(
+                                                specs: [mask],
+                                                polygon: renderClipPolygon,
+                                                inverted: clipInverted))
+                                        } else {
+                                            specs.append(mask)
+                                        }
                                     }
                                 }
 
@@ -2219,29 +2351,7 @@ public final class CADRendererBridge {
                                     isDimensionDefpoint = false
                                 }
 
-                                if curveBudgetContext != nil,
-                                   CADPrimitiveGenerator.isCurveBearing(primitiveForRender) {
-                                    lodHasCurve = true
-                                }
-                                if curveBudgetContext != nil, lodSupported {
-                                    lodPrimitives.append(CurveLODPrimitive(
-                                        primitive: primitiveForRender,
-                                        color: (drawStyle.color.r, drawStyle.color.g,
-                                                drawStyle.color.b, drawStyle.color.a),
-                                        lineType: drawStyle.lineType,
-                                        lineWeight: drawStyle.lineWeight,
-                                        lineTypeScale: drawStyle.lineTypeScale,
-                                        geomWidth: drawStyle.geomWidth,
-                                        textWidthFactor: primitiveTextWidthFactor,
-                                        textObliqueAngle: primitiveTextObliqueAngle,
-                                        opacityMultiplier: drawStyle.opacityMultiplier,
-                                        isTrueColor: drawStyle.isTrueColor,
-                                        isDimensionDefpoint: isDimensionDefpoint,
-                                        brush: v.penStrokeBrushSettings,
-                                        stabilization: v.penStrokeStabilizationSettings,
-                                        z: primZ))
-                                }
-                                let s = CADPrimitiveGenerator.computePrimitiveSpecs(
+                                var s = CADPrimitiveGenerator.computePrimitiveSpecs(
                                     from: primitiveForRender,
                                     transform: v.transform,
                                     color: (drawStyle.color.r, drawStyle.color.g,
@@ -2270,6 +2380,12 @@ public final class CADRendererBridge {
                                     textLineSpacing: primitiveLineSpacing,
                                     splineDecompositionCache: splineDecompositionCache,
                                     isDimensionDefpoint: isDimensionDefpoint)
+                                if let renderClipPolygon {
+                                    s = CADRenderClipper.clip(
+                                        specs: s,
+                                        polygon: renderClipPolygon,
+                                        inverted: clipInverted)
+                                }
                                 if s.count > 10000 {
                                     let typeStr: String
                                     switch primitive {
@@ -2296,7 +2412,30 @@ public final class CADRendererBridge {
                                     }
                                     print("[CADBridge]   EXPLOSION: \(typeStr) → \(s.count) specs (lineType=\(drawStyle.lineType), lw=\(drawStyle.lineWeight), ltScale=\(drawStyle.lineTypeScale))")
                                 }
+                                let specStart = specs.count
                                 specs.append(contentsOf: s)
+                                let specEnd = specs.count
+                                if curveBudgetContext != nil,
+                                   CADPrimitiveGenerator.isCurveBearing(primitiveForRender) {
+                                    lodHasCurve = true
+                                    lodPrimitives.append(CurveLODPrimitive(
+                                        primitive: primitiveForRender,
+                                        color: (drawStyle.color.r, drawStyle.color.g,
+                                                drawStyle.color.b, drawStyle.color.a),
+                                        lineType: drawStyle.lineType,
+                                        lineWeight: drawStyle.lineWeight,
+                                        lineTypeScale: drawStyle.lineTypeScale,
+                                        geomWidth: drawStyle.geomWidth,
+                                        textWidthFactor: primitiveTextWidthFactor,
+                                        textObliqueAngle: primitiveTextObliqueAngle,
+                                        opacityMultiplier: drawStyle.opacityMultiplier,
+                                        isTrueColor: drawStyle.isTrueColor,
+                                        isDimensionDefpoint: isDimensionDefpoint,
+                                        brush: v.penStrokeBrushSettings,
+                                        stabilization: v.penStrokeStabilizationSettings,
+                                        z: primZ,
+                                        specRange: specStart..<specEnd))
+                                }
                                 currentZ += 0.01
                             }
 
@@ -2333,61 +2472,44 @@ public final class CADRendererBridge {
                                 }
                             }
 
-                            var clipPolygonWorld: [Vector3]? = nil
-                            var clipInverted = false
-                            if let clip = v.clipData, clip.isEnabled, clip.boundary.count >= 3 {
-                                let world = clip.boundary.map(v.transform.transformPoint)
-                                let renderPolygon = world.map {
-                                    SDL_FPoint(x: renderOrigin.localX($0.x), y: renderOrigin.localY($0.y))
-                                }
-                                specs = CADRenderClipper.clip(
-                                    specs: specs,
-                                    polygon: renderPolygon,
-                                    inverted: clip.isInverted)
-                                clipPolygonWorld = world
-                                clipInverted = clip.isInverted
-                                if v.showClipFrame {
-                                    let frame = renderPolygon + [renderPolygon[0]]
-                                    specs.append(PrimitiveSpec(
-                                        type: .lines,
-                                        points: frame,
-                                        rects: [],
-                                        corners: [],
-                                        z: baseZ + 1_500_000.0,
-                                        color: (v.color.r, v.color.g, v.color.b, v.color.a),
-                                        lineWeight: 0.0,
-                                        geomWidth: 0.0))
-                                }
+                            if let renderClipPolygon, v.showClipFrame {
+                                let frame = renderClipPolygon + [renderClipPolygon[0]]
+                                specs.append(PrimitiveSpec(
+                                    type: .lines,
+                                    points: frame,
+                                    rects: [],
+                                    corners: [],
+                                    z: baseZ + 1_500_000.0,
+                                    color: (v.color.r, v.color.g, v.color.b, v.color.a),
+                                    lineWeight: 0.0,
+                                    geomWidth: 0.0))
                             }
 
-                            if curveBudgetContext != nil, lodHasCurve {
-                                if lodSupported, !lodPrimitives.isEmpty {
-                                    chunkCurvePlans.append(CurveLODEntityPlan(
-                                        handle: v.handle,
-                                        orderIndex: v.index,
-                                        transform: v.transform,
-                                        renderOrigin: renderOrigin,
-                                        textStyleFonts: snapshot.textStyleFonts,
-                                        linetypePatterns: snapshot.linetypePatterns,
-                                        unitScaleFromMM: snapshot.unit.scaleFromMM,
-                                        baseZ: baseZ,
-                                        color: v.color,
-                                        clipPolygonWorld: clipPolygonWorld,
-                                        clipInverted: clipInverted,
-                                        showClipFrame: v.showClipFrame,
-                                        primitives: lodPrimitives))
-                                } else {
-                                    chunkUnsupportedCurves += 1
-                                }
+                            if curveBudgetContext != nil, lodHasCurve, !lodPrimitives.isEmpty {
+                                chunkCurvePlans.append(CurveLODEntityPlan(
+                                    handle: v.handle,
+                                    orderIndex: v.index,
+                                    transform: v.transform,
+                                    renderOrigin: renderOrigin,
+                                    textStyleFonts: snapshot.textStyleFonts,
+                                    linetypePatterns: snapshot.linetypePatterns,
+                                    unitScaleFromMM: snapshot.unit.scaleFromMM,
+                                    baseZ: baseZ,
+                                    color: v.color,
+                                    clipPolygonWorld: clipPolygonWorld,
+                                    clipInverted: clipInverted,
+                                    showClipFrame: v.showClipFrame,
+                                    primitives: lodPrimitives))
                             }
 
                             chunkResults.append((
                                 v.handle, specs, textSprites, imageSpecs,
                                 clipPolygonWorld, clipInverted))
                         }
+                        let gChunkNs = DispatchTime.now().uptimeNanoseconds &- chunkStart
                         chunkDiagnostics.recordChunk(
                             .geometry,
-                            cpuNs: DispatchTime.now().uptimeNanoseconds &- chunkStart)
+                            cpuNs: gChunkNs)
                         return (
                             results: chunkResults,
                             curvePlans: chunkCurvePlans,
@@ -2413,11 +2535,15 @@ public final class CADRendererBridge {
                         var chunkResults: [EntityResult] = []
                         var chunkTextBoundary = TextLOD.FlipBoundary()
                         var chunkDiagnostics = CurveTessellationDiagnostics()
-                        for vt in chunk {
+                        for (chunkIter, vt) in chunk.enumerated() {
+                            if (chunkIter & 0x3FF) == 0 && Task.isCancelled { break }
                             guard !hiddenHandles.contains(vt.handle) else { continue }
                             let baseZ = Double(vt.index) * zBand + 1000000.0
                             let color = (vt.color.r, vt.color.g, vt.color.b, vt.color.a)
                             let textStyle = CADTextStyle.resolve(vt.textStyle, in: snapshot.textStyles)
+                            if CADFontManager.hasMissingBigFont(for: textStyle, formatted: vt.formattedText) {
+                                continue
+                            }
                             let fontFile = textStyle.fontFile
                             var specs: [PrimitiveSpec] = []
                             var textSprites: [TextSpriteSpec] = []
@@ -2474,7 +2600,7 @@ public final class CADRendererBridge {
                             if !isTTFRoute, let lod = curveTessellation {
                                 chunkTextBoundary.record(
                                     worldHeight: worldHeight,
-                                    drewSolid: TextLOD.shouldSolidify(
+                                    drewSolid: lod.allowSolidification && TextLOD.shouldSolidify(
                                         worldHeight: worldHeight,
                                         designZoom: lod.designZoom))
                             }
@@ -2487,7 +2613,7 @@ public final class CADRendererBridge {
                             // not the plain-text estimate. Path-B SHX specs
                             // use the generator `isTrueColor` default
                             // (false); match it.
-                            if let lod = curveTessellation, !isTTFRoute,
+                            if let lod = curveTessellation, lod.allowSolidification, !isTTFRoute,
                                TextLOD.shouldSolidify(
                                    worldHeight: worldHeight,
                                    designZoom: lod.designZoom) {
@@ -2712,9 +2838,10 @@ public final class CADRendererBridge {
                             }
                             chunkResults.append((vt.handle, specs, textSprites, [ImageSpec](), nil, false))
                         }
+                        let tChunkNs = DispatchTime.now().uptimeNanoseconds &- chunkStart
                         chunkDiagnostics.recordChunk(
                             .text,
-                            cpuNs: DispatchTime.now().uptimeNanoseconds &- chunkStart)
+                            cpuNs: tChunkNs)
                         return (
                             results: chunkResults,
                             curvePlans: [],
@@ -2744,11 +2871,17 @@ public final class CADRendererBridge {
                 lodDiagnostics.merge(chunkOutput.diagnostics)
                 census.detachedTextFlipBoundary.merge(chunkOutput.textBoundary)
             }
+            var resultCountByHandle: [UUID: Int] = [:]
+            resultCountByHandle.reserveCapacity(collected.count)
+            for result in collected {
+                resultCountByHandle[result.handle, default: 0] += 1
+            }
             var deduplicatedPlans: [CurveLODEntityPlan] = []
             deduplicatedPlans.reserveCapacity(curvePlans.count)
             var seenPlanHandles = Set<UUID>()
             for plan in curvePlans.sorted(by: { $0.orderIndex < $1.orderIndex }) {
-                if seenPlanHandles.insert(plan.handle).inserted {
+                if resultCountByHandle[plan.handle] == 1,
+                   seenPlanHandles.insert(plan.handle).inserted {
                     deduplicatedPlans.append(plan)
                 } else {
                     unsupportedCurveEntities += 1
@@ -2815,7 +2948,8 @@ public final class CADRendererBridge {
                 results: collected,
                 curvePlans: curvePlans,
                 unsupportedCurveEntities: unsupportedCurveEntities,
-                census: census)
+                census: census,
+                handleDrawOrders: handleDrawOrders)
         }
     }
 
@@ -2836,7 +2970,9 @@ public final class CADRendererBridge {
         engine: PhrostEngine,
         curveLODContext: CurveScreenTessellationContext? = nil,
         glyphResetUsed: Bool = false,
-        detachedTextBoundary: TextLOD.FlipBoundary = TextLOD.FlipBoundary()
+        detachedTextBoundary: TextLOD.FlipBoundary = TextLOD.FlipBoundary(),
+        handleDrawOrders: [UUID: Int] = [:],
+        skipSpatialGrid: Bool = false
     ) -> [UUID: UInt32] {
         // Clear old primitives atomically
         geometryManager.clearAll()
@@ -2849,6 +2985,7 @@ public final class CADRendererBridge {
         entitySpriteMap.removeAll()
         imageTessInputs.removeAll()
         glyphTessInputs.removeAll()
+        cachedGlyphQuadCount = 0
         imageAssetsForGPU.removeAll()
         var newEntityIndexToHandle: [UInt32: UUID] = [:]
         var newHandleToEntityIndex: [UUID: UInt32] = [:]
@@ -2870,6 +3007,7 @@ public final class CADRendererBridge {
 
         // Add new primitives
         for (entityIdx, res) in results.enumerated() {
+            let entityDrawOrder = handleDrawOrders[res.handle] ?? 0
             let idx: UInt32
             if let existing = newHandleToEntityIndex[res.handle] {
                 idx = existing
@@ -2888,6 +3026,7 @@ public final class CADRendererBridge {
                 // Tag the primitive with the entity index for GPU ID-buffer pass
                 if let prim = geometryManager.getPrimitive(id: id) {
                     prim.entityIndex = idx
+                    prim.drawOrder = entityDrawOrder
                 }
                 primIDs.append(id)
             }
@@ -2960,7 +3099,7 @@ public final class CADRendererBridge {
                 // legible below the threshold would invert the boundary
                 // and retrigger a regen at every band.
                 let wantsSolid: Bool = {
-                    guard let lod = curveLODContext, res.clipPolygon == nil else { return false }
+                    guard let lod = curveLODContext, lod.allowSolidification, res.clipPolygon == nil else { return false }
                     return TextLOD.shouldSolidify(
                         worldHeight: ts.height, designZoom: lod.designZoom)
                 }()
@@ -2983,6 +3122,7 @@ public final class CADRendererBridge {
                         corners, z: ts.z, color: ts.color)
                     if let prim = geometryManager.getPrimitive(id: blockID) {
                         prim.entityIndex = idx
+                        prim.drawOrder = entityDrawOrder
                     }
                     // Unlike auxiliary mask prims, the block is this
                     // entity's sole geometry at far zoom: register it so
@@ -3007,6 +3147,7 @@ public final class CADRendererBridge {
                                 corners, z: laidOut.maskZ, color: laidOut.maskColor)
                             if let mask = geometryManager.getPrimitive(id: maskID) {
                                 mask.entityIndex = idx
+                                mask.drawOrder = entityDrawOrder
                                 mask.usesViewportBackgroundColor = laidOut.maskUsesViewportBackground
                             }
                             primIDs.append(maskID)
@@ -3017,6 +3158,7 @@ public final class CADRendererBridge {
                                 z: laidOut.underlineZ, color: laidOut.underlineColor)
                             if let prim = geometryManager.getPrimitive(id: underlineID) {
                                 prim.entityIndex = idx
+                                prim.drawOrder = entityDrawOrder
                             }
                             primIDs.append(underlineID)
                         }
@@ -3028,7 +3170,8 @@ public final class CADRendererBridge {
                             geomWidth: 0,
                             entityIndex: idx,
                             sortZ: laidOut.sortZ,
-                            glyphs: laidOut.quads))
+                            glyphs: laidOut.quads,
+                            drawOrder: entityDrawOrder))
                         continue
                     case .fallback(let reason):
                         glyphFallbacks[reason, default: 0] += 1
@@ -3055,7 +3198,9 @@ public final class CADRendererBridge {
                                 engine: engine,
                                 curveLODContext: curveLODContext,
                                 glyphResetUsed: true,
-                                detachedTextBoundary: detachedTextBoundary)
+                                detachedTextBoundary: detachedTextBoundary,
+                                handleDrawOrders: handleDrawOrders,
+                                skipSpatialGrid: skipSpatialGrid)
                         }
                         atlasOverflowSprites += 1
                         break
@@ -3097,7 +3242,8 @@ public final class CADRendererBridge {
                         geomWidth: 0,
                         entityIndex: idx,
                         sortZ: imgSpec.z,
-                        imageName: imgSpec.imageName))
+                        imageName: imgSpec.imageName,
+                        drawOrder: entityDrawOrder))
                     continue
                 }
                 guard let asset = imageStore[imgSpec.imageName] else {
@@ -3206,8 +3352,12 @@ public final class CADRendererBridge {
         geometryManager.entityIndexToHandle = newEntityIndexToHandle
         geometryManager.handleToEntityIndex = newHandleToEntityIndex
 
+        cachedGlyphQuadCount = glyphTessInputs.reduce(0) { $0 + $1.glyphs.count }
+
         // Build spatial grid for large datasets
-        geometryManager.buildSpatialGridIfNeeded()
+        if !skipSpatialGrid {
+            geometryManager.buildSpatialGridIfNeeded()
+        }
         // Publish the merged SHX+TTF boundary only after the full apply, so
         // the zoom gate never evaluates against a detached-only half.
         appliedTextFlipBoundary = mergedTextBoundary
@@ -3227,6 +3377,7 @@ public final class CADRendererBridge {
         entitySpriteMap.removeAll()
         imageTessInputs.removeAll()
         glyphTessInputs.removeAll()
+        cachedGlyphQuadCount = 0
         imageAssetsForGPU.removeAll()
     }
 

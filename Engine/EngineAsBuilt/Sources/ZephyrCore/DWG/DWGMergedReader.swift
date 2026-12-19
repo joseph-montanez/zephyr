@@ -160,6 +160,34 @@ public final class DWGMergedReader: @unchecked Sendable {
         return (color, colorName, bookName)
     }
 
+    /// Full CMTC payload used by linked/formatted table records
+    /// (`ACAD_TABLE`, `TABLESTYLE`, `CELLSTYLEMAP`) regardless of file
+    /// version — even when down-saved into AC1015.
+    public func readCmTrueColor() -> DWGColorValue {
+        _ = main.readBitShort() // color index
+        let rgb = UInt32(bitPattern: main.readBitLong())
+        let b0 = UInt8(truncatingIfNeeded: rgb)
+        let b1 = UInt8(truncatingIfNeeded: rgb >> 8)
+        let b2 = UInt8(truncatingIfNeeded: rgb >> 16)
+        let color: DWGColorValue
+        switch rgb >> 24 {
+        case 0xC0: color = .byLayer
+        case 0xC1: color = .byBlock
+        case 0xC8: color = .none
+        case 0xC3: color = .index(Int16(b0))
+        default:
+            if (rgb & 0x0100_0000) != 0 {
+                color = .index(Int16(b0))
+            } else {
+                color = .rgb(r: b2, g: b1, b: b0)
+            }
+        }
+        let flags = main.readByte()
+        if flags & 1 != 0 { _ = readVariableText() }
+        if flags & 2 != 0 { _ = readVariableText() }
+        return color
+    }
+
     public func readEnColor() -> (color: DWGColorValue, transparency: Int32?, hasBook: Bool) {
         let (word, color, hasBook) = main.readEnColorValue()
         let names = DWGBitReader.enColorNames(word: word)

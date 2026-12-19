@@ -87,6 +87,7 @@ public enum DWGObjectType {
     public static let viewControl: Int16 = 60
     public static let ucsControl: Int16 = 62
     public static let vportControl: Int16 = 64
+    public static let vport: Int16 = 65
     public static let appidControl: Int16 = 66
     public static let appid: Int16 = 67
     public static let dimstyleControl: Int16 = 68
@@ -125,9 +126,9 @@ public final class DWGObjectReader: @unchecked Sendable {
         return mine >= target
     }
 
-    var r2000Plus: Bool { isAtLeast("AC1015") }
-    var r2004Plus: Bool { isAtLeast("AC1018") }
-    var r2007Plus: Bool { isAtLeast("AC1021") }
+    public var r2000Plus: Bool { isAtLeast("AC1015") }
+    public var r2004Plus: Bool { isAtLeast("AC1018") }
+    public var r2007Plus: Bool { isAtLeast("AC1021") }
     var r2010Plus: Bool { isAtLeast("AC1024") }
     var r2013Plus: Bool { isAtLeast("AC1027") }
     var r13_14Only: Bool { tier == .ac12 }

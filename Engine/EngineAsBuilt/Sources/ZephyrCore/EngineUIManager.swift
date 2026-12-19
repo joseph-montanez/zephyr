@@ -1082,14 +1082,14 @@ public final class EngineUIManager {
     
     // MARK: - ImGui Rendering
 
-    internal func renderImGuiDrawData(cmd: OpaquePointer, renderPass: OpaquePointer, renderer: EngineRenderer, fontTexture: OpaquePointer?) {
+    internal func renderImGuiDrawData(cmd: OpaquePointer, renderPass: OpaquePointer, renderer: EngineRenderer, fontTexture: OpaquePointer?, targetWidth: UInt32, targetHeight: UInt32) {
         guard let drawData = ImGuiGetDrawData(), drawData.pointee.CmdListsCount > 0 else {
             return
         }
 
         let fbWidth = Int(drawData.pointee.DisplaySize.x * drawData.pointee.FramebufferScale.x)
         let fbHeight = Int(drawData.pointee.DisplaySize.y * drawData.pointee.FramebufferScale.y)
-        if fbWidth <= 0 || fbHeight <= 0 { return }
+        if fbWidth <= 0 || fbHeight <= 0 || targetWidth == 0 || targetHeight == 0 { return }
 
         // Bind pipeline
         SDL_BindGPUGraphicsPipeline(renderPass, renderer.imguiPipeline)
@@ -1133,24 +1133,17 @@ public final class EngineUIManager {
                     continue
                 }
 
-                // Compute scissor rect
-                var clipMinX = (cmdDraw.ClipRect.x - clipOff.x) * clipScale.x
-                var clipMinY = (cmdDraw.ClipRect.y - clipOff.y) * clipScale.y
-                var clipMaxX = (cmdDraw.ClipRect.z - clipOff.x) * clipScale.x
-                var clipMaxY = (cmdDraw.ClipRect.w - clipOff.y) * clipScale.y
+                // Compute scissor rect clamped strictly to the actual render target.
+                let clipMinX = (cmdDraw.ClipRect.x - clipOff.x) * clipScale.x
+                let clipMinY = (cmdDraw.ClipRect.y - clipOff.y) * clipScale.y
+                let clipMaxX = (cmdDraw.ClipRect.z - clipOff.x) * clipScale.x
+                let clipMaxY = (cmdDraw.ClipRect.w - clipOff.y) * clipScale.y
 
-                if clipMinX < 0 { clipMinX = 0 }
-                if clipMinY < 0 { clipMinY = 0 }
-                if clipMaxX > Float(fbWidth) { clipMaxX = Float(fbWidth) }
-                if clipMaxY > Float(fbHeight) { clipMaxY = Float(fbHeight) }
-                if clipMaxX <= clipMinX || clipMaxY <= clipMinY { continue }
-
-                var scissor = SDL_Rect(
-                    x: Int32(clipMinX),
-                    y: Int32(clipMinY),
-                    w: Int32(clipMaxX - clipMinX),
-                    h: Int32(clipMaxY - clipMinY)
-                )
+                guard var scissor = GPURenderBounds.clampedScissor(
+                    minX: clipMinX, minY: clipMinY,
+                    maxX: clipMaxX, maxY: clipMaxY,
+                    targetWidth: targetWidth, targetHeight: targetHeight
+                ) else { continue }
                 SDL_SetGPUScissor(renderPass, &scissor)
 
                 // Bind texture-sampler

@@ -343,6 +343,9 @@ public final class RenderPrimitive: @unchecked Sendable {
     /// Entity index (0-based, dense). 0 = no entity (default). Set during applySpecs
     /// so the vertex buffer builder can propagate it to each CADVertex.
     public var entityIndex: UInt32 = 0
+    /// Explicit CAD draw order (from `DRAWORDER`). Used by batch coalescing
+    /// as a barrier key so Front/Back tiers are never reordered across passes.
+    public var drawOrder: Int = 0
     public var points: [SDL_FPoint] = []
     public var rects: [SDL_FRect] = []
     /// Rotated corners stored when a rect is converted to polygon after rotation.
@@ -461,7 +464,9 @@ public final class RenderPrimitive: @unchecked Sendable {
             pointStyle: pointStyle,
             pointSize: pointSize,
             isDimensionDefpoint: isDimensionDefpoint,
-            sortZ: z
+            sortZ: z,
+            isBackgroundMask: usesViewportBackgroundColor,
+            drawOrder: drawOrder
         )
     }
 
@@ -533,6 +538,7 @@ public final class GeometryManager: @unchecked Sendable {
     /// Reusable integer array for epoch-based dedup in visiblePrimitiveIndices.
     private var gridSeenEpochs: [Int] = []
     private var currentQueryEpoch: Int = 0
+    private var cachedElemEstimate: (mutationGen: Int, usingAA: Bool, gpuStrokes: Bool, pointStyle: Int, count: Int)? = nil
 
     /// Build spatial grid for fast viewport culling. O(n) — call after regeneration.
     /// Only built when primitiveCount >= threshold.
@@ -648,6 +654,30 @@ public final class GeometryManager: @unchecked Sendable {
         case missing
     }
 
+    private static func samePoints(_ a: [SDL_FPoint], _ b: [SDL_FPoint]) -> Bool {
+        guard a.count == b.count else { return false }
+        for i in 0..<a.count {
+            if a[i].x.bitPattern != b[i].x.bitPattern || a[i].y.bitPattern != b[i].y.bitPattern {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func sameRects(_ a: [SDL_FRect], _ b: [SDL_FRect]) -> Bool {
+        guard a.count == b.count else { return false }
+        for i in 0..<a.count {
+            if a[i].x.bitPattern != b[i].x.bitPattern
+                || a[i].y.bitPattern != b[i].y.bitPattern
+                || a[i].w.bitPattern != b[i].w.bitPattern
+                || a[i].h.bitPattern != b[i].h.bitPattern
+            {
+                return false
+            }
+        }
+        return true
+    }
+
     /// Grid cell range an AABB is filed under, mirroring the filing math in
     /// `buildSpatialGridIfNeeded`. Nil when no grid is built.
     private func gridCellRange(
@@ -676,6 +706,12 @@ public final class GeometryManager: @unchecked Sendable {
         corners: [SDL_FPoint]
     ) -> PayloadSwapResult {
         guard let prim = primitives[id] else { return .missing }
+        if Self.samePoints(prim.points, points),
+           Self.sameRects(prim.rects, rects),
+           Self.samePoints(prim.corners, corners)
+        {
+            return .swapped
+        }
         let oldRange: (cx1: Int, cy1: Int, cx2: Int, cy2: Int)?
         if let minX = prim.worldMinX, let minY = prim.worldMinY,
            let maxX = prim.worldMaxX, let maxY = prim.worldMaxY {
@@ -945,6 +981,70 @@ public final class GeometryManager: @unchecked Sendable {
         return renderList[index]
     }
 
+    /// Accurate full-drawing GPU element count (vertices + stroke instances),
+    /// cached per (mutationGeneration, usingAA, gpuStrokes, pointDisplayMode).
+    public func estimatedGPUElemCount(usingAA antiAlias: Bool, gpuStrokes: Bool) -> Int {
+        let mutGen = mutationGeneration
+        let ptMode = pointDisplayMode
+        if let cached = cachedElemEstimate,
+           cached.mutationGen == mutGen,
+           cached.usingAA == antiAlias,
+           cached.gpuStrokes == gpuStrokes,
+           cached.pointStyle == ptMode
+        {
+            return cached.count
+        }
+        let list = getPrimitivesForRendering()
+        let base = ptMode % 32
+        let extra = ptMode - base
+        let pointSegs: Int = {
+            if ptMode == 1 { return 0 }
+            if base == 0 { return 1 }
+            var segs = 0
+            switch base {
+            case 2, 3: segs += 2
+            case 4: segs += 1
+            default: break
+            }
+            if extra == 32 || extra == 96 { segs += 24 }
+            if extra == 64 || extra == 96 { segs += 4 }
+            return segs
+        }()
+
+        var count = 0
+        for p in list {
+            let ptCount = p.points.count
+            switch p.type {
+            case .point, .points:
+                if ptMode == 1 { continue }
+                if base == 0 {
+                    count += gpuStrokes ? ptCount : ptCount * 6
+                } else {
+                    count += gpuStrokes ? ptCount * pointSegs : ptCount * pointSegs * 6
+                }
+            case .line, .lines:
+                let segs = max(0, ptCount - 1)
+                if gpuStrokes && p.segmentLineWeights.isEmpty && p.geomWidth <= 0.0 {
+                    count += segs
+                } else if !p.segmentLineWeights.isEmpty || p.lineWeight > 0.25 || p.geomWidth > 0.0 || antiAlias {
+                    count += segs * 6
+                } else {
+                    count += segs * 2
+                }
+            case .rect, .rects:
+                if gpuStrokes {
+                    count += max(p.rects.count * 4, p.corners.count >= 4 ? 4 : 0)
+                } else {
+                    count += max(p.corners.count, p.rects.count * 8)
+                }
+            case .fillRect, .fillRects:
+                count += max(p.corners.count, p.rects.count * 6)
+            }
+        }
+        cachedElemEstimate = (mutGen, antiAlias, gpuStrokes, ptMode, count)
+        return count
+    }
+
     /// Estimate the total vertex count across renderList for capacity pre-allocation.
     /// Rough heuristic: ~6 vertices per point for thick/AA lines, 2 for thin lines.
     public func estimatedVertexCount(usingAA antiAlias: Bool) -> Int {
@@ -989,7 +1089,7 @@ public final class GeometryManager: @unchecked Sendable {
     /// iterates `renderList` through a single retained buffer instead of one
     /// bounds-checked subscript plus optional unwrap per index.
     public func gatherTessInputs(
-        region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
         useLightDisplayPalette: Bool,
         viewportBackground: (UInt8, UInt8, UInt8, UInt8)
     ) -> (inputs: [TessInput], usedGrid: Bool) {
@@ -1019,7 +1119,8 @@ public final class GeometryManager: @unchecked Sendable {
                 pointSize: pointSize)
         }
 
-        if let indices = visiblePrimitiveIndices(
+        if let region,
+           let indices = visiblePrimitiveIndices(
             inWorldRect: region.minX, minY: region.minY,
             maxX: region.maxX, maxY: region.maxY)
         {
@@ -1059,6 +1160,7 @@ public final class GeometryManager: @unchecked Sendable {
 public struct TessGatherCache: Sendable {
     private var inputs: [TessInput] = []
     private var hasEntry = false
+    private var coversAll = false
     private var regionMinX: Double = 0
     private var regionMinY: Double = 0
     private var regionMaxX: Double = 0
@@ -1075,7 +1177,7 @@ public struct TessGatherCache: Sendable {
     public init() {}
 
     public func lookup(
-        region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
         mutationGen: Int,
         primitiveCount: Int,
         useLightDisplayPalette: Bool,
@@ -1091,7 +1193,12 @@ public struct TessGatherCache: Sendable {
               autoContrastTrueColor == self.autoContrast,
               pointStyle == self.pointStyle,
               pointSize == self.pointSize,
-              viewportBackground == self.background,
+              viewportBackground == self.background
+        else { return nil }
+        if coversAll {
+            return (inputs, usedGrid)
+        }
+        guard let region,
               region.minX >= regionMinX, region.minY >= regionMinY,
               region.maxX <= regionMaxX, region.maxY <= regionMaxY
         else { return nil }
@@ -1100,7 +1207,7 @@ public struct TessGatherCache: Sendable {
 
     public mutating func store(
         inputs: [TessInput],
-        region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
         mutationGen: Int,
         primitiveCount: Int,
         useLightDisplayPalette: Bool,
@@ -1112,10 +1219,19 @@ public struct TessGatherCache: Sendable {
     ) {
         self.inputs = inputs
         self.hasEntry = true
-        self.regionMinX = region.minX
-        self.regionMinY = region.minY
-        self.regionMaxX = region.maxX
-        self.regionMaxY = region.maxY
+        if let region {
+            self.coversAll = false
+            self.regionMinX = region.minX
+            self.regionMinY = region.minY
+            self.regionMaxX = region.maxX
+            self.regionMaxY = region.maxY
+        } else {
+            self.coversAll = true
+            self.regionMinX = 0
+            self.regionMinY = 0
+            self.regionMaxX = 0
+            self.regionMaxY = 0
+        }
         self.mutationGen = mutationGen
         self.primitiveCount = primitiveCount
         self.useLight = useLightDisplayPalette
@@ -1128,6 +1244,7 @@ public struct TessGatherCache: Sendable {
 
     public mutating func invalidate() {
         hasEntry = false
+        coversAll = false
         inputs = []
     }
 }

@@ -266,6 +266,15 @@ public enum CADRectSelect {
             return false
 
         case .text(let pos, let text, let height, let rotation, let style, let alignH, let alignV, let mtextWidth, _):
+            if let textContext {
+                let xdata = textIndex.flatMap { textContext.xdataByIndex[$0] } ?? textContext.defaultXData
+                if CADFontManager.isTextSuppressedByMissingBigFont(
+                    style: style,
+                    textStyles: textContext.textStyles,
+                    xdata: xdata) {
+                    return false
+                }
+            }
             var localToWorld = transform
             if rotation != 0 {
                 localToWorld = localToWorld.multiplying(by: .rotated(by: rotation))

@@ -980,6 +980,13 @@ public struct CADBlock: Hashable, Sendable {
         from primitives: [CADPrimitive],
         textContext: CADTextBoundsContext? = nil
     ) -> BoundingBox3D {
+        computeOptionalBoundingBox(from: primitives, textContext: textContext) ?? BoundingBox3D()
+    }
+
+    static func computeOptionalBoundingBox(
+        from primitives: [CADPrimitive],
+        textContext: CADTextBoundsContext? = nil
+    ) -> BoundingBox3D? {
         var points: [Vector3] = []
         for (primitiveIndex, p) in primitives.enumerated() {
             switch p {
@@ -1043,6 +1050,15 @@ public struct CADBlock: Hashable, Sendable {
             case .penStroke(let vertices, _, _):
                 points.append(contentsOf: vertices.map { $0.position })
             case .text(let pos, let text, let height, _, let style, let alignH, let alignV, let mtextWidth, _):
+                if let textContext {
+                    let xdata = textContext.xdataByIndex[primitiveIndex] ?? textContext.defaultXData
+                    if CADFontManager.isTextSuppressedByMissingBigFont(
+                        style: style,
+                        textStyles: textContext.textStyles,
+                        xdata: xdata) {
+                        continue
+                    }
+                }
                 let bounds = CADEntity.estimateTextLocalBounds(
                     text: text,
                     height: height,
@@ -1088,7 +1104,7 @@ public struct CADBlock: Hashable, Sendable {
                 points.append(Vector3(x: origin.x + size.width, y: origin.y + size.height, z: origin.z))
             }
         }
-        return points.isEmpty ? BoundingBox3D() : BoundingBox3D(from: points)
+        return points.isEmpty ? nil : BoundingBox3D(from: points)
     }
 }
 
@@ -1624,7 +1640,7 @@ public struct CADEntity: Entity, Snappable, AttributeAttachable, Hashable, Senda
         blockID: UUID?, localGeometry: [CADPrimitive]?,
         textContext: CADTextBoundsContext? = nil) -> BoundingBox3D? {
         if let geom = localGeometry, !geom.isEmpty {
-            return CADBlock.computeBoundingBox(from: geom, textContext: textContext)
+            return CADBlock.computeOptionalBoundingBox(from: geom, textContext: textContext)
         }
         // Block geometry is resolved elsewhere; localBoundingBox will be set from the block.
         return nil

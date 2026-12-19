@@ -25,8 +25,10 @@ extension EngineRenderer {
     /// The source geometry manager and display palette are explicit so
     /// secondary (unfocused-window) contexts can gather without touching the
     /// primary pipeline's stores.
-    internal func gatherTessInputs(
-        region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+    /// Copies the grid-query result into value-type `TessInput` structs
+    /// (vectors only, using `TessGatherCache`).
+    internal func gatherVectorInputs(
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
         from geometryManager: GeometryManager,
         into ctx: WindowRenderContext,
         useLightDisplayPalette: Bool,
@@ -37,8 +39,9 @@ extension EngineRenderer {
         // unchanged; inputs are zoom-independent, so a cached gather whose
         // region covers the request is reused verbatim (no per-primitive work).
         // The cache holds vectors only; raster images and glyph quads merge
-        // in below (their changes always bump mutationGeneration via regen,
-        // so the vector cache can never outlive them).
+        // in via `mergeImageInputs` (their changes always bump
+        // mutationGeneration via regen, so the vector cache can never outlive
+        // them).
         var gatherSource = "grid"
         let vectors: [TessInput]
         if let hit = ctx.gatherCache.lookup(
@@ -72,56 +75,88 @@ extension EngineRenderer {
                 viewportBackground: viewportBackground,
                 usedGrid: gathered.usedGrid)
             vectors = gathered.inputs
-            if !gathered.usedGrid { gatherSource = "fullScan" }
+            if region == nil { gatherSource = "full" }
+            else if !gathered.usedGrid { gatherSource = "fullScan" }
         }
-        let merged = Self.mergeImageInputs(
+        let gatherMs = Double(DispatchTime.now().uptimeNanoseconds &- gatherStart) / 1_000_000.0
+        print("[ZoomPerf] gather ms=\(String(format: "%.2f", gatherMs)) source=\(gatherSource) gridUsed=\(ctx.cachedUsingGrid ? 1 : 0) vectors=\(vectors.count) primitives=\(geometryManager.primitiveCount)")
+        return vectors
+    }
+
+    internal func gatherTessInputs(
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
+        from geometryManager: GeometryManager,
+        into ctx: WindowRenderContext,
+        useLightDisplayPalette: Bool,
+        viewportBackground: (UInt8, UInt8, UInt8, UInt8)
+    ) -> [TessInput] {
+        let vectors = gatherVectorInputs(
+            region: region, from: geometryManager, into: ctx,
+            useLightDisplayPalette: useLightDisplayPalette,
+            viewportBackground: viewportBackground)
+        return Self.mergeImageInputs(
             vectors,
             region: region,
             bridge: ctx.bridge,
             origin: geometryManager.renderOrigin,
             useLightDisplayPalette: useLightDisplayPalette)
-        let gatherMs = Double(DispatchTime.now().uptimeNanoseconds &- gatherStart) / 1_000_000.0
-        print("[ZoomPerf] gather ms=\(String(format: "%.2f", gatherMs)) source=\(gatherSource) gridUsed=\(ctx.cachedUsingGrid ? 1 : 0) inputs=\(merged.count) primitives=\(geometryManager.primitiveCount)")
-        return merged
     }
 
     /// Merge raster-image tessellation inputs into the vector stream in draw
     /// order. Images are region-culled by quad bounds (input corners are
     /// renderOrigin-local, so the world region converts once); the combined
-    /// stable sort by `sortZ` interleaves textured quads with vector batches
-    /// exactly as the renderers sort entities.
+    /// linear merge by `sortZ` interleaves textured quads and glyph quads with
+    /// vectors in O(N) time when `vectors` is already sorted (falling back to
+    /// a stable sort only if an input stream is unsorted).
     /// Static and engine-free for headless merge-order tests.
     static func mergeImageInputs(
         _ vectors: [TessInput],
-        region: (minX: Double, minY: Double, maxX: Double, maxY: Double),
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
         bridge: CADRendererBridge,
         origin: CADRenderOrigin,
         useLightDisplayPalette: Bool = false
     ) -> [TessInput] {
-        let images = bridge.imageTessInputs
-        let glyphInputs = bridge.glyphTessInputs
+        mergeImageInputs(
+            vectors,
+            images: bridge.imageTessInputs,
+            glyphs: bridge.glyphTessInputs,
+            region: region,
+            origin: origin,
+            useLightDisplayPalette: useLightDisplayPalette)
+    }
+
+    nonisolated static func mergeImageInputs(
+        _ vectors: [TessInput],
+        images: [TessInput],
+        glyphs glyphInputs: [TessInput],
+        region: (minX: Double, minY: Double, maxX: Double, maxY: Double)?,
+        origin: CADRenderOrigin,
+        useLightDisplayPalette: Bool = false
+    ) -> [TessInput] {
         guard !images.isEmpty || !glyphInputs.isEmpty else { return vectors }
-        let lMinX = origin.localX(region.minX)
-        let lMinY = origin.localY(region.minY)
-        let lMaxX = origin.localX(region.maxX)
-        let lMaxY = origin.localY(region.maxY)
+        let localBounds: (minX: Float, minY: Float, maxX: Float, maxY: Float)? = region.map { r in
+            (origin.localX(r.minX), origin.localY(r.minY),
+             origin.localX(r.maxX), origin.localY(r.maxY))
+        }
         var culled: [TessInput] = []
         culled.reserveCapacity(images.count)
         for img in images {
             guard img.corners.count >= 4 else { continue }
-            var iMinX = Float.greatestFiniteMagnitude
-            var iMinY = Float.greatestFiniteMagnitude
-            var iMaxX = -Float.greatestFiniteMagnitude
-            var iMaxY = -Float.greatestFiniteMagnitude
-            for c in img.corners {
-                if c.x < iMinX { iMinX = c.x }
-                if c.y < iMinY { iMinY = c.y }
-                if c.x > iMaxX { iMaxX = c.x }
-                if c.y > iMaxY { iMaxY = c.y }
+            if let b = localBounds {
+                var iMinX = Float.greatestFiniteMagnitude
+                var iMinY = Float.greatestFiniteMagnitude
+                var iMaxX = -Float.greatestFiniteMagnitude
+                var iMaxY = -Float.greatestFiniteMagnitude
+                for c in img.corners {
+                    if c.x < iMinX { iMinX = c.x }
+                    if c.y < iMinY { iMinY = c.y }
+                    if c.x > iMaxX { iMaxX = c.x }
+                    if c.y > iMaxY { iMaxY = c.y }
+                }
+                guard iMaxX >= b.minX, iMinX <= b.maxX,
+                      iMaxY >= b.minY, iMinY <= b.maxY
+                else { continue }
             }
-            guard iMaxX >= lMinX, iMinX <= lMaxX,
-                  iMaxY >= lMinY, iMinY <= lMaxY
-            else { continue }
             culled.append(img)
         }
         // Step 3 glyphs: per-quad region cull (quads are already
@@ -149,10 +184,12 @@ extension EngineRenderer {
                     if c.x > qMaxX { qMaxX = c.x }
                     if c.y > qMaxY { qMaxY = c.y }
                 }
-                guard finite,
-                      qMaxX >= lMinX, qMinX <= lMaxX,
-                      qMaxY >= lMinY, qMinY <= lMaxY
-                else { continue }
+                guard finite else { continue }
+                if let b = localBounds {
+                    guard qMaxX >= b.minX, qMinX <= b.maxX,
+                          qMaxY >= b.minY, qMinY <= b.maxY
+                    else { continue }
+                }
                 let adjusted = ColorRGBA(r: q.color.0, g: q.color.1, b: q.color.2, a: q.color.3)
                     .displayAdjusted(forLightBackground: useLightDisplayPalette)
                 kept.append(GlyphQuad(
@@ -170,13 +207,59 @@ extension EngineRenderer {
                 geomWidth: 0,
                 entityIndex: g.entityIndex,
                 sortZ: g.sortZ,
-                glyphs: kept))
+                glyphs: kept,
+                isBackgroundMask: g.isBackgroundMask,
+                drawOrder: g.drawOrder))
         }
         guard !culled.isEmpty || !culledGlyphs.isEmpty else { return vectors }
-        var combined = vectors
-        combined.append(contentsOf: culled)
-        combined.append(contentsOf: culledGlyphs)
-        combined.sort { $0.sortZ < $1.sortZ }
+        var overlays: [TessInput] = []
+        overlays.reserveCapacity(culled.count + culledGlyphs.count)
+        overlays.append(contentsOf: culled)
+        overlays.append(contentsOf: culledGlyphs)
+        var overlaysSorted = true
+        if overlays.count > 1 {
+            for i in 1..<overlays.count where overlays[i].sortZ < overlays[i - 1].sortZ {
+                overlaysSorted = false
+                break
+            }
+            if !overlaysSorted {
+                overlays.sort { $0.sortZ < $1.sortZ }
+            }
+        }
+        var vectorsSorted = true
+        if vectors.count > 1 {
+            for i in 1..<vectors.count where vectors[i].sortZ < vectors[i - 1].sortZ {
+                vectorsSorted = false
+                break
+            }
+        }
+        var combined: [TessInput] = []
+        combined.reserveCapacity(vectors.count + overlays.count)
+        if vectorsSorted {
+            var vi = 0
+            var oi = 0
+            let vn = vectors.count
+            let on = overlays.count
+            while vi < vn && oi < on {
+                if overlays[oi].sortZ < vectors[vi].sortZ {
+                    combined.append(overlays[oi])
+                    oi += 1
+                } else {
+                    combined.append(vectors[vi])
+                    vi += 1
+                }
+            }
+            if vi < vn {
+                combined.append(contentsOf: vectors[vi..<vn])
+            }
+            if oi < on {
+                combined.append(contentsOf: overlays[oi..<on])
+            }
+        } else {
+            combined.append(contentsOf: vectors)
+            combined.append(contentsOf: overlays)
+            combined.sort { $0.sortZ < $1.sortZ }
+        }
         return combined
     }
 
@@ -230,11 +313,9 @@ extension EngineRenderer {
         // atlas (never on one build), so a superseded build can never
         // strand a packed-but-never-uploaded glyph.
         _ = unifiedAtlas.drainUploads(device: engine.gpuDevice, texture: unifiedAtlasTexture)
-        // Convert once, up front: the tessellator still emits 36-byte
-        // CADVertex values; the single GPU buffer holds 32-byte unified
-        // vertices in the same order, so chunk-local batch offsets index
-        // it directly.
-        let uverts = UnifiedVertexConverter.convert(result.vertices, modeRuns: result.modeRuns)
+        // Consume off-main-thread pre-converted vertices when available,
+        // falling back to inline conversion for direct test callers.
+        let uverts = result.unifiedVertices ?? UnifiedVertexConverter.convert(result.vertices, modeRuns: result.modeRuns)
 
         // --- Build NEW GPU buffers into locals, one chunk at a time ---
         // Copies are submitted WITH fences and transfer buffers stay alive
@@ -267,27 +348,23 @@ extension EngineRenderer {
             }
             pendingTransfers.removeAll()
         }
-        if !uverts.isEmpty {
-            let groups = CADVertexBufferBuilder.chunkBatches(result.batches, maxVertsPerChunk: chunkCap)
-            var globalOffset = 0
-            // failed is hoisted to function scope for deferred-swap drain
-            for group in groups {
-                let count = group.reduce(0) { $0 + Int($1.vertexCount) }
-                guard count > 0,
-                      let uploadBytes = CADVertexBufferBuilder.vertexUploadByteSize(vertexCount: count)
-                else {
-                    let approxMB = Double(count * MemoryLayout<UnifiedCADVertex>.stride) / 1_048_576.0
-                    print("[CADVertex] Upload refused: chunk of \(count) verts (~\(String(format: "%.0f", approxMB)) MB) exceeds the single-buffer budget; keeping the previous buffer.")
-                    failed = true
-                    break
-                }
-                let sizeInBytes = UInt32(uploadBytes)
+        let hasGeometry = !uverts.isEmpty || !result.strokes.isEmpty
+        if hasGeometry {
+            let groups = CADVertexBufferBuilder.chunkBatches(
+                result.batches,
+                maxVertsPerChunk: chunkCap,
+                maxStrokesPerChunk: chunkCap)
+            var globalVertOffset = 0
+            var globalStrokeOffset = 0
+            func uploadBufferSlice(
+                sizeInBytes: UInt32,
+                copyInto: (UnsafeMutableRawPointer) -> Void
+            ) -> OpaquePointer? {
                 var bufferCreateInfo = SDL_GPUBufferCreateInfo(
                     usage: SDL_GPU_BUFFERUSAGE_VERTEX, size: sizeInBytes, props: 0)
-                guard let vb = SDL_CreateGPUBuffer(engine.gpuDevice, &bufferCreateInfo) else {
-                    print("Failed to create CAD GPU vertex buffer: \(String(cString: SDL_GetError()))")
-                    failed = true
-                    break
+                guard let gpuBuf = SDL_CreateGPUBuffer(engine.gpuDevice, &bufferCreateInfo) else {
+                    print("Failed to create CAD GPU buffer: \(String(cString: SDL_GetError()))")
+                    return nil
                 }
 
                 var transferInfo = SDL_GPUTransferBufferCreateInfo()
@@ -295,29 +372,23 @@ extension EngineRenderer {
                 transferInfo.size = sizeInBytes
                 guard let transferBuf = SDL_CreateGPUTransferBuffer(engine.gpuDevice, &transferInfo) else {
                     print("Failed to create CAD GPU transfer buffer: \(String(cString: SDL_GetError()))")
-                    SDL_ReleaseGPUBuffer(engine.gpuDevice, vb)
-                    failed = true
-                    break
+                    SDL_ReleaseGPUBuffer(engine.gpuDevice, gpuBuf)
+                    return nil
                 }
 
                 guard let mapped = SDL_MapGPUTransferBuffer(engine.gpuDevice, transferBuf, false) else {
                     print("Failed to map CAD GPU transfer buffer: \(String(cString: SDL_GetError()))")
                     SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, transferBuf)
-                    SDL_ReleaseGPUBuffer(engine.gpuDevice, vb)
-                    failed = true
-                    break
+                    SDL_ReleaseGPUBuffer(engine.gpuDevice, gpuBuf)
+                    return nil
                 }
-                uverts.withUnsafeBytes { ptr in
-                    let src = ptr.baseAddress!.advanced(by: globalOffset * MemoryLayout<UnifiedCADVertex>.stride)
-                    memcpy(mapped, src, Int(sizeInBytes))
-                }
+                copyInto(mapped)
                 SDL_UnmapGPUTransferBuffer(engine.gpuDevice, transferBuf)
 
                 guard let cmd = acquireRenderCommandBuffer(tag: "CAD upload") else {
                     SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, transferBuf)
-                    SDL_ReleaseGPUBuffer(engine.gpuDevice, vb)
-                    failed = true
-                    break
+                    SDL_ReleaseGPUBuffer(engine.gpuDevice, gpuBuf)
+                    return nil
                 }
 
                 let copyPass = SDL_BeginGPUCopyPass(cmd)
@@ -325,13 +396,12 @@ extension EngineRenderer {
                     print("Failed to begin copy pass for CAD buffer upload")
                     SDL_CancelGPUCommandBuffer(cmd)
                     SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, transferBuf)
-                    SDL_ReleaseGPUBuffer(engine.gpuDevice, vb)
-                    failed = true
-                    break
+                    SDL_ReleaseGPUBuffer(engine.gpuDevice, gpuBuf)
+                    return nil
                 }
 
                 var sourceLocation = SDL_GPUTransferBufferLocation(transfer_buffer: transferBuf, offset: 0)
-                var destLocation = SDL_GPUBufferRegion(buffer: vb, offset: 0, size: sizeInBytes)
+                var destLocation = SDL_GPUBufferRegion(buffer: gpuBuf, offset: 0, size: sizeInBytes)
                 SDL_UploadToGPUBuffer(cp, &sourceLocation, &destLocation, false)
 
                 SDL_EndGPUCopyPass(cp)
@@ -339,21 +409,81 @@ extension EngineRenderer {
                 guard let fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd) else {
                     print("Failed to submit command buffer for CAD buffer upload")
                     SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, transferBuf)
-                    SDL_ReleaseGPUBuffer(engine.gpuDevice, vb)
-                    failed = true
-                    break
+                    SDL_ReleaseGPUBuffer(engine.gpuDevice, gpuBuf)
+                    return nil
                 }
                 pendingFences.append(fence)
                 pendingTransfers.append(transferBuf)
+                return gpuBuf
+            }
+
+            // failed is hoisted to function scope for deferred-swap drain
+            for group in groups {
+                let vertCount = group.reduce(0) { $0 + ($1.pipelineType == .gpuStroke ? 0 : Int($1.vertexCount)) }
+                let strokeCount = group.reduce(0) { $0 + ($1.pipelineType == .gpuStroke ? Int($1.vertexCount) : 0) }
+                guard vertCount > 0 || strokeCount > 0 else { continue }
+
+                var vb: OpaquePointer? = nil
+                if vertCount > 0 {
+                    guard let uploadBytes = CADVertexBufferBuilder.vertexUploadByteSize(vertexCount: vertCount) else {
+                        let approxMB = Double(vertCount * MemoryLayout<UnifiedCADVertex>.stride) / 1_048_576.0
+                        print("[CADVertex] Upload refused: chunk of \(vertCount) verts (~\(String(format: "%.0f", approxMB)) MB) exceeds the single-buffer budget; keeping the previous buffer.")
+                        failed = true
+                        break
+                    }
+                    let sizeInBytes = UInt32(uploadBytes)
+                    vb = uploadBufferSlice(sizeInBytes: sizeInBytes) { mapped in
+                        uverts.withUnsafeBytes { ptr in
+                            let src = ptr.baseAddress!.advanced(by: globalVertOffset * MemoryLayout<UnifiedCADVertex>.stride)
+                            memcpy(mapped, src, Int(sizeInBytes))
+                        }
+                    }
+                    if vb == nil {
+                        failed = true
+                        break
+                    }
+                }
+
+                var sb: OpaquePointer? = nil
+                if strokeCount > 0 {
+                    guard let uploadBytes = CADVertexBufferBuilder.strokeUploadByteSize(strokeCount: strokeCount) else {
+                        if let vb { SDL_ReleaseGPUBuffer(engine.gpuDevice, vb) }
+                        let approxMB = Double(strokeCount * MemoryLayout<CADStrokeInstance>.stride) / 1_048_576.0
+                        print("[CADVertex] Upload refused: chunk of \(strokeCount) strokes (~\(String(format: "%.0f", approxMB)) MB) exceeds the single-buffer budget; keeping the previous buffer.")
+                        failed = true
+                        break
+                    }
+                    let sizeInBytes = UInt32(uploadBytes)
+                    sb = uploadBufferSlice(sizeInBytes: sizeInBytes) { mapped in
+                        result.strokes.withUnsafeBytes { ptr in
+                            let src = ptr.baseAddress!.advanced(by: globalStrokeOffset * MemoryLayout<CADStrokeInstance>.stride)
+                            memcpy(mapped, src, Int(sizeInBytes))
+                        }
+                    }
+                    if sb == nil {
+                        if let vb { SDL_ReleaseGPUBuffer(engine.gpuDevice, vb) }
+                        failed = true
+                        break
+                    }
+                }
+
                 newChunks.append(WindowRenderContext.VertexGPUChunk(
-                    buffer: vb, vertexCount: count, batches: group))
-                globalOffset += count
+                    buffer: vb,
+                    strokeBuffer: sb,
+                    vertexCount: vertCount,
+                    strokeCount: strokeCount,
+                    batches: group))
+                globalVertOffset += vertCount
+                globalStrokeOffset += strokeCount
             }
             if failed {
                 drainPendingCopies()
                 for chunk in newChunks {
                     if let buf = chunk.buffer {
                         SDL_ReleaseGPUBuffer(engine.gpuDevice, buf)
+                    }
+                    if let sbuf = chunk.strokeBuffer {
+                        SDL_ReleaseGPUBuffer(engine.gpuDevice, sbuf)
                     }
                 }
                 engine._gpuUploadFailStreak += 1
@@ -367,9 +497,12 @@ extension EngineRenderer {
             }
             resolveChunkTextures(&newChunks, imageStore: ctx.bridge.imageAssetsForGPU)
             drainPendingCopies()
-            if deferSwap && !uverts.isEmpty {
+            if deferSwap && hasGeometry {
                 if !ctx.pendingSwapFences.isEmpty { var of = ctx.pendingSwapFences; _ = SDL_WaitForGPUFences(engine.gpuDevice, true, &of, UInt32(of.count)) }
-                for chunk in ctx.pendingSwapChunks { if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) } }
+                for chunk in ctx.pendingSwapChunks {
+                    if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) }
+                    if let sbuf = chunk.strokeBuffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, sbuf) }
+                }
                 ctx.releaseChunkTextures(ctx.pendingSwapChunks)
                 for f in ctx.pendingSwapFences { if let f = f { SDL_ReleaseGPUFence(engine.gpuDevice, f) } }
                 for tb in ctx.pendingSwapTransfers { SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, tb) }
@@ -391,6 +524,9 @@ extension EngineRenderer {
             if let buf = chunk.buffer {
                 SDL_ReleaseGPUBuffer(engine.gpuDevice, buf)
             }
+            if let sbuf = chunk.strokeBuffer {
+                SDL_ReleaseGPUBuffer(engine.gpuDevice, sbuf)
+            }
         }
         ctx.releaseChunkTextures(ctx.vertexChunks)
 
@@ -406,10 +542,18 @@ extension EngineRenderer {
         ctx.cachedMutationGen = result.mutationGen
         ctx.cachedPaletteGen = paletteGen
         ctx.cachedDisplayScale = result.displayScale
+        ctx.cachedHasZoomDependentGeometry = result.hasZoomDependentGeometry
+        if result.coversEntireDrawing && result.capped {
+            ctx.cachedCoversEntireDrawing = false
+            ctx.fullDrawingCappedMutationGen = result.mutationGen
+        } else {
+            ctx.cachedCoversEntireDrawing = result.coversEntireDrawing
+        }
         ctx.lastHatchVerts = result.hatchVerts
         ctx.lastVertexCapped = result.capped
         ctx.builtAtlasGeneration = result.atlasGeneration
         engine._gpuUploadFailStreak = 0
+        needsFollowUpRender = true
         return true
     }
 
@@ -548,22 +692,46 @@ extension EngineRenderer {
         let zoom = camera.zoom
         let lineZoom = zoom * Double(pixelScale)
         let mutationGen = geometry.mutationGeneration
+        let retainFull = shouldRetainFullDrawing(ctx: ctx, geometry: geometry)
+        let viewportHeightWorld = max(1e-6, vp.maxY - vp.minY)
 
         // Coalesce: while a build for the current mutation/palette is in
         // flight and its region still covers the viewport, let it land
         // instead of cancelling every frame — a cancel storm means no build
         // ever completes during a continuous pan/zoom. Zoom drift is settled
         // at apply time, which relaunches when the landed widths are stale.
-        if let inFlightRegion = ctx.vbInFlightRegion,
-           ctx.vbInFlightToken != nil,
+        if ctx.vbInFlightToken != nil,
            ctx.vbInFlightMutationGen == mutationGen,
            ctx.vbInFlightPaletteGen == paletteGen
         {
-            let vpInsideInFlight =
-                vp.minX >= inFlightRegion.minX && vp.maxX <= inFlightRegion.maxX &&
-                vp.minY >= inFlightRegion.minY && vp.maxY <= inFlightRegion.maxY
-            if vpInsideInFlight {
-                return  // Already computing what we need; wait for it to land
+            if ctx.vbInFlightCoversEntireDrawing {
+                return
+            }
+            if let inFlightRegion = ctx.vbInFlightRegion {
+                let vpInsideInFlight =
+                    vp.minX >= inFlightRegion.minX && vp.maxX <= inFlightRegion.maxX &&
+                    vp.minY >= inFlightRegion.minY && vp.maxY <= inFlightRegion.maxY
+                if vpInsideInFlight {
+                    return  // Already computing what we need; wait for it to land
+                }
+            }
+        }
+
+        // Also coalesce against an upload already awaiting its GPU copy fence.
+        if let pending = ctx.pendingSwapResult,
+           pending.mutationGen == mutationGen,
+           ctx.pendingSwapPaletteGen == paletteGen,
+           Self.isZoomStable(
+               lineZoom,
+               pending.builtZoom,
+               hasZoomDependentGeometry: pending.hasZoomDependentGeometry,
+               gpuStrokes: usesGPUStrokes)
+        {
+            let pendingCovers = (pending.coversEntireDrawing && !pending.capped) || (
+                vp.minX >= pending.regionMinX && vp.maxX <= pending.regionMaxX &&
+                vp.minY >= pending.regionMinY && vp.maxY <= pending.regionMaxY)
+            if pendingCovers {
+                return
             }
         }
 
@@ -582,13 +750,18 @@ extension EngineRenderer {
         ctx.vbToken += 1
         let token = ctx.vbToken
 
-        let inputs = gatherTessInputs(
-            region: region, from: geometry, into: ctx,
+        let vectorInputs = gatherVectorInputs(
+            region: retainFull ? nil : region, from: geometry, into: ctx,
             useLightDisplayPalette: useLightDisplayPalette,
             viewportBackground: viewportBackground)
+        let imageSnapshot = ctx.bridge.imageTessInputs
+        let glyphSnapshot = ctx.bridge.glyphTessInputs
+        let originSnapshot = geometry.renderOrigin
+        let mergeRegion: (minX: Double, minY: Double, maxX: Double, maxY: Double)? = retainFull ? nil : region
 
         ctx.vbInFlightToken = token
-        ctx.vbInFlightRegion = region
+        ctx.vbInFlightRegion = mergeRegion
+        ctx.vbInFlightCoversEntireDrawing = retainFull
         ctx.vbInFlightZoom = lineZoom
         ctx.vbInFlightMutationGen = mutationGen
         ctx.vbInFlightPaletteGen = paletteGen
@@ -598,10 +771,20 @@ extension EngineRenderer {
         let capturedDisplayScale = displayScale
         let capturedAA = antiAliasLines
         let capturedHairlineQuads = usesTriangleHairlines
+        let capturedGPUStrokes = usesGPUStrokes
+        let capturedCoalesce = usesBatchCoalescing
+        let capturedZoomFreeGPU = retainFull && usesZoomFreeFullDetail
         let capturedMutationGen = mutationGen
         let capturedAtlasGeneration = unifiedAtlas.generation
 
         ctx.vbTask = Task.detached { [builder = ctx.vbBuilder] in
+            let inputs = EngineRenderer.mergeImageInputs(
+                vectorInputs,
+                images: imageSnapshot,
+                glyphs: glyphSnapshot,
+                region: mergeRegion,
+                origin: originSnapshot,
+                useLightDisplayPalette: useLightDisplayPalette)
             await builder.build(
                 inputs: inputs,
                 token: token,
@@ -612,7 +795,13 @@ extension EngineRenderer {
                 hairlineQuads: capturedHairlineQuads,
                 region: region,
                 mutationGen: capturedMutationGen,
-                atlasGeneration: capturedAtlasGeneration
+                atlasGeneration: capturedAtlasGeneration,
+                gpuStrokes: capturedGPUStrokes,
+                coversEntireDrawing: retainFull,
+                pointReferenceHeight: viewportHeightWorld,
+                preconvertUnified: true,
+                coalesceBatches: capturedCoalesce,
+                zoomFreeGPU: capturedZoomFreeGPU
             )
         }
     }
@@ -628,7 +817,10 @@ extension EngineRenderer {
         }
         for f in ctx.pendingSwapFences { if let f = f { SDL_ReleaseGPUFence(engine.gpuDevice, f) } }
         for tb in ctx.pendingSwapTransfers { SDL_ReleaseGPUTransferBuffer(engine.gpuDevice, tb) }
-        for chunk in ctx.vertexChunks { if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) } }
+        for chunk in ctx.vertexChunks {
+            if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, buf) }
+            if let sbuf = chunk.strokeBuffer { SDL_ReleaseGPUBuffer(engine.gpuDevice, sbuf) }
+        }
         ctx.releaseChunkTextures(ctx.vertexChunks)
         ctx.vertexChunks = ctx.pendingSwapChunks
         ctx.cachedViewportMinX = result.regionMinX
@@ -640,6 +832,13 @@ extension EngineRenderer {
         ctx.cachedMutationGen = result.mutationGen
         ctx.cachedPaletteGen = ctx.pendingSwapPaletteGen
         ctx.cachedDisplayScale = result.displayScale
+        ctx.cachedHasZoomDependentGeometry = result.hasZoomDependentGeometry
+        if result.coversEntireDrawing && result.capped {
+            ctx.cachedCoversEntireDrawing = false
+            ctx.fullDrawingCappedMutationGen = result.mutationGen
+        } else {
+            ctx.cachedCoversEntireDrawing = result.coversEntireDrawing
+        }
         ctx.lastHatchVerts = result.hatchVerts
         ctx.lastVertexCapped = result.capped
         ctx.builtAtlasGeneration = result.atlasGeneration
@@ -647,13 +846,19 @@ extension EngineRenderer {
         ctx.pendingSwapTransfers.removeAll()
         ctx.pendingSwapChunks.removeAll()
         ctx.pendingSwapResult = nil
+        needsFollowUpRender = true
     }
 
     internal func applyPendingVertexBuildIfReady(ctx: WindowRenderContext, currentLineZoom: Double) {
         guard let wantToken = ctx.vbInFlightToken else { return }
         guard let result = ctx.vbBuilder.takePending(forToken: wantToken) else { return }
 
-        if !Self.isLineWidthZoomStable(currentLineZoom, result.builtZoom) {
+        if !Self.isZoomStable(
+            currentLineZoom,
+            result.builtZoom,
+            hasZoomDependentGeometry: result.hasZoomDependentGeometry,
+            gpuStrokes: usesGPUStrokes)
+        {
             // Zoom moved on while the build was in flight: keep displaying
             // the current buffer (geometry is still current; only line
             // widths are stale) and let the next frame launch a fresh async
@@ -662,6 +867,7 @@ extension EngineRenderer {
             ctx.vbInFlightToken = nil
             ctx.vbTask = nil
             ctx.vbInFlightRegion = nil
+            ctx.vbInFlightCoversEntireDrawing = false
             return
         }
 
@@ -669,7 +875,7 @@ extension EngineRenderer {
         let applyStart = DispatchTime.now().uptimeNanoseconds
         let didApply = applyVertexBuild(result, paletteGen: paletteGen, ctx: ctx, deferSwap: true)
         let applyMs = Double(DispatchTime.now().uptimeNanoseconds &- applyStart) / 1_000_000.0
-        print("[ZoomPerf] vertex applyMs=\(String(format: "%.2f", applyMs)) token=\(wantToken) verts=\(result.vertices.count) deferredSwap=1 applied=\(didApply ? 1 : 0)")
+        print("[ZoomPerf] vertex applyMs=\(String(format: "%.2f", applyMs)) token=\(wantToken) verts=\(result.vertexCount) strokes=\(result.strokeCount) deferredSwap=1 applied=\(didApply ? 1 : 0) full=\(result.coversEntireDrawing ? 1 : 0)")
         if didApply {
             engine._statAsyncApplied += 1
         }
@@ -677,6 +883,7 @@ extension EngineRenderer {
         ctx.vbInFlightToken = nil
         ctx.vbTask = nil
         ctx.vbInFlightRegion = nil
+        ctx.vbInFlightCoversEntireDrawing = false
     }
 
     /// One-line GPU-load snapshot for the frame-timing window: active-tab
@@ -685,18 +892,19 @@ extension EngineRenderer {
     internal func perfStatsLine() -> String {
         let actx = engine.tabManager.activeTab.map { tabCtx(for: $0.id) } ?? primaryCtx
         let totalVerts = actx.vertexChunks.reduce(0) { $0 + $1.vertexCount }
+        let totalStrokes = actx.vertexChunks.reduce(0) { $0 + $1.strokeCount }
         let totalBatches = actx.vertexChunks.reduce(0) { $0 + $1.batches.count }
         var lineVerts = 0
         var otherVerts = 0
         for chunk in actx.vertexChunks {
             for batch in chunk.batches {
                 if batch.pipelineType == .line { lineVerts += Int(batch.vertexCount) }
-                else { otherVerts += Int(batch.vertexCount) }
+                else if batch.pipelineType != .gpuStroke { otherVerts += Int(batch.vertexCount) }
             }
         }
         let census = actx.bridge.lastContentCensus
         let line =
-            "[PerfStats] verts:\(totalVerts) batches:\(totalBatches) chunks:\(actx.vertexChunks.count)" +
+            "[PerfStats] verts:\(totalVerts) strokes:\(totalStrokes) batches:\(totalBatches) chunks:\(actx.vertexChunks.count)" +
             " sprites:\(actx.sprites.spriteCount)" +
             " lineVerts:\(lineVerts) triVerts:\(otherVerts) hatchVerts:\(actx.lastHatchVerts)" +
             " capped:\(actx.lastVertexCapped ? 1 : 0)" +
@@ -706,6 +914,7 @@ extension EngineRenderer {
             " asyncApplied:\(engine._statAsyncApplied)" +
             " regen:\(engine._statRegensLaunched)" +
             " gridUsed:\(actx.cachedUsingGrid ? 1 : 0)" +
+            " fullDraw:\(actx.cachedCoversEntireDrawing ? 1 : 0)" +
             " unsupported:\(actx.bridge.curveUnsupportedCount)"
         engine._statSyncRebuilds = 0
         engine._statAsyncLaunches = 0
@@ -730,7 +939,7 @@ extension EngineRenderer {
     /// stays in `perfStatsLine()` for the terminal.
     internal func perfStatsShortLine() -> String {
         let actx = engine.tabManager.activeTab.map { tabCtx(for: $0.id) } ?? primaryCtx
-        let totalVerts = actx.vertexChunks.reduce(0) { $0 + $1.vertexCount }
+        let totalVerts = actx.vertexChunks.reduce(0) { $0 + $1.vertexCount + $1.strokeCount }
         let totalBatches = actx.vertexChunks.reduce(0) { $0 + $1.batches.count }
         return PerfStatsHeaderPolicy.shortStats(
             verts: totalVerts,

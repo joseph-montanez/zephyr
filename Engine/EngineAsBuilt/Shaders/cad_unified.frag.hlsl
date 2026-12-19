@@ -9,7 +9,8 @@ struct PSInput {
 cbuffer SdfUniform : register(b0, space3) {
     float atlasSize;
     float sdfSpreadPx;
-    float2 _pad;
+    float glyphFadeMinScale;
+    float glyphFadeMaxScale;
 };
 
 // SDL3 D3D12: pixel-stage sampled textures and samplers MUST be in space2.
@@ -46,7 +47,10 @@ float4 main(PSInput input) : SV_Target {
         // derives from the uv derivatives so it stays smooth across
         // rotations, oblique shear, and stretched Fit text, and clamps
         // gracefully at extreme zoom-out.
-        float alpha = smoothstep(0.5 - smoothing, 0.5 + smoothing, sdfDist);
+        float zoomFade = (glyphFadeMaxScale > glyphFadeMinScale)
+            ? saturate((screenPxPerTexel - glyphFadeMinScale) / (glyphFadeMaxScale - glyphFadeMinScale))
+            : 1.0;
+        float alpha = smoothstep(0.5 - smoothing, 0.5 + smoothing, sdfDist) * zoomFade;
         return float4(color.rgb, color.a * alpha);
     }
     // Mode 0 (solid) falls through here.

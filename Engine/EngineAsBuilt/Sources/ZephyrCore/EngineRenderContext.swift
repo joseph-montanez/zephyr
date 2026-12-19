@@ -54,7 +54,9 @@ public final class WindowRenderContext {
     /// modest buffers instead of one giant allocation that drivers reject.
     public struct VertexGPUChunk {
         public var buffer: OpaquePointer?
+        public var strokeBuffer: OpaquePointer? = nil
         public var vertexCount: Int
+        public var strokeCount: Int = 0
         public var batches: [CADDrawBatch]
         /// Per-batch GPU textures for `.textured` batches, parallel to
         /// `batches` (nil for vector batches and unresolved images). Each
@@ -75,6 +77,7 @@ public final class WindowRenderContext {
     public var vbInFlightToken: Int? = nil
     public var vbTask: Task<Void, Never>? = nil
     public var vbInFlightRegion: (minX: Double, minY: Double, maxX: Double, maxY: Double)? = nil
+    public var vbInFlightCoversEntireDrawing: Bool = false
     public var vbInFlightZoom: Double = -1.0
     public var vbInFlightMutationGen: Int = -1
     public var vbInFlightPaletteGen: Int = -1
@@ -94,6 +97,9 @@ public final class WindowRenderContext {
     public var cachedMutationGen: Int = -1
     public var cachedPaletteGen: Int = -1
     public var cachedDisplayScale: Float = -1.0
+    public var cachedHasZoomDependentGeometry: Bool = true
+    public var cachedCoversEntireDrawing: Bool = false
+    public var fullDrawingCappedMutationGen: Int = -1
     public var cachedUsingGrid: Bool = false
     public var lastCameraZoom: Double = -1.0
     public var lastCameraMoveTicks: UInt64 = 0
@@ -166,6 +172,8 @@ public final class WindowRenderContext {
         appliedGeneration = -1
         builtRevision = nil
         pendingRevision = nil
+        cachedCoversEntireDrawing = false
+        fullDrawingCappedMutationGen = -1
         gatherCache.invalidate()
         return true
     }
@@ -187,7 +195,10 @@ public final class WindowRenderContext {
         sprites.removeAllSprites()
         for f in pendingSwapFences { if let f = f { SDL_ReleaseGPUFence(device, f) } }
         for tb in pendingSwapTransfers { SDL_ReleaseGPUTransferBuffer(device, tb) }
-        for chunk in pendingSwapChunks { if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(device, buf) } }
+        for chunk in pendingSwapChunks {
+            if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(device, buf) }
+            if let sbuf = chunk.strokeBuffer { SDL_ReleaseGPUBuffer(device, sbuf) }
+        }
         releaseChunkTextures(pendingSwapChunks)
         pendingSwapFences.removeAll()
         pendingSwapTransfers.removeAll()
@@ -202,11 +213,17 @@ public final class WindowRenderContext {
         vbTask = nil
         vbInFlightToken = nil
         vbInFlightRegion = nil
+        vbInFlightCoversEntireDrawing = false
         vbBuilder.cancelPending()
         gatherCache.invalidate()
+        cachedCoversEntireDrawing = false
+        fullDrawingCappedMutationGen = -1
         for chunk in vertexChunks {
             if let buf = chunk.buffer {
                 SDL_ReleaseGPUBuffer(device, buf)
+            }
+            if let sbuf = chunk.strokeBuffer {
+                SDL_ReleaseGPUBuffer(device, sbuf)
             }
         }
         releaseChunkTextures(vertexChunks)
@@ -221,17 +238,24 @@ public final class WindowRenderContext {
         vbTask = nil
         vbInFlightToken = nil
         vbInFlightRegion = nil
+        vbInFlightCoversEntireDrawing = false
         vbBuilder.cancelPending()
         for chunk in vertexChunks {
             if let buf = chunk.buffer {
                 SDL_ReleaseGPUBuffer(device, buf)
+            }
+            if let sbuf = chunk.strokeBuffer {
+                SDL_ReleaseGPUBuffer(device, sbuf)
             }
         }
         releaseChunkTextures(vertexChunks)
         vertexChunks.removeAll()
         for f in pendingSwapFences { if let f = f { SDL_ReleaseGPUFence(device, f) } }
         for tb in pendingSwapTransfers { SDL_ReleaseGPUTransferBuffer(device, tb) }
-        for chunk in pendingSwapChunks { if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(device, buf) } }
+        for chunk in pendingSwapChunks {
+            if let buf = chunk.buffer { SDL_ReleaseGPUBuffer(device, buf) }
+            if let sbuf = chunk.strokeBuffer { SDL_ReleaseGPUBuffer(device, sbuf) }
+        }
         releaseChunkTextures(pendingSwapChunks)
         pendingSwapFences.removeAll()
         pendingSwapTransfers.removeAll()
@@ -241,6 +265,9 @@ public final class WindowRenderContext {
         cachedMutationGen = -1
         cachedPaletteGen = -1
         cachedDisplayScale = -1.0
+        cachedHasZoomDependentGeometry = true
+        cachedCoversEntireDrawing = false
+        fullDrawingCappedMutationGen = -1
         gatherCache.invalidate()
     }
 }

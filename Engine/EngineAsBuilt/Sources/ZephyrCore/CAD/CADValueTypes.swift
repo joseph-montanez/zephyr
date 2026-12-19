@@ -21,14 +21,26 @@ import CryptoKit
 public struct CADTextStyle: Hashable, Sendable, Codable {
     public var name: String
     public var fontFile: String
+    public var bigFontFile: String
     public var fixedHeight: Double
     public var widthFactor: Double
     public var obliqueAngle: Double
     public var isAnnotative: Bool
 
+    enum CodingKeys: String, CodingKey {
+        case name
+        case fontFile
+        case bigFontFile
+        case fixedHeight
+        case widthFactor
+        case obliqueAngle
+        case isAnnotative
+    }
+
     public init(
         name: String,
         fontFile: String = "simplex.shx",
+        bigFontFile: String = "",
         fixedHeight: Double = 0,
         widthFactor: Double = 1,
         obliqueAngle: Double = 0,
@@ -36,10 +48,33 @@ public struct CADTextStyle: Hashable, Sendable, Codable {
     ) {
         self.name = name
         self.fontFile = fontFile
+        self.bigFontFile = bigFontFile
         self.fixedHeight = fixedHeight
         self.widthFactor = widthFactor
         self.obliqueAngle = obliqueAngle
         self.isAnnotative = isAnnotative
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        name = try container.decode(String.self, forKey: .name)
+        fontFile = try container.decode(String.self, forKey: .fontFile)
+        bigFontFile = try container.decodeIfPresent(String.self, forKey: .bigFontFile) ?? ""
+        fixedHeight = try container.decode(Double.self, forKey: .fixedHeight)
+        widthFactor = try container.decode(Double.self, forKey: .widthFactor)
+        obliqueAngle = try container.decode(Double.self, forKey: .obliqueAngle)
+        isAnnotative = try container.decode(Bool.self, forKey: .isAnnotative)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(name, forKey: .name)
+        try container.encode(fontFile, forKey: .fontFile)
+        try container.encode(bigFontFile, forKey: .bigFontFile)
+        try container.encode(fixedHeight, forKey: .fixedHeight)
+        try container.encode(widthFactor, forKey: .widthFactor)
+        try container.encode(obliqueAngle, forKey: .obliqueAngle)
+        try container.encode(isAnnotative, forKey: .isAnnotative)
     }
 
     public static let standard = CADTextStyle(name: "Standard")
@@ -72,6 +107,7 @@ public struct CADTextStyle: Hashable, Sendable, Codable {
             fontFile: fontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "simplex.shx"
                 : fontFile.trimmingCharacters(in: .whitespacesAndNewlines),
+            bigFontFile: bigFontFile.trimmingCharacters(in: .whitespacesAndNewlines),
             fixedHeight: fixedHeight.isFinite ? max(0, fixedHeight) : 0,
             widthFactor: widthFactor.isFinite ? min(max(widthFactor, 0.01), 100) : 1,
             obliqueAngle: obliqueAngle.isFinite ? min(max(obliqueAngle, -85), 85) : 0,
