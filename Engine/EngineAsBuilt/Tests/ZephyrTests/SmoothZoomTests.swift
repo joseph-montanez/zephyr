@@ -201,6 +201,89 @@ final class SmoothZoomTests: XCTestCase {
         XCTAssertFalse(cam.isAnimating)
     }
 
+    func testCenteredSmoothZoomConvergesAndKeepsCenterFixed() {
+        let cam = makeCamera()
+        cam.offset = (120.0, -45.0)
+        cam.zoom = 2.0
+        cam.rotation = 0.45
+
+        let target = 2.0 * 1.2
+        cam.smoothZoomViewCentered(factor: 1.2)
+        XCTAssertTrue(cam.isAnimating)
+
+        XCTAssertTrue(cam.stepAnimation(deltaSec: 1.0 / 60.0))
+        XCTAssertGreaterThan(cam.zoom, 2.0)
+        XCTAssertLessThan(cam.zoom, target)
+        XCTAssertEqual(cam.offset.x, 120.0, accuracy: 1e-12)
+        XCTAssertEqual(cam.offset.y, -45.0, accuracy: 1e-12)
+
+        var steps = 1
+        while cam.isAnimating && steps < 200 {
+            cam.stepAnimation(deltaSec: 1.0 / 60.0)
+            XCTAssertEqual(cam.offset.x, 120.0, accuracy: 1e-12)
+            XCTAssertEqual(cam.offset.y, -45.0, accuracy: 1e-12)
+            steps += 1
+        }
+
+        XCTAssertFalse(cam.isAnimating)
+        XCTAssertEqual(cam.zoom, target, accuracy: target * 1e-3)
+    }
+
+    func testCenteredSmoothZoomAccumulatesRapidClicksAndReverses() {
+        let cam = makeCamera()
+        cam.offset = (10.0, 20.0)
+        cam.zoom = 1.5
+
+        for _ in 0..<4 {
+            cam.smoothZoomViewCentered(factor: 1.2)
+            cam.stepAnimation(deltaSec: 1.0 / 120.0)
+        }
+        let afterIn = cam.zoom
+        XCTAssertGreaterThan(afterIn, 1.5)
+
+        // Reversing should immediately zoom back out from the current value.
+        cam.smoothZoomViewCentered(factor: 1.0 / 1.2)
+        cam.stepAnimation(deltaSec: 1.0 / 60.0)
+        XCTAssertLessThan(cam.zoom, afterIn)
+
+        var steps = 0
+        while cam.isAnimating && steps < 240 {
+            cam.stepAnimation(deltaSec: 1.0 / 60.0)
+            steps += 1
+        }
+        XCTAssertFalse(cam.isAnimating)
+        XCTAssertEqual(cam.offset.x, 10.0, accuracy: 1e-12)
+        XCTAssertEqual(cam.offset.y, 20.0, accuracy: 1e-12)
+    }
+
+    func testCenteredSmoothZoomDisabledIsSynchronous() {
+        let cam = makeCamera()
+        cam.smoothZoomEnabled = false
+        cam.zoom = 2.0
+        cam.offset = (3.0, 4.0)
+
+        cam.smoothZoomViewCentered(factor: 1.2)
+        XCTAssertFalse(cam.isAnimating)
+        XCTAssertEqual(cam.zoom, 2.4, accuracy: 1e-9)
+        XCTAssertEqual(cam.offset.x, 3.0, accuracy: 1e-12)
+        XCTAssertEqual(cam.offset.y, 4.0, accuracy: 1e-12)
+    }
+
+    func testDuplicateAnimateToDoesNotRestartInFlightTransition() {
+        let cam = makeCamera()
+        cam.zoom = 1.0
+        cam.animateTo(offsetX: 10.0, offsetY: 20.0, zoom: 4.0)
+        cam.stepAnimation(deltaSec: 0.1)
+        let midZoom = cam.zoom
+        let midOffset = cam.offset
+
+        cam.animateTo(offsetX: 10.0, offsetY: 20.0, zoom: 4.0)
+        XCTAssertTrue(cam.isAnimating)
+        XCTAssertEqual(cam.zoom, midZoom, accuracy: 1e-12)
+        XCTAssertEqual(cam.offset.x, midOffset.x, accuracy: 1e-12)
+        XCTAssertEqual(cam.offset.y, midOffset.y, accuracy: 1e-12)
+    }
+
     func testDisabledSmoothZoomIsSynchronous() {
         let cam = makeCamera()
         cam.smoothZoomEnabled = false

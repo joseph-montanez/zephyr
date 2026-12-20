@@ -1996,7 +1996,7 @@ public final class CADCommandProcessor {
             clearCommand()
 
         case "ZOOME", "ZOOMEXTENTS":
-            engine?.zoomExtents()
+            engine?.zoomExtents(animated: true)
         case "AALINES":
             if let engine = engine {
                 engine.renderer.antiAliasLines.toggle()
@@ -3078,7 +3078,7 @@ public final class CADCommandProcessor {
         switch command {
         case "MODEL", "2DVIEW":
             if engine.tabManager.switchToModelSpace() {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] View: \(engine.tabManager.activeViewName ?? "Model")")
             }
             return true
@@ -3092,13 +3092,13 @@ public final class CADCommandProcessor {
                     print("[CAD] MSPACE needs a usable viewport on this sheet.")
                 }
             } else if engine.tabManager.switchToModelSpace() {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] View: \(engine.tabManager.activeViewName ?? "Model")")
             }
             return true
         case "PSPACE", "PS":
             if engine.tabManager.switchToPaperSpace() {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Sheet: \(engine.tabManager.activeViewName ?? "")")
             } else {
                 print("[CAD] This drawing has no sheet layouts.")
@@ -3106,13 +3106,13 @@ public final class CADCommandProcessor {
             return true
         case "NEXTVIEW", "VIEWNEXT":
             if engine.tabManager.cycleView(direction: 1) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] View: \(engine.tabManager.activeViewName ?? "")")
             }
             return true
         case "PREVIOUSVIEW", "PREVVIEW", "VIEWPREV":
             if engine.tabManager.cycleView(direction: -1) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] View: \(engine.tabManager.activeViewName ?? "")")
             }
             return true
@@ -3120,11 +3120,11 @@ public final class CADCommandProcessor {
             if argument.isEmpty {
                 printAvailableViews(engine.tabManager)
                 if engine.tabManager.cycleView(direction: 1) {
-                    engine.zoomExtents()
+                    engine.zoomExtents(animated: true)
                     print("[CAD] View: \(engine.tabManager.activeViewName ?? "")")
                 }
             } else if engine.tabManager.switchToView(named: argument) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] View: \(engine.tabManager.activeViewName ?? argument)")
             } else {
                 print("[CAD] Unknown view '\(argument)'.")
@@ -3163,7 +3163,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.updateActiveSheetViewport(id: id, status: max(2, id)) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) on.")
             } else {
                 print("[CAD] Unknown viewport id \(id).")
@@ -3174,7 +3174,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.updateActiveSheetViewport(id: id, status: 0) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) off.")
             } else {
                 print("[CAD] Unknown viewport id \(id).")
@@ -3186,7 +3186,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.updateActiveSheetViewport(id: id, scale: scale) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) scale 1:\(scale).")
             } else {
                 print("[CAD] Unknown viewport id \(id).")
@@ -3198,7 +3198,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.updateActiveSheetViewport(id: id, twistDegrees: degrees) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) twist \(degrees) deg.")
             } else {
                 print("[CAD] Unknown viewport id \(id).")
@@ -3223,7 +3223,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.setViewportLayerFrozen(viewportID: id, layerNamed: args[1], frozen: true) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Layer '\(args[1])' frozen in viewport \(id).")
             } else {
                 print("[CAD] Unknown viewport id \(id) or layer '\(args[1])'.")
@@ -3234,7 +3234,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.setViewportLayerFrozen(viewportID: id, layerNamed: args[1], frozen: false) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Layer '\(args[1])' thawed in viewport \(id).")
             } else {
                 print("[CAD] Unknown viewport id \(id) or layer '\(args[1])'.")
@@ -3265,7 +3265,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.deleteActiveSheetViewport(id: id) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) deleted.")
                 printViewportList(manager)
             } else {
@@ -3278,7 +3278,7 @@ public final class CADCommandProcessor {
                 return
             }
             if manager.moveActiveSheetViewport(id: id, toPaperCenter: center) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) moved.")
             } else {
                 print("[CAD] Unknown viewport id \(id).")
@@ -3296,7 +3296,7 @@ public final class CADCommandProcessor {
             if let id = manager.createSheetViewport(
                 paperX1: first.x, paperY1: first.y,
                 paperX2: second.x, paperY2: second.y) {
-                engine.zoomExtents()
+                engine.zoomExtents(animated: true)
                 print("[CAD] Viewport \(id) created.")
                 printViewportList(manager)
             } else {
@@ -3345,7 +3345,7 @@ public final class CADCommandProcessor {
         let moved = manager.chspace(handles: selection)
         if moved > 0 {
             engine.cadSelection.clearSelection()
-            engine.zoomExtents()
+            engine.zoomExtents(animated: true)
             print("[CAD] Moved \(moved) entit\(moved == 1 ? "y" : "ies") across spaces.")
         } else if manager.isPaperSpace {
             print("[CAD] CHSPACE moved nothing: select paper geometry (projected model copies cannot move).")

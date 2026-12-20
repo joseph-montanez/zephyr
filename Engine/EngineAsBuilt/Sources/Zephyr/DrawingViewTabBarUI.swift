@@ -109,7 +109,7 @@ struct DrawingViewTabBarUI {
                             if engine.tabManager.switchToView(at: index) {
                                 effectiveSelectedIndex = index
                                 if needsInitialFit {
-                                    engine.zoomExtents()
+                                    engine.zoomExtents(animated: true)
                                 }
                             }
                         }

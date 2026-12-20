@@ -359,13 +359,13 @@ struct RadialNavUI {
                     // Right - Zoom In
                     if !isHugeDelta && (wasDraggedBySlot[slot] ?? false) {
                         let zoomFactor = 1.0 - dy * 0.01 + dx * 0.01
-                        engine.camera.zoomViewCentered(factor: zoomFactor)
+                        engine.camera.smoothZoomViewCentered(factor: zoomFactor)
                     }
                 } else if currentZone == 4 {
                     // Left - Zoom Out
                     if !isHugeDelta && (wasDraggedBySlot[slot] ?? false) {
                         let zoomFactor = 1.0 + dy * 0.01 - dx * 0.01
-                        engine.camera.zoomViewCentered(factor: zoomFactor)
+                        engine.camera.smoothZoomViewCentered(factor: zoomFactor)
                     }
                 } else if currentZone == 1 {
                     if !isHugeDelta && (wasDraggedBySlot[slot] ?? false) {
@@ -399,7 +399,7 @@ struct RadialNavUI {
                         if currentZone == 1 {
                             engine.ui.radialNavVisible = false
                         } else if currentZone == 5 {
-                            engine.zoomExtents()
+                            engine.zoomExtents(animated: true)
                         }
                     }
                 }
@@ -411,11 +411,11 @@ struct RadialNavUI {
             // Click actions (for other zones)
             if igIsItemClicked(0) {
                 if hoveredZone == 5 {
-                    engine.zoomExtents()
+                    engine.zoomExtents(animated: true)
                 } else if hoveredZone == 2 {
-                    engine.camera.zoomViewCentered(factor: 1.2)
+                    engine.camera.smoothZoomViewCentered(factor: 1.2)
                 } else if hoveredZone == 4 {
-                    engine.camera.zoomViewCentered(factor: 1.0 / 1.2)
+                    engine.camera.smoothZoomViewCentered(factor: 1.0 / 1.2)
                 } else if hoveredZone == 6 {
                     // Snapping to 0, 90, 180, 270 if clicked near the text
                     // Our text locations: Top(-pi/2)->0, Right(0)->90, Bottom(pi/2)->180, Left(pi)->270

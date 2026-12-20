@@ -987,7 +987,7 @@ public final class ZoomCommand: FeatureCommand {
             return true
         }
         if engine.tabManager.updateActiveSheetViewport(id: viewport.id, scale: n) {
-            engine.zoomExtents()
+            engine.zoomExtents(animated: true)
             processor.commandPrompt = "Viewport \(viewport.id) scale 1:\(n)."
         } else {
             processor.commandPrompt = "No floating viewport on this sheet."

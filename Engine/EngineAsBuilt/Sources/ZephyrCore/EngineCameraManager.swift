@@ -96,6 +96,9 @@ public final class EngineCameraManager {
             elapsed: Double,
             duration: Double,
             justStarted: Bool)
+        case centered(
+            targetZoom: Double,
+            justStarted: Bool)
     }
 
     private var activeAnimation: ActiveAnimation? = nil
@@ -401,9 +404,37 @@ public final class EngineCameraManager {
     }
 
     public func zoomViewCentered(factor: Double) {
+        guard factor.isFinite, factor > 0 else { return }
         let oldZoom = zoom
         zoom = max(0.000001, min(zoom * factor, 1e15))
         guard abs(zoom - oldZoom) > 1e-9 else { return }
+    }
+
+    /// Accumulates a center-anchored zoom step (radial nav +/-) and smoothly eases
+    /// toward the target in log-zoom space. The world point at the view center
+    /// stays fixed (`offset` is unchanged), matching `zoomViewCentered`.
+    public func smoothZoomViewCentered(factor: Double) {
+        guard factor.isFinite, factor > 0 else { return }
+        if !smoothZoomEnabled {
+            zoomViewCentered(factor: factor)
+            return
+        }
+
+        let baseZoom: Double
+        if case .centered(let prevTarget, _) = activeAnimation {
+            let reversed = (factor > 1.0 && prevTarget < zoom) || (factor < 1.0 && prevTarget > zoom)
+            baseZoom = reversed ? zoom : prevTarget
+        } else {
+            baseZoom = zoom
+        }
+
+        let targetZoom = max(0.000001, min(baseZoom * factor, 1e15))
+        if abs(log(targetZoom / max(zoom, 1e-9))) < 0.0005 {
+            activeAnimation = nil
+            return
+        }
+
+        activeAnimation = .centered(targetZoom: targetZoom, justStarted: true)
     }
 
     /// Accumulates a cursor-anchored mouse-wheel / keyboard zoom step and smoothly eases toward it in log-zoom space.
@@ -460,6 +491,14 @@ public final class EngineCameraManager {
             activeAnimation = nil
             zoom = targetZoom
             offset = (offsetX, offsetY)
+            return
+        }
+        // A duplicate request for the transition already in flight (e.g. the
+        // radial nav firing Extents on press and release) must not restart it.
+        if case .transition(_, _, _, let curTargetOX, let curTargetOY, let curTargetZ, _, _, _) = activeAnimation,
+           abs(curTargetOX - offsetX) < 1e-9,
+           abs(curTargetOY - offsetY) < 1e-9,
+           abs(curTargetZ - targetZoom) < 1e-9 {
             return
         }
         if abs(log(targetZoom / max(zoom, 1e-9))) < 1e-6
@@ -531,6 +570,31 @@ public final class EngineCameraManager {
             let ry = (-zx * sinR + zy * cosR) / newZoom
             zoom = newZoom
             offset = (anchorWX - rx, anchorWY - ry)
+            return true
+
+        case .centered(let targetZoom, let justStarted):
+            let dt = justStarted
+                ? min(max(deltaSec, 0.0), 1.0 / 60.0)
+                : min(max(deltaSec, 0.0), 0.05)
+
+            let logCurr = log(max(zoom, 1e-9))
+            let logTarget = log(max(targetZoom, 1e-9))
+            let diff = logTarget - logCurr
+            let newZoom: Double
+            if abs(diff) < 0.0005 || wheelZoomTimeConstant <= 0 {
+                newZoom = targetZoom
+                activeAnimation = nil
+            } else {
+                let alpha = 1.0 - exp(-dt / wheelZoomTimeConstant)
+                newZoom = max(0.000001, min(exp(logCurr + diff * alpha), 1e15))
+                if abs(log(targetZoom / max(newZoom, 1e-9))) < 0.0005 {
+                    activeAnimation = nil
+                } else {
+                    activeAnimation = .centered(targetZoom: targetZoom, justStarted: false)
+                }
+            }
+
+            zoom = newZoom
             return true
 
         case .transition(let startOX, let startOY, let startZ, let targetOX, let targetOY, let targetZ, let elapsed, let duration, let justStarted):

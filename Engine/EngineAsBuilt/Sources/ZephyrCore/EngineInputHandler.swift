@@ -1072,8 +1072,7 @@ internal final class EngineInputHandler {
                     if engine.commandProcessor.activeCommand == "MOVE", engine.commandProcessor.commandRefPoint != nil {
                         appendDistanceChar("0")
                     } else {
-                        engine.camera.zoom = 1.0
-                        engine.camera.offset = (0, 0)
+                        engine.camera.animateTo(offsetX: 0, offsetY: 0, zoom: 1.0)
                     }
                 case SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
                      SDL_SCANCODE_5, SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9,

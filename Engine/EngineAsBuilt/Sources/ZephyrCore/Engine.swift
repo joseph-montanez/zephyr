@@ -768,7 +768,7 @@ public final class PhrostEngine {
             // the last camera position, leaving an apparently empty editor.
             // Save the pre-editor view so ZOOM Previous can return to it.
             self.camera.pushViewState()
-            self.zoomExtents()
+            self.zoomExtents(animated: true)
         }
         tabManager.onActiveTabChanged = { [weak self] in
             guard let self else { return }

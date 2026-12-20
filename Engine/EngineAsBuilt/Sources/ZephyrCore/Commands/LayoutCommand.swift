@@ -151,7 +151,7 @@ public final class LayoutCommand: FeatureCommand {
             text,
             tabManager: engine.tabManager,
             processor: processor,
-            onZoomExtents: { engine.zoomExtents() })
+            onZoomExtents: { engine.zoomExtents(animated: true) })
     }
 
     /// Headless command-text handler for unit tests and live engine dispatch.
