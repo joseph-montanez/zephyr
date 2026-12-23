@@ -464,6 +464,10 @@ public enum CADCommandAliasTable {
             description: "Create a lightweight named or unnamed object group",
             isReservedStub: true),
         CADCommandAliasEntry(
+            canonicalName: "UNGROUP", category: .modify,
+            syntax: "[Name|All]",
+            description: "Disassociate objects from a group"),
+        CADCommandAliasEntry(
             canonicalName: "WBLOCK", aliases: ["W"], category: .block,
             description: "Write a block or entities to a drawing file",
             isReservedStub: true),

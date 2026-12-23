@@ -53,6 +53,39 @@ public struct DataTableColumn: Hashable, Sendable, Codable {
 // MARK: - DataTableCell
 // =========================================================================
 
+public struct DataTableBorderEdge: Hashable, Sendable, Codable {
+    public var edge: Int32
+    public var borderType: Int32
+    public var color: ColorRGBA?
+    public var lineWeight: Int32
+    public var visible: Bool
+    public var doubleSpacing: Double
+
+    public init(
+        edge: Int32 = 0, borderType: Int32 = 0, color: ColorRGBA? = nil,
+        lineWeight: Int32 = 0, visible: Bool = true, doubleSpacing: Double = 0
+    ) {
+        self.edge = edge
+        self.borderType = borderType
+        self.color = color
+        self.lineWeight = lineWeight
+        self.visible = visible
+        self.doubleSpacing = doubleSpacing
+    }
+}
+
+public struct DataTableBlockReference: Hashable, Sendable, Codable {
+    public var blockName: String
+    public var scale: Double
+    public var attributeValues: [String: String]
+
+    public init(blockName: String = "", scale: Double = 1, attributeValues: [String: String] = [:]) {
+        self.blockName = blockName
+        self.scale = scale
+        self.attributeValues = attributeValues
+    }
+}
+
 public struct DataTableCell: Hashable, Sendable, Codable {
     public var columnID: UUID
     public var value: DataTableCellValue
@@ -64,6 +97,11 @@ public struct DataTableCell: Hashable, Sendable, Codable {
     public var horizontalAlignment: DataTableCellAlignment?
     public var verticalAlignment: DataTableCellVerticalAlignment?
     public var nativeDXFGroups: [DataTableRawDXFGroup]?
+    public var borders: [DataTableBorderEdge]?
+    public var blockContent: DataTableBlockReference?
+    public var isFieldContent: Bool
+    public var textHeight: Double?
+    public var textStyleName: String?
 
     public init(columnID: UUID,
                 value: DataTableCellValue = .empty,
@@ -74,7 +112,12 @@ public struct DataTableCell: Hashable, Sendable, Codable {
                 coveredByMerge: Bool = false,
                 horizontalAlignment: DataTableCellAlignment? = nil,
                 verticalAlignment: DataTableCellVerticalAlignment? = nil,
-                nativeDXFGroups: [DataTableRawDXFGroup]? = nil) {
+                nativeDXFGroups: [DataTableRawDXFGroup]? = nil,
+                borders: [DataTableBorderEdge]? = nil,
+                blockContent: DataTableBlockReference? = nil,
+                isFieldContent: Bool = false,
+                textHeight: Double? = nil,
+                textStyleName: String? = nil) {
         self.columnID = columnID
         self.value = value
         self.formulaExpression = formulaExpression
@@ -85,6 +128,38 @@ public struct DataTableCell: Hashable, Sendable, Codable {
         self.horizontalAlignment = horizontalAlignment
         self.verticalAlignment = verticalAlignment
         self.nativeDXFGroups = nativeDXFGroups
+        self.borders = borders
+        self.blockContent = blockContent
+        self.isFieldContent = isFieldContent
+        self.textHeight = textHeight
+        self.textStyleName = textStyleName
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case columnID, value, formulaExpression, cachedDisplayText
+        case rowSpan, colSpan, coveredByMerge
+        case horizontalAlignment, verticalAlignment
+        case nativeDXFGroups, borders, blockContent, isFieldContent
+        case textHeight, textStyleName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.columnID = try container.decode(UUID.self, forKey: .columnID)
+        self.value = try container.decodeIfPresent(DataTableCellValue.self, forKey: .value) ?? .empty
+        self.formulaExpression = try container.decodeIfPresent(String.self, forKey: .formulaExpression)
+        self.cachedDisplayText = try container.decodeIfPresent(String.self, forKey: .cachedDisplayText)
+        self.rowSpan = try container.decodeIfPresent(Int.self, forKey: .rowSpan) ?? 1
+        self.colSpan = try container.decodeIfPresent(Int.self, forKey: .colSpan) ?? 1
+        self.coveredByMerge = try container.decodeIfPresent(Bool.self, forKey: .coveredByMerge) ?? false
+        self.horizontalAlignment = try container.decodeIfPresent(DataTableCellAlignment.self, forKey: .horizontalAlignment)
+        self.verticalAlignment = try container.decodeIfPresent(DataTableCellVerticalAlignment.self, forKey: .verticalAlignment)
+        self.nativeDXFGroups = try container.decodeIfPresent([DataTableRawDXFGroup].self, forKey: .nativeDXFGroups)
+        self.borders = try container.decodeIfPresent([DataTableBorderEdge].self, forKey: .borders)
+        self.blockContent = try container.decodeIfPresent(DataTableBlockReference.self, forKey: .blockContent)
+        self.isFieldContent = try container.decodeIfPresent(Bool.self, forKey: .isFieldContent) ?? false
+        self.textHeight = try container.decodeIfPresent(Double.self, forKey: .textHeight)
+        self.textStyleName = try container.decodeIfPresent(String.self, forKey: .textStyleName)
     }
 }
 
@@ -216,6 +291,39 @@ public struct DataTableNativeDXFPayload: Hashable, Sendable, Codable {
 // MARK: - DataTableData
 // =========================================================================
 
+public struct DataTableBreakSegmentData: Hashable, Sendable, Codable {
+    public var position: Vector3
+    public var height: Double
+    public var startRow: Int
+    public var endRow: Int
+
+    public init(position: Vector3 = .zero, height: Double = 0, startRow: Int = 0, endRow: Int = 0) {
+        self.position = position
+        self.height = height
+        self.startRow = startRow
+        self.endRow = endRow
+    }
+}
+
+public struct DataTableBreakSettings: Hashable, Sendable, Codable {
+    public var enabled: Bool
+    public var options: Int32
+    public var flowDirection: Int32
+    public var spacing: Double
+    public var segments: [DataTableBreakSegmentData]
+
+    public init(
+        enabled: Bool = false, options: Int32 = 0, flowDirection: Int32 = 0,
+        spacing: Double = 0, segments: [DataTableBreakSegmentData] = []
+    ) {
+        self.enabled = enabled
+        self.options = options
+        self.flowDirection = flowDirection
+        self.spacing = spacing
+        self.segments = segments
+    }
+}
+
 public struct DataTableData: Hashable, Sendable, Codable {
     public var version: Int
     public var columns: [DataTableColumn]
@@ -243,6 +351,11 @@ public struct DataTableData: Hashable, Sendable, Codable {
     public var backgroundFillColor: ColorRGBA?
     public var cellAlignment: DataTableCellAlignment
 
+    // Table style + breaks + linked-data presence (native DWG parity)
+    public var tableStyleName: String?
+    public var breakSettings: DataTableBreakSettings?
+    public var hasLinkedData: Bool
+
     // Native DXF payload (for raw passthrough on export)
     public var nativeDXFPayload: DataTableNativeDXFPayload?
 
@@ -268,6 +381,9 @@ public struct DataTableData: Hashable, Sendable, Codable {
         headerFillColor: ColorRGBA? = nil,
         backgroundFillColor: ColorRGBA? = nil,
         cellAlignment: DataTableCellAlignment = .left,
+        tableStyleName: String? = nil,
+        breakSettings: DataTableBreakSettings? = nil,
+        hasLinkedData: Bool = false,
         nativeDXFPayload: DataTableNativeDXFPayload? = nil
     ) {
         self.version = version
@@ -289,6 +405,9 @@ public struct DataTableData: Hashable, Sendable, Codable {
         self.headerFillColor = headerFillColor
         self.backgroundFillColor = backgroundFillColor
         self.cellAlignment = cellAlignment
+        self.tableStyleName = tableStyleName
+        self.breakSettings = breakSettings
+        self.hasLinkedData = hasLinkedData
         self.nativeDXFPayload = nativeDXFPayload
     }
 
@@ -315,6 +434,9 @@ public struct DataTableData: Hashable, Sendable, Codable {
         self.headerFillColor = try container.decodeIfPresent(ColorRGBA.self, forKey: .headerFillColor)
         self.backgroundFillColor = try container.decodeIfPresent(ColorRGBA.self, forKey: .backgroundFillColor)
         self.cellAlignment = try container.decodeIfPresent(DataTableCellAlignment.self, forKey: .cellAlignment) ?? .left
+        self.tableStyleName = try container.decodeIfPresent(String.self, forKey: .tableStyleName)
+        self.breakSettings = try container.decodeIfPresent(DataTableBreakSettings.self, forKey: .breakSettings)
+        self.hasLinkedData = try container.decodeIfPresent(Bool.self, forKey: .hasLinkedData) ?? false
         self.nativeDXFPayload = try container.decodeIfPresent(DataTableNativeDXFPayload.self, forKey: .nativeDXFPayload)
     }
 }

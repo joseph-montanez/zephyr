@@ -6,9 +6,9 @@ import Foundation
 // Single funnel for every DWG read/write path (TabManager sync/async
 // open and save, DrawingFileInsert, XrefLoader via loadImportedFile,
 // BlockLibraryService, CADDocument.importDWG, plot/publish/WBLOCK).
-// Dispatches on DWGBackend: ODA FileConverter CLI today, the built-in
-// NativeDWGCodec once its version tiers land. Call sites never touch
-// ODADWGConverter directly.
+// Dispatches on DWGBackend between the ODA FileConverter CLI and the
+// built-in NativeDWGCodec. Call sites never touch ODADWGConverter
+// directly.
 // =========================================================================
 
 public enum DWGFileIO {
@@ -64,39 +64,52 @@ public enum DWGFileIO {
 
     // MARK: - Raw DXF consumers (plot setups, publish inspect, library cache)
 
-    /// Convert DWG to a DXF file on disk. ODA only: the native codec
-    /// decodes DWG directly, so native callers use the read-import
-    /// entry points instead.
+    /// Native DWG-to-DXF materialization: decode with the native
+    /// codec and re-export through the DXF writer. The result is a
+    /// read/write round trip (same fidelity as a native save), with
+    /// header scales and named page setups preserved.
+    private static func nativeConvertDWGToDXF(input: URL, output: URL) throws {
+        let imported = try NativeDWGCodec.readImport(from: input)
+        let views = DrawingViewFactory.makeDrawingViews(
+            from: imported, sourceFileName: input.lastPathComponent)
+        try DXFExporter.export(
+            views: views, to: output, tileMode: 1,
+            psltscale: imported.paperSpaceLinetypeScale,
+            namedSetups: imported.namedPageSetups)
+    }
+
+    /// Convert DWG to a DXF file on disk.
     public static func syncConvertDWGToDXF(input: URL, output: URL) throws {
         if DWGBackend.useNative {
-            throw NativeDWGError.notImplemented(
-                "Native DWG-to-DXF materialization (\(input.lastPathComponent))")
+            try nativeConvertDWGToDXF(input: input, output: output)
+            return
         }
         try ODADWGConverter.convertSync(input: input, output: output, toFormat: "DXF")
     }
 
     public static func asyncConvertDWGToDXF(input: URL, output: URL) async throws {
         if DWGBackend.useNative {
-            throw NativeDWGError.notImplemented(
-                "Native DWG-to-DXF materialization (\(input.lastPathComponent))")
+            try nativeConvertDWGToDXF(input: input, output: output)
+            return
         }
         try await ODADWGConverter.convert(input: input, output: output, toFormat: "DXF")
     }
 
-    /// Run `body` with a temp DXF converted from `url` (ODA backends).
-    /// Native backends cannot materialize DXF yet, so this throws
-    /// `notImplemented` — migrate such callers to `syncReadImport`.
+    /// Run `body` with a temp DXF converted from `url`. Under the
+    /// native backend the DXF is materialized by the native codec;
+    /// callers that only need decoded data should prefer
+    /// `syncReadImport`.
     public static func withSyncDXF<T>(fromDWG url: URL, body: (URL) throws -> T) throws -> T {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dwg-raw-\(UUID().uuidString).dxf")
+        defer { try? FileManager.default.removeItem(at: tmp) }
         if DWGBackend.useNative {
-            throw NativeDWGError.notImplemented(
-                "Native raw-DXF access (\(url.lastPathComponent))")
+            try nativeConvertDWGToDXF(input: url, output: tmp)
+            return try body(tmp)
         }
         guard ODADWGConverter.isAvailable else {
             throw ODADWGConvertError.converterNotFound
         }
-        let tmp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("dwg-raw-\(UUID().uuidString).dxf")
-        defer { try? FileManager.default.removeItem(at: tmp) }
         try ODADWGConverter.convertSync(input: url, output: tmp, toFormat: "DXF")
         return try body(tmp)
     }
@@ -145,8 +158,15 @@ public enum DWGFileIO {
         namedSetups: [CADNamedPageSetup] = []
     ) async throws {
         if DWGBackend.useNative {
-            throw NativeDWGError.notImplemented(
-                "Native DWG background write (\(url.lastPathComponent))")
+            let views = try DXFExporter.viewsFromSnapshots(snapshots) { done, total in
+                progress?(0.1 + 0.4 * Float(done) / Float(total))
+            }
+            try NativeDWGCodec.writeViews(
+                views, to: url, dxfVersion: dxfVersion,
+                sheetSetHint: sheetSetHint, tileMode: tileMode,
+                psltscale: psltscale, namedSetups: namedSetups)
+            progress?(1.0)
+            return
         }
         guard ODADWGConverter.isAvailable else {
             throw ODADWGConvertError.converterNotFound

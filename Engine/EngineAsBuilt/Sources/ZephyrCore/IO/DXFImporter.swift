@@ -762,7 +762,9 @@ public enum DXFImporter {
             hasNonRectangularClip: vp.hasNonRectangularClip)]
     }
 
-    private static func defaultLayoutProjection(
+    // Internal (not private): the native DWG builder shares this
+    // synthetic fit-projection with the DXF sheet assembly.
+    static func defaultLayoutProjection(
         layout: DXFLayoutEntry,
         effectivePlotSettings: CADPlotSettings? = nil,
         modelEntities: [CADEntity],
@@ -863,11 +865,11 @@ public enum DXFImporter {
     /// Computed once per layout instead of once per entity: the value is identical for every entity
     /// projected through the same transform, and formatting 16 doubles per entity was the single
     /// largest cost in DXF import (~17 us x 75,938 entities on the 23 MB reference drawing).
-    private static func viewportProjectionString(_ projection: Transform3D) -> String {
+    static func viewportProjectionString(_ projection: Transform3D) -> String {
         projection.rawElements.map { String(format: "%.17g", $0) }.joined(separator: ",")
     }
 
-    private static func syntheticViewportXData(
+    static func syntheticViewportXData(
         _ source: [String: XDataValue],
         projectionString: String
     ) -> [String: XDataValue] {
@@ -3609,7 +3611,8 @@ public enum DXFImporter {
             || entity is DXFPolylineEntity
     }
 
-    private static func convertDimensionStyles(
+    // Internal: shared with the native DWG builder's DIMSTYLE decode.
+    static func convertDimensionStyles(
         _ source: [DXFDimstyleEntry],
         blockNameByHandle: [UInt32: String],
         textStyleNameByHandle: [UInt32: String]

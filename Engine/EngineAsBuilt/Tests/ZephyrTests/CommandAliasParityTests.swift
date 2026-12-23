@@ -72,7 +72,7 @@ final class CommandAliasParityTests: XCTestCase {
         ("I", "INSERT"), ("-I", "INSERT"),
         ("CP", "COPY"), ("BH", "HATCH"), ("U", "UNDO"),
         ("GD", "GRADIENT"),
-        ("G", "GROUP"), ("W", "WBLOCK"),
+        ("G", "GROUP"), ("UNGROUP", "UNGROUP"), ("W", "WBLOCK"),
         ("TO", "TOOLBAR"), ("TOR", "TORIENT"),
         ("PR", "PROPERTIES"), ("CH", "PROPERTIES"), ("MO", "PROPERTIES"),
         ("PROPS", "PROPERTIES"), ("PROPERTIES", "PROPERTIES"),

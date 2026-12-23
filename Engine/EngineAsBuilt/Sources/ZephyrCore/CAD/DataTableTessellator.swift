@@ -450,16 +450,31 @@ public enum DataTableTessellator {
                         color: alternateFill))
                 }
 
-                appendRectLines(
-                    rect,
-                    z: origin.z,
-                    color: gridColor,
-                    seen: &gridLines,
-                    into: &primitives)
+                if let tableCell = row < data.rows.count
+                    ? cell(data: data, row: row, column: column) : nil,
+                   let edges = tableCell.borders, !edges.isEmpty {
+                    appendRectLinesPerEdge(
+                        rect, z: origin.z, edges: edges,
+                        fallback: gridColor, seen: &gridLines, into: &primitives)
+                } else {
+                    appendRectLines(
+                        rect,
+                        z: origin.z,
+                        color: gridColor,
+                        seen: &gridLines,
+                        into: &primitives)
+                }
 
                 guard row < data.rows.count,
                       let tableCell = cell(data: data, row: row, column: column) else { continue }
-                let value = displayText(data: data, row: row, column: column)
+                let rawValue = displayText(data: data, row: row, column: column)
+                // Block-content cells carry no text value; show their
+                // attribute values so the cell is not blank on screen
+                // (the DWG display block holds the real INSERT).
+                let value = rawValue.isEmpty
+                    ? (tableCell.blockContent?.attributeValues.values.sorted()
+                        .filter { !$0.isEmpty }.joined(separator: " ") ?? "")
+                    : rawValue
                 guard !value.isEmpty else { continue }
 
                 let alignment = tableCell.horizontalAlignment ?? data.columns[column].alignment
@@ -525,6 +540,44 @@ public enum DataTableTessellator {
         appendLine(start: p1, end: p2, color: color, seen: &seen, into: &primitives)
         appendLine(start: p2, end: p3, color: color, seen: &seen, into: &primitives)
         appendLine(start: p3, end: p0, color: color, seen: &seen, into: &primitives)
+    }
+
+    /// Per-edge border rendering. Edge-code mapping (verified
+    /// structurally, visual order assumed from the ObjectARX
+    /// CellEdgeMask convention): 1 = top, 2 = left, 4 = bottom,
+    /// 8 = right; 0x10/0x20 = inside-horizontal/vertical midlines.
+    /// Shared edges keep the existing first-writer-wins dedup so a
+    /// uniform grid renders exactly as before when no per-edge
+    /// borders are present.
+    private static func appendRectLinesPerEdge(
+        _ rect: DataTableCellRect,
+        z: Double,
+        edges: [DataTableBorderEdge],
+        fallback: ColorRGBA?,
+        seen: inout Set<DataTableGridLineKey>,
+        into primitives: inout [CADPrimitive]
+    ) {
+        let p0 = Vector3(x: rect.minX, y: rect.minY, z: z)
+        let p1 = Vector3(x: rect.maxX, y: rect.minY, z: z)
+        let p2 = Vector3(x: rect.maxX, y: rect.maxY, z: z)
+        let p3 = Vector3(x: rect.minX, y: rect.maxY, z: z)
+        let midH0 = Vector3(x: rect.minX, y: (rect.minY + rect.maxY) * 0.5, z: z)
+        let midH1 = Vector3(x: rect.maxX, y: (rect.minY + rect.maxY) * 0.5, z: z)
+        let midV0 = Vector3(x: (rect.minX + rect.maxX) * 0.5, y: rect.minY, z: z)
+        let midV1 = Vector3(x: (rect.minX + rect.maxX) * 0.5, y: rect.maxY, z: z)
+        for edge in edges {
+            guard edge.visible else { continue }
+            let color = edge.color ?? fallback
+            switch edge.edge {
+            case 1: appendLine(start: p2, end: p3, color: color, seen: &seen, into: &primitives)
+            case 2: appendLine(start: p3, end: p0, color: color, seen: &seen, into: &primitives)
+            case 4: appendLine(start: p0, end: p1, color: color, seen: &seen, into: &primitives)
+            case 8: appendLine(start: p1, end: p2, color: color, seen: &seen, into: &primitives)
+            case 0x10: appendLine(start: midH0, end: midH1, color: color, seen: &seen, into: &primitives)
+            case 0x20: appendLine(start: midV0, end: midV1, color: color, seen: &seen, into: &primitives)
+            default: break
+            }
+        }
     }
 
     private static func appendLine(

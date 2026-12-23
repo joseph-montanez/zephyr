@@ -178,7 +178,9 @@ public enum NativeDWGCodec {
         default:
             target = .ac1015
         }
-        let bytes = try DWGFileWriter.write(views: views, target: target)
+        let bytes = try DWGFileWriter.write(
+            views: views, target: target,
+            namedSetups: namedSetups, tileMode: tileMode)
         try Data(bytes).write(to: url, options: [.atomic])
     }
 }

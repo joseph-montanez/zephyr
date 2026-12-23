@@ -47,13 +47,12 @@ public enum DXFExporter {
         progress?(1.0)
     }
 
-    public static func export(snapshots: [SaveDocumentSnapshot], to url: URL,
-                               dxfVersion: DXFVersion = .defaultExport,
-        sheetSetHint: DXFSheetSetHint? = nil,
-                              tileMode: Int = 1,
-                              psltscale: Int = 1,
-                              progress: ((Float) -> Void)? = nil,
-                              namedSetups: [CADNamedPageSetup] = []) throws {
+    /// Rebuild live drawing views from background-save snapshots.
+    /// Shared by the DXF exporter and the native DWG snapshot writer.
+    static func viewsFromSnapshots(
+        _ snapshots: [SaveDocumentSnapshot],
+        onView: ((Int, Int) -> Void)? = nil
+    ) throws -> [DrawingView] {
         try Task.checkCancellation()
         guard !snapshots.isEmpty else {
             throw DXFWriter.WriterError.invalidEntity("Cannot export a DXF without a drawing view")
@@ -70,7 +69,20 @@ public enum DXFExporter {
                 kind: snapshot.viewKind,
                 document: document,
                 cameraState: snapshot.cameraState))
-            progress?(0.1 + 0.4 * Float(index + 1) / Float(snapshots.count))
+            onView?(index + 1, snapshots.count)
+        }
+        return views
+    }
+
+    public static func export(snapshots: [SaveDocumentSnapshot], to url: URL,
+                               dxfVersion: DXFVersion = .defaultExport,
+        sheetSetHint: DXFSheetSetHint? = nil,
+                              tileMode: Int = 1,
+                              psltscale: Int = 1,
+                              progress: ((Float) -> Void)? = nil,
+                              namedSetups: [CADNamedPageSetup] = []) throws {
+        let views = try viewsFromSnapshots(snapshots) { done, total in
+            progress?(0.1 + 0.4 * Float(done) / Float(total))
         }
         try DXFWriterBridge.export(views: views, to: url, dxfVersion: dxfVersion, tileMode: tileMode,
                                    psltscale: psltscale, namedSetups: namedSetups, sheetSetHint: sheetSetHint)

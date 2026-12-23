@@ -68,7 +68,8 @@ public enum DWGFileWriter {
     }
 
     public static func write(
-        views: [DrawingView], target: DWGWriteTarget = .ac1015
+        views: [DrawingView], target: DWGWriteTarget = .ac1015,
+        namedSetups: [CADNamedPageSetup] = [], tileMode: Int = 1
     ) throws -> [UInt8] {
         guard let firstDoc = views.first?.document else {
             throw NativeDWGError.notImplemented("Native DWG write of an empty view list")
@@ -136,6 +137,14 @@ public enum DWGFileWriter {
         var linetypeHandles: [String: UInt64] = [:]
         for name in linetypeNames { linetypeHandles[name.uppercased()] = alloc() }
         let acadAppIdH = alloc()
+        // ZEPHYR_VP regapp carries viewport display-locked, stable
+        // IDs and VPOVR override records as EED (same payload the
+        // DXF writer emits as xdata). Only registered when some
+        // sheet stores floating viewports.
+        let needsViewportXData = views.contains {
+            $0.kind == .sheet && !$0.document.storedViewportDefinitions.isEmpty
+        }
+        let zephyrVPAppIdH: UInt64 = needsViewportXData ? alloc() : 0
         let dimStyleEntryH = alloc()
         let vportEntryH = alloc()
         let placeholderH = alloc()
@@ -146,7 +155,16 @@ public enum DWGFileWriter {
         let plotSettingsDictH = alloc()
         let plotStyleNameDictH = alloc()
         let modelLayoutH = alloc()
-        let layout1H = alloc()
+        // Sheet views in tab order; each gets its own paper-space
+        // block (*Paper_Space, *Paper_Space0, ...) and LAYOUT.
+        let sheetViews = views.filter { $0.kind == .sheet }
+        var sheetLayoutHandles: [UInt64] = []
+        for _ in sheetViews { sheetLayoutHandles.append(alloc()) }
+        // Files with no sheet view still need one paper layout so
+        // the output opens with a Layout1 tab (previous behavior).
+        if sheetViews.isEmpty { sheetLayoutHandles.append(alloc()) }
+        var namedSetupHandles: [UInt64] = []
+        for _ in namedSetups { namedSetupHandles.append(alloc()) }
 
         struct BlockPlan {
             var name: String
@@ -156,15 +174,27 @@ public enum DWGFileWriter {
             var entityHandles: [UInt64] = []
             var source: CADBlock?
             var isModel = false
-            var isPaper = false
+            /// -1 = model/user block; >= 0 = index into sheetViews.
+            var sheetIndex = -1
+            var isPaper: Bool { sheetIndex >= 0 }
         }
         var blockPlans: [BlockPlan] = []
         var modelPlan = BlockPlan(
             name: "*Model_Space", headerHandle: alloc(),
             beginHandle: alloc(), endHandle: 0, isModel: true)
-        var paperPlan = BlockPlan(
-            name: "*Paper_Space", headerHandle: alloc(),
-            beginHandle: alloc(), endHandle: 0, isPaper: true)
+        var paperPlans: [BlockPlan] = []
+        for index in 0..<max(sheetViews.count, 1) {
+            paperPlans.append(BlockPlan(
+                name: index == 0 ? "*Paper_Space" : "*Paper_Space\(index - 1)",
+                headerHandle: alloc(), beginHandle: alloc(), endHandle: 0,
+                sheetIndex: index))
+        }
+        func paperHeaderHandle(_ sheetIndex: Int) -> UInt64 {
+            paperPlans[max(0, sheetIndex)].headerHandle
+        }
+        func ownerHandle(forSheet sheetIndex: Int) -> UInt64 {
+            sheetIndex >= 0 ? paperHeaderHandle(sheetIndex) : modelPlan.headerHandle
+        }
 
         // Convert view/block geometry into write-ready entities first so
         // unsupported content fails before any bytes are produced.
@@ -528,13 +558,38 @@ public enum DWGFileWriter {
 
         // Model / paper entities in view order.
         var modelWrites: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)] = []
-        var paperWrites: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)] = []
-        var insertWrites: [(common: DWGEntityWriteCommon, blockKey: String, data: (point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double), isPaper: Bool, attribs: [(layerName: String, data: DWGAttribData)])] = []
-        var dimensionsToWrite: [(common: DWGEntityWriteCommon, metadata: CADDimensionMetadata, blockID: UUID?, isPaper: Bool)] = []
-        var leadersToWrite: [(common: DWGEntityWriteCommon, data: CADLeaderData, isPaper: Bool)] = []
+        typealias PrimWrite = (DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)
+        var paperWritesBySheet: [[PrimWrite]] = Array(
+            repeating: [], count: paperPlans.count)
+        struct TablePlan {
+            var common: DWGEntityWriteCommon
+            var data: DataTableData
+            var origin: Vector3
+            var sheetIndex: Int
+            var transform: Transform3D
+        }
+        var tablePlans: [TablePlan] = []
+        // sheetIndex below: -1 = model space, >= 0 = sheetViews index.
+        var insertWrites: [(common: DWGEntityWriteCommon, blockKey: String, data: (point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double), sheetIndex: Int, attribs: [(layerName: String, data: DWGAttribData)])] = []
+        var dimensionsToWrite: [(common: DWGEntityWriteCommon, metadata: CADDimensionMetadata, blockID: UUID?, sheetIndex: Int)] = []
+        var leadersToWrite: [(common: DWGEntityWriteCommon, data: CADLeaderData, sheetIndex: Int)] = []
+        var sheetCounter = -1
         for view in views {
-            let isPaper = view.kind == .sheet
+            let sheetIndex: Int
+            if view.kind == .sheet {
+                sheetCounter += 1
+                sheetIndex = sheetCounter
+            } else {
+                sheetIndex = -1
+            }
+            let isPaper = sheetIndex >= 0
             for entity in view.document.entitiesView {
+                // Projected sheet copies are regenerated from the
+                // written VIEWPORTs on read; never bake them.
+                if isPaper,
+                   entity.xdata["dxf.viewport.projected"] == .bool(true) {
+                    continue
+                }
                 if entity.arrayData != nil {
                     throw NativeDWGError.notImplemented(
                         "Native DWG write of array entities")
@@ -545,7 +600,7 @@ public enum DWGFileWriter {
                     common.entityMode = 2 // block-owned shorthand (owner via block header list)
                     common.lineWeightIndex = 29 // ByLayer, matching ODA-native records
                     leadersToWrite.append((
-                        common: common, data: leaderBox.value, isPaper: isPaper))
+                        common: common, data: leaderBox.value, sheetIndex: sheetIndex))
                     continue
                 }
                 if let dimBox = entity.dimensionMetadata {
@@ -555,7 +610,7 @@ public enum DWGFileWriter {
                     common.lineWeightIndex = 29 // ByLayer
                     dimensionsToWrite.append((
                         common: common, metadata: dimBox.value,
-                        blockID: entity.blockID, isPaper: isPaper))
+                        blockID: entity.blockID, sheetIndex: sheetIndex))
                     continue
                 }
                 if let blockID = entity.blockID,
@@ -616,10 +671,31 @@ public enum DWGFileWriter {
                         common, block.name.uppercased(),
                         (insertPoint, entity.transform.scale.x,
                          entity.transform.scale.y, entity.transform.scale.z, rotation),
-                        isPaper, attribRows))
+                        sheetIndex, attribRows))
                 } else {
+                    // ACAD_TABLE entities carry their own canonical
+                    // payload; they are resolved to handles after all
+                    // blocks exist (display block + TABLESTYLE).
+                    if let prims = entity.localGeometry,
+                       let tablePrim = prims.first(where: {
+                           if case .table = $0 { return true }
+                           return false
+                       }),
+                       case .table(let tableData, let tableOrigin, _) = tablePrim {
+                        if tableData.hasLinkedData {
+                            throw NativeDWGError.notImplemented(
+                                "Native DWG write of Excel data-linked tables")
+                        }
+                        var common = primCommon(layerID: entity.layerID)
+                        common.handle = 0 // assigned with the block lists
+                        tablePlans.append(TablePlan(
+                            common: common, data: tableData,
+                            origin: tableOrigin, sheetIndex: sheetIndex,
+                            transform: entity.transform))
+                        continue
+                    }
                     let baked = try bakeEntity(entity)
-                    if isPaper { paperWrites.append(contentsOf: baked) }
+                    if isPaper { paperWritesBySheet[sheetIndex].append(contentsOf: baked) }
                     else { modelWrites.append(contentsOf: baked) }
                 }
             }
@@ -688,9 +764,132 @@ public enum DWGFileWriter {
         }
         modelPlan.entityHandles = planEntities(&modelWrites, owner: modelPlan.headerHandle, mode: 0)
         modelPlan.endHandle = alloc()
-        paperPlan.entityHandles = planEntities(&paperWrites, owner: paperPlan.headerHandle, mode: 0)
-        paperPlan.endHandle = alloc()
-        blockPlans = [modelPlan, paperPlan]
+        for i in paperPlans.indices {
+            var writes = paperWritesBySheet[i]
+            paperPlans[i].entityHandles = planEntities(
+                &writes, owner: paperPlans[i].headerHandle, mode: 0)
+            paperWritesBySheet[i] = writes
+            paperPlans[i].endHandle = alloc()
+        }
+        // VIEWPORT entities per sheet (system first, then the
+        // sheet document's stored floating definitions). Handles
+        // join the paper block's owned-entity list; records use
+        // entity mode 1 (paper, no owner) like AutoCAD output.
+        struct ViewportWrite {
+            var common: DWGEntityWriteCommon
+            var center: Vector3
+            var width: Double
+            var height: Double
+            var viewTarget: Vector3
+            var twistAngle: Double
+            var viewHeight: Double
+            var viewCenter: DWGPoint2
+            var frozenLayerHandles: [UInt64]
+            var statusFlags: Int32
+        }
+        var viewportWritesBySheet: [[ViewportWrite]] = Array(
+            repeating: [], count: paperPlans.count)
+        var viewportHandlesBySheet: [[UInt64]] = Array(
+            repeating: [], count: paperPlans.count)
+        for (index, sheetView) in sheetViews.enumerated() {
+            let doc = sheetView.document
+            func frozenHandles(for viewport: DXFImporter.SheetViewport) -> [UInt64] {
+                guard let deltas = doc.viewportLayerOverrides[viewport.stableID]
+                else { return [] }
+                return deltas.compactMap { key, delta -> UInt64? in
+                    guard delta.frozen == true,
+                          let uuid = UUID(uuidString: key),
+                          let name = doc.allLayers.first(where: { $0.handle == uuid })?.name
+                    else { return nil }
+                    return layerHandles[name]
+                }
+            }
+            // Same ZEPHYR_VP payload the DXF writer emits: stable
+            // id, display-locked flag, and VPOVR records for the
+            // non-frozen override deltas (frozen state itself is
+            // also carried by the frozen-layer handle list).
+            func viewportXDataStrings(
+                for viewport: DXFImporter.SheetViewport
+            ) -> [String] {
+                var strings: [String] = []
+                if !viewport.stableID.isEmpty {
+                    strings.append("VPSTABLEID:" + viewport.stableID)
+                }
+                if viewport.isLocked {
+                    strings.append("VPLOCKED:1")
+                }
+                if let deltas = doc.viewportLayerOverrides[viewport.stableID] {
+                    var records: [String] = []
+                    for (key, delta) in deltas {
+                        guard !delta.isEmpty,
+                              let uuid = UUID(uuidString: key),
+                              let name = doc.allLayers
+                                .first(where: { $0.handle == uuid })?.name
+                        else { continue }
+                        records.append("VPOVR:" + ViewportOverrideRecord.encode(
+                            layerName: name, override: delta))
+                    }
+                    strings.append(contentsOf: records.sorted())
+                }
+                return strings
+            }
+            func makeViewport(
+                center: Vector3, width: Double, height: Double,
+                target: Vector3, twist: Double, viewHeight: Double,
+                viewCenter: DWGPoint2, frozen: [UInt64], isOff: Bool,
+                hasClip: Bool, xdataStrings: [String] = []
+            ) {
+                var common = DWGEntityWriteCommon(handle: alloc())
+                common.entityMode = 1
+                common.layerHandle = layerHandles["0"] ?? 0
+                if zephyrVPAppIdH != 0 && !xdataStrings.isEmpty {
+                    common.extendedData = DWGExtendedData(
+                        appHandle: zephyrVPAppIdH, strings: xdataStrings)
+                }
+                // Status flags base matches AutoCAD/ODA output;
+                // 0x20000 turns the viewport off, 0x10000 marks
+                // non-rectangular clipping.
+                var flags: Int32 = 557152
+                if isOff { flags |= 0x20000 }
+                if hasClip { flags |= 0x10000 }
+                viewportWritesBySheet[index].append(ViewportWrite(
+                    common: common, center: center, width: width, height: height,
+                    viewTarget: target, twistAngle: twist, viewHeight: viewHeight,
+                    viewCenter: viewCenter, frozenLayerHandles: frozen,
+                    statusFlags: flags))
+                viewportHandlesBySheet[index].append(common.handle)
+                paperPlans[index].entityHandles.append(common.handle)
+            }
+            // System (overall) viewport first — the reader treats
+            // the first viewport in layout order as ID 1.
+            let paper = Self.paperSizeDWGUnits(for: doc)
+            makeViewport(
+                center: Vector3(x: paper.width / 2, y: paper.height / 2, z: 0),
+                width: paper.width, height: paper.height,
+                target: .zero, twist: 0, viewHeight: paper.height,
+                viewCenter: DWGPoint2(0, 0), frozen: [], isOff: false,
+                hasClip: false)
+            for viewport in doc.storedViewportDefinitions {
+                // SheetViewport stores DXF-space values verbatim
+                // (paperCenterY/viewCenterY/viewTargetY are Y-up;
+                // twist already radians) — write through unchanged.
+                makeViewport(
+                    center: Vector3(
+                        x: viewport.paperCenterX, y: viewport.paperCenterY, z: 0),
+                    width: viewport.paperWidth, height: viewport.paperHeight,
+                    target: Vector3(
+                        x: viewport.viewTargetX, y: viewport.viewTargetY, z: 0),
+                    twist: viewport.twistAngle,
+                    viewHeight: viewport.viewHeight,
+                    viewCenter: DWGPoint2(
+                        viewport.viewCenterX, viewport.viewCenterY),
+                    frozen: frozenHandles(for: viewport),
+                    isOff: viewport.status == 0,
+                    hasClip: viewport.hasNonRectangularClip,
+                    xdataStrings: viewportXDataStrings(for: viewport))
+            }
+        }
+        blockPlans = [modelPlan] + paperPlans
         var insertHandlesByBlock: [String: [UInt64]] = [:]
         for key in blockOrder {
             var plan = BlockPlan(
@@ -706,14 +905,187 @@ public enum DWGFileWriter {
             plan.endHandle = alloc()
             blockPlans.append(plan)
         }
+        // ACAD_TABLE entities: resolve styles, display blocks and
+        // handles. TABLESTYLEs dedupe by parameter set; each table
+        // gets an anonymous *Tn display block holding MTEXT for its
+        // text cells (block cells live in the table record itself).
+        struct ResolvedTable {
+            var common: DWGEntityWriteCommon
+            var data: DataTableData
+            var insertPoint: Vector3
+            var rotation: Double
+            var scale: Double
+            var styleHandle: UInt64
+            var displayHandle: UInt64
+            var textStyleHandle: UInt64
+            var defaultAlignment: Int32
+        }
+        var resolvedTables: [(sheetIndex: Int, table: ResolvedTable)] = []
+        let styleHandleByUpper = Dictionary(
+            uniqueKeysWithValues: styleHandles.map { ($0.key.uppercased(), $0.value) })
+        var blockHandleByUpper: [String: UInt64] = Dictionary(
+            uniqueKeysWithValues: blockPlans.map { ($0.name.uppercased(), $0.headerHandle) })
+        struct TableStyleKey: Hashable {
+            var name: String
+            var hMargin: Double
+            var vMargin: Double
+            var titleAlign: Int32
+            var headerAlign: Int32
+            var dataAlign: Int32
+            var height: Double
+            var textStyle: UInt64
+        }
+        var tableStyleHandleByKey: [TableStyleKey: UInt64] = [:]
+        var cellStyleMapHandleByStyle: [UInt64: UInt64] = [:]
+        var tableStyleDictEntries: [(name: String, handle: UInt64)] = []
+        var tableStyleParamsByHandle: [UInt64: TableStyleKey] = [:]
+        var displayCounter = 0
+        func nextDisplayName() -> String {
+            while true {
+                displayCounter += 1
+                let name = "*T\(displayCounter)"
+                if blockHandleByUpper[name] == nil { return name }
+            }
+        }
+        let tableStyleDictH: UInt64 = tablePlans.isEmpty ? 0 : alloc()
+        for plan in tablePlans {
+            let m = plan.transform.rawElements
+            guard abs(m[2]) < 1e-9, abs(m[6]) < 1e-9,
+                  abs(m[8]) < 1e-9, abs(m[9]) < 1e-9, m[10] > 0 else {
+                throw NativeDWGError.notImplemented(
+                    "Native DWG write of TABLE with non-planar transform")
+            }
+            let sx = plan.transform.scale.x, sy = plan.transform.scale.y
+            guard abs(sx - sy) < 1e-9 else {
+                throw NativeDWGError.notImplemented(
+                    "Native DWG write of non-uniformly scaled table")
+            }
+            let data = plan.data
+            let textStyleHandle = styleHandleByUpper[
+                (data.textStyleName ?? "Standard").uppercased()]
+                ?? styleHandles["Standard"] ?? 0
+            let defaultAlignment = DWGObjectWriter.tableAlignmentCode(
+                h: data.cellAlignment, v: .middle)
+            let height = data.textHeight > 1e-9 ? data.textHeight : 1.5
+            let hMargin = data.horizontalTextMargin ?? data.cellMargin
+            let vMargin = data.verticalTextMargin ?? data.cellMargin
+            let baseName = data.tableStyleName?.isEmpty == false
+                ? data.tableStyleName! : "Standard"
+            var styleName = baseName
+            var styleKey = TableStyleKey(
+                name: styleName.uppercased(), hMargin: hMargin, vMargin: vMargin,
+                titleAlign: DWGObjectWriter.tableAlignmentCode(h: data.cellAlignment, v: .top),
+                headerAlign: defaultAlignment, dataAlign: defaultAlignment,
+                height: height, textStyle: textStyleHandle)
+            if tableStyleHandleByKey[styleKey] == nil {
+                var n = 1
+                var candidate = baseName
+                while tableStyleDictEntries.contains(where: {
+                    $0.name.caseInsensitiveCompare(candidate) == .orderedSame
+                }) {
+                    n += 1
+                    candidate = "\(baseName) \(n)"
+                }
+                styleName = candidate
+                styleKey.name = styleName.uppercased()
+            }
+            let styleHandle: UInt64
+            if let existing = tableStyleHandleByKey[styleKey] {
+                styleHandle = existing
+            } else {
+                styleHandle = alloc()
+                let mapHandle = alloc()
+                tableStyleHandleByKey[styleKey] = styleHandle
+                cellStyleMapHandleByStyle[styleHandle] = mapHandle
+                tableStyleDictEntries.append((name: styleName, handle: styleHandle))
+                tableStyleParamsByHandle[styleHandle] = styleKey
+            }
+            // Display block with one MTEXT per text cell.
+            let displayName = nextDisplayName()
+            let displayHeaderH = alloc()
+            let displayBeginH = alloc()
+            blockHandleByUpper[displayName.uppercased()] = displayHeaderH
+            var displayWrites: [PrimWrite] = []
+            let layout = DataTableTessellator.layout(data: data, origin: .zero)
+            for r in 0..<data.rows.count {
+                for c in 0..<data.columns.count {
+                    let columnID = data.columns[c].id
+                    guard let cell = data.rows[r].cells.first(where: { $0.columnID == columnID }),
+                          cell.blockContent == nil else { continue }
+                    let text: String
+                    if let cached = cell.cachedDisplayText, !cached.isEmpty {
+                        text = cached
+                    } else if let formula = cell.formulaExpression, !formula.isEmpty {
+                        text = formula
+                    } else {
+                        switch cell.value {
+                        case .string(let v): text = v
+                        case .number(let v): text = String(format: "%g", v)
+                        case .integer(let v): text = String(v)
+                        case .boolean(let v): text = v ? "true" : "false"
+                        case .empty: text = ""
+                        }
+                    }
+                    guard !text.isEmpty else { continue }
+                    guard let rect = DataTableTessellator.cellRect(
+                        data: data, layout: layout,
+                        row: r, column: c, expandMerged: true) else { continue }
+                    var mCommon = DWGEntityWriteCommon(handle: 0)
+                    mCommon.layerHandle = plan.common.layerHandle
+                    let cellStyleH = cell.textStyleName.flatMap {
+                        styleHandleByUpper[$0.uppercased()]
+                    } ?? textStyleHandle
+                    let mtext = DWGMTextData(
+                        insertionPoint: Vector3(
+                            x: rect.minX, y: rect.maxY, z: 0),
+                        xDirection: Vector3(x: 1, y: 0, z: 0),
+                        rectangleWidth: max(0.001, rect.maxX - rect.minX),
+                        height: cell.textHeight ?? height,
+                        attachmentPoint: 1, value: text,
+                        styleHandle: cellStyleH)
+                    displayWrites.append((mCommon, { w, common in
+                        w.writeMText(common: common, mtext: mtext)
+                    }))
+                }
+            }
+            var displayPlan = BlockPlan(
+                name: displayName, headerHandle: displayHeaderH,
+                beginHandle: displayBeginH, endHandle: 0, source: nil)
+            displayPlan.entityHandles = planEntities(
+                &displayWrites, owner: displayHeaderH, mode: 0)
+            displayPlan.endHandle = alloc()
+            blockPlans.append(displayPlan)
+            // Reuse the user-block emission path: display plans take
+            // the else branch keyed by uppercased block name.
+            userBlockWrites[displayName.uppercased()] = displayWrites
+            var common = plan.common
+            common.handle = alloc()
+            common.ownerHandle = ownerHandle(forSheet: plan.sheetIndex)
+            common.entityMode = 0
+            if plan.sheetIndex >= 0 {
+                blockPlans[1 + plan.sheetIndex].entityHandles.append(common.handle)
+            } else {
+                blockPlans[0].entityHandles.append(common.handle)
+            }
+            insertHandlesByBlock[displayName.uppercased(), default: []].append(common.handle)
+            let rotation = -atan2(m[4], m[0])
+            let scale = abs(sx) < 1e-12 ? 1 : sx
+            resolvedTables.append((plan.sheetIndex, ResolvedTable(
+                common: common, data: data,
+                insertPoint: dwgPoint(applyTransform(plan.transform, plan.origin)),
+                rotation: rotation, scale: scale == 1 ? 1 : scale,
+                styleHandle: styleHandle, displayHandle: displayHeaderH,
+                textStyleHandle: textStyleHandle,
+                defaultAlignment: defaultAlignment)))
+        }
         // Inserts live in model/paper lists; allocate after blocks so their
         // handles exist for block-header insert lists. They are written as
         // extra entities appended to model/paper streams below.
-        var insertPlan: [(common: DWGEntityWriteCommon, blockKey: String, point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double, isPaper: Bool, attribs: [(common: DWGEntityWriteCommon, data: DWGAttribData)], seqEndHandle: UInt64)] = []
+        var insertPlan: [(common: DWGEntityWriteCommon, blockKey: String, point: Vector3, sx: Double, sy: Double, sz: Double, rot: Double, sheetIndex: Int, attribs: [(common: DWGEntityWriteCommon, data: DWGAttribData)], seqEndHandle: UInt64)] = []
         for insert in insertWrites {
             var common = insert.common
             common.handle = alloc()
-            common.ownerHandle = insert.isPaper ? paperPlan.headerHandle : modelPlan.headerHandle
+            common.ownerHandle = ownerHandle(forSheet: insert.sheetIndex)
             insertHandlesByBlock[insert.blockKey, default: []].append(common.handle)
             // ATTRIB children are owned by the INSERT (not the block
             // header list): allocate after the insert, then the SEQEND.
@@ -731,9 +1103,9 @@ public enum DWGFileWriter {
             insertPlan.append((
                 common, insert.blockKey, insert.data.point,
                 insert.data.sx, insert.data.sy, insert.data.sz, insert.data.rot,
-                insert.isPaper, plannedAttribs, seqEndHandle))
+                insert.sheetIndex, plannedAttribs, seqEndHandle))
         }
-        var dimensionPlan: [(common: DWGEntityWriteCommon, typeCode: Int16, data: DWGDimensionData, isPaper: Bool)] = []
+        var dimensionPlan: [(common: DWGEntityWriteCommon, typeCode: Int16, data: DWGDimensionData, sheetIndex: Int)] = []
         for dimension in dimensionsToWrite {
             let metadata = dimension.metadata
             let typeCode: Int16
@@ -778,24 +1150,23 @@ public enum DWGFileWriter {
             }
             var common = dimension.common
             common.handle = alloc()
-            common.ownerHandle = dimension.isPaper
-                ? paperPlan.headerHandle : modelPlan.headerHandle
-            dimensionPlan.append((common, typeCode, data, dimension.isPaper))
+            common.ownerHandle = ownerHandle(forSheet: dimension.sheetIndex)
+            dimensionPlan.append((common, typeCode, data, dimension.sheetIndex))
         }
         var leaderPlan: [(common: DWGEntityWriteCommon, data: DWGEntityDecoders.DWGLeaderData,
                           annotation: (common: DWGEntityWriteCommon, mtext: DWGMTextData)?,
                           blockAnnotation: (common: DWGEntityWriteCommon, blockKey: String,
                                             point: Vector3, scale: Double, rotation: Double)?,
-                          isPaper: Bool)] = []
+                          sheetIndex: Int)] = []
         // MULTILEADER routing mirrors DXFWriterBridge: legacy
         // single-branch leaders write as LEADER; everything else
         // writes as MULTILEADER where the format has it (AC1021+).
         let supportsMultiLeader = target.dxfVersionRaw >= "AC1021"
         var multiLeaderPlan: [(common: DWGEntityWriteCommon,
                                data: DWGEntityDecoders.DWGMultiLeaderData,
-                               isPaper: Bool)] = []
+                               sheetIndex: Int)] = []
         func planMultiLeader(
-            _ leader: (common: DWGEntityWriteCommon, data: CADLeaderData, isPaper: Bool)
+            _ leader: (common: DWGEntityWriteCommon, data: CADLeaderData, sheetIndex: Int)
         ) throws {
             let cad = leader.data
             guard supportsMultiLeader else {
@@ -910,9 +1281,8 @@ public enum DWGFileWriter {
             d.extendLeaderToText = style.extendLeaderToText ?? false
             var common = leader.common
             common.handle = alloc()
-            common.ownerHandle = leader.isPaper
-                ? paperPlan.headerHandle : modelPlan.headerHandle
-            multiLeaderPlan.append((common, d, leader.isPaper))
+            common.ownerHandle = ownerHandle(forSheet: leader.sheetIndex)
+            multiLeaderPlan.append((common, d, leader.sheetIndex))
         }
 
         for leader in leadersToWrite {
@@ -947,8 +1317,7 @@ public enum DWGFileWriter {
                 }
                 var aCommon = leader.common
                 aCommon.handle = alloc()
-                aCommon.ownerHandle = leader.isPaper
-                    ? paperPlan.headerHandle : modelPlan.headerHandle
+                aCommon.ownerHandle = ownerHandle(forSheet: leader.sheetIndex)
                 annotationHandle = aCommon.handle
                 insertHandlesByBlock[name.uppercased(), default: []].append(aCommon.handle)
                 let style = cad.styleOverrides
@@ -959,8 +1328,7 @@ public enum DWGFileWriter {
             } else if !cad.text.isEmpty {
                 var aCommon = leader.common
                 aCommon.handle = alloc()
-                aCommon.ownerHandle = leader.isPaper
-                    ? paperPlan.headerHandle : modelPlan.headerHandle
+                aCommon.ownerHandle = ownerHandle(forSheet: leader.sheetIndex)
                 annotationHandle = aCommon.handle
                 let rotation = cad.contentRotation
                 annotation = (aCommon, DWGMTextData(
@@ -977,8 +1345,7 @@ public enum DWGFileWriter {
             }
             var common = leader.common
             common.handle = alloc()
-            common.ownerHandle = leader.isPaper
-                ? paperPlan.headerHandle : modelPlan.headerHandle
+            common.ownerHandle = ownerHandle(forSheet: leader.sheetIndex)
             var data = DWGEntityDecoders.DWGLeaderData()
             data.annotationType = cad.contentType == .block
                 ? 2 : (annotationHandle == 0 ? 3 : 0)
@@ -993,7 +1360,7 @@ public enum DWGFileWriter {
             data.arrowheadOn = cad.styleOverrides?.arrowEnabled ?? true
             data.annotationHandle = annotationHandle
             data.dimstyleHandle = dimStyleEntryH
-            leaderPlan.append((common, data, annotation, blockAnnotation, leader.isPaper))
+            leaderPlan.append((common, data, annotation, blockAnnotation, leader.sheetIndex))
         }
         // Dimensions, leaders (+ annotation MTEXTs) and inserts use the
         // block-owned entity-mode shorthand, which carries no owner handle
@@ -1002,11 +1369,11 @@ public enum DWGFileWriter {
         // space. Register them in emission order or ODA purges them as
         // orphans on rewrite.
         for index in blockPlans.indices where blockPlans[index].isModel || blockPlans[index].isPaper {
-            let isPaper = blockPlans[index].isPaper
-            for dimension in dimensionPlan where dimension.isPaper == isPaper {
+            let planSheetIndex = blockPlans[index].sheetIndex
+            for dimension in dimensionPlan where dimension.sheetIndex == planSheetIndex {
                 blockPlans[index].entityHandles.append(dimension.common.handle)
             }
-            for leader in leaderPlan where leader.isPaper == isPaper {
+            for leader in leaderPlan where leader.sheetIndex == planSheetIndex {
                 if let annotation = leader.annotation {
                     blockPlans[index].entityHandles.append(annotation.common.handle)
                 }
@@ -1015,10 +1382,10 @@ public enum DWGFileWriter {
                 }
                 blockPlans[index].entityHandles.append(leader.common.handle)
             }
-            for ml in multiLeaderPlan where ml.isPaper == isPaper {
+            for ml in multiLeaderPlan where ml.sheetIndex == planSheetIndex {
                 blockPlans[index].entityHandles.append(ml.common.handle)
             }
-            for insert in insertPlan where insert.isPaper == isPaper {
+            for insert in insertPlan where insert.sheetIndex == planSheetIndex {
                 blockPlans[index].entityHandles.append(insert.common.handle)
             }
         }
@@ -1039,11 +1406,12 @@ public enum DWGFileWriter {
         let writer = DWGObjectWriter(tier: target.tier, dxfVersionRaw: target.dxfVersionRaw)
         let layerEntryHandles = sortedLayerNames.map { layerHandles[$0]! }
         let styleEntryHandles = textStylesByName.keys.sorted().map { styleHandles[$0]! }
-        let regularBlockHandles = blockPlans.dropFirst(2).map(\.headerHandle)
+        let regularBlockHandles = blockPlans
+            .dropFirst(1 + paperPlans.count).map(\.headerHandle)
 
         writer.writeBlockControl(
             handle: blockControlH, regular: regularBlockHandles,
-            modelSpace: modelPlan.headerHandle, paperSpace: paperPlan.headerHandle)
+            modelSpace: modelPlan.headerHandle, paperSpace: paperPlans[0].headerHandle)
         writer.writeTableControl(typeCode: DWGObjectType.layerControl, handle: layerControlH, entries: layerEntryHandles)
         writer.writeTableControl(typeCode: DWGObjectType.styleControl, handle: styleControlH, entries: styleEntryHandles)
         do { // linetype control (ByBlock/ByLayer excluded from count)
@@ -1063,7 +1431,9 @@ public enum DWGFileWriter {
         writer.writeTableControl(typeCode: DWGObjectType.viewControl, handle: viewControlH, entries: [])
         writer.writeTableControl(typeCode: DWGObjectType.ucsControl, handle: ucsControlH, entries: [])
         writer.writeTableControl(typeCode: DWGObjectType.vportControl, handle: vportControlH, entries: [vportEntryH])
-        writer.writeTableControl(typeCode: DWGObjectType.appidControl, handle: appidControlH, entries: [acadAppIdH])
+        writer.writeTableControl(
+            typeCode: DWGObjectType.appidControl, handle: appidControlH,
+            entries: [acadAppIdH] + (zephyrVPAppIdH != 0 ? [zephyrVPAppIdH] : []))
         writer.writeDimStyleControl(handle: dimstyleControlH, entries: [dimStyleEntryH])
         if target == .ac1015 {
             writer.writeVPEntHdrControl(handle: vpentControlH, entries: [])
@@ -1093,22 +1463,61 @@ public enum DWGFileWriter {
         for name in linetypeNames {
             writer.writeLineTypeEntry(
                 handle: linetypeHandles[name.uppercased()]!,
-                owner: ltypeControlH, name: name)
+                owner: ltypeControlH, name: name,
+                pattern: firstDoc.linetypePatterns[name.uppercased()]
+                    ?? firstDoc.linetypePatterns[name] ?? [])
         }
         writer.writeAppIdEntry(handle: acadAppIdH, owner: appidControlH, name: "ACAD")
+        if zephyrVPAppIdH != 0 {
+            writer.writeAppIdEntry(
+                handle: zephyrVPAppIdH, owner: appidControlH, name: "ZEPHYR_VP")
+        }
         writer.writeDimStyleEntry(
             handle: dimStyleEntryH, owner: dimstyleControlH,
             name: "Standard", textStyleHandle: styleHandles["Standard"] ?? 0)
         writer.writeVPortEntry(handle: vportEntryH, owner: vportControlH)
+        // TABLESTYLE + CELLSTYLEMAP objects for native tables
+        // (R2010+ modern form, older targets legacy form).
+        let isModernTableTarget = target.tier == .ac24
+        if !tableStyleDictEntries.isEmpty {
+            for entry in tableStyleDictEntries {
+                guard let params = tableStyleParamsByHandle[entry.handle],
+                      let mapHandle = cellStyleMapHandleByStyle[entry.handle]
+                else { continue }
+                if isModernTableTarget {
+                    writer.writeTableStyleModern(
+                        handle: entry.handle, owner: tableStyleDictH, name: entry.name,
+                        verticalMargin: params.vMargin, horizontalMargin: params.hMargin,
+                        titleAlignment: params.titleAlign, titleHeight: params.height,
+                        headerAlignment: params.headerAlign, headerHeight: params.height,
+                        dataAlignment: params.dataAlign, dataHeight: params.height,
+                        textStyleHandle: params.textStyle,
+                        cellStyleMapHandle: 0)
+                } else {
+                    writer.writeTableStyleLegacy(
+                        handle: entry.handle, owner: tableStyleDictH, name: entry.name,
+                        verticalMargin: params.vMargin, horizontalMargin: params.hMargin,
+                        titleSuppressed: false, headerSuppressed: false,
+                        dataAlignment: params.dataAlign, dataHeight: params.height,
+                        titleAlignment: params.titleAlign, titleHeight: params.height,
+                        headerAlignment: params.headerAlign, headerHeight: params.height,
+                        textStyleHandle: params.textStyle)
+                }
+            }
+        }
 
         let blockUUIDByPlanName: [String: UInt64] = Dictionary(
             uniqueKeysWithValues: blockPlans.map { ($0.name.uppercased(), $0.headerHandle) })
         for plan in blockPlans {
+            let layoutHandle: UInt64 = plan.isModel
+                ? modelLayoutH
+                : (plan.isPaper ? sheetLayoutHandles[plan.sheetIndex] : 0)
             writer.writeBlockHeader(
                 handle: plan.headerHandle, owner: blockControlH, name: plan.name,
                 blockEntityHandle: plan.beginHandle, blockEndHandle: plan.endHandle,
                 entityHandles: plan.entityHandles,
                 insertHandles: insertHandlesByBlock[plan.name.uppercased()] ?? [],
+                layoutHandle: layoutHandle,
                 hasAttributes: !(plan.source?.attributeDefinitions.isEmpty ?? true))
             var beginCommon = DWGEntityWriteCommon(handle: plan.beginHandle)
             beginCommon.ownerHandle = plan.headerHandle
@@ -1119,7 +1528,7 @@ public enum DWGFileWriter {
             writer.writeBlockBegin(common: beginCommon, name: plan.name)
             let writes: [(DWGEntityWriteCommon, (DWGObjectWriter, DWGEntityWriteCommon) -> Void)]
             if plan.isModel { writes = modelWrites }
-            else if plan.isPaper { writes = paperWrites }
+            else if plan.isPaper { writes = paperWritesBySheet[plan.sheetIndex] }
             else { writes = userBlockWrites[plan.name.uppercased()] ?? [] }
             // Pre-2004 entity chain: neighbours in the block's full
             // emission order (writes, dimensions, leaders, inserts).
@@ -1138,7 +1547,7 @@ public enum DWGFileWriter {
                 entry.1(writer, entry.0)
             }
             if plan.isModel || plan.isPaper {
-                for dimension in dimensionPlan where dimension.isPaper == plan.isPaper {
+                for dimension in dimensionPlan where dimension.sheetIndex == plan.sheetIndex {
                     setChain(dimension.common.handle)
                     writer.writeDimension(
                         common: dimension.common, typeCode: dimension.typeCode,
@@ -1146,7 +1555,7 @@ public enum DWGFileWriter {
                 }
             }
             if plan.isModel || plan.isPaper {
-                for leader in leaderPlan where leader.isPaper == plan.isPaper {
+                for leader in leaderPlan where leader.sheetIndex == plan.sheetIndex {
                     if let annotation = leader.annotation {
                         setChain(annotation.common.handle)
                         writer.writeMText(common: annotation.common, mtext: annotation.mtext)
@@ -1168,7 +1577,7 @@ public enum DWGFileWriter {
                 }
             }
             if plan.isModel || plan.isPaper {
-                for ml in multiLeaderPlan where ml.isPaper == plan.isPaper {
+                for ml in multiLeaderPlan where ml.sheetIndex == plan.sheetIndex {
                     setChain(ml.common.handle)
                     writer.writeMultiLeader(
                         common: ml.common, leader: ml.data,
@@ -1177,7 +1586,7 @@ public enum DWGFileWriter {
             }
             // Inserts owned by this space.
             if plan.isModel || plan.isPaper {
-                for insert in insertPlan where insert.isPaper == plan.isPaper {
+                for insert in insertPlan where insert.sheetIndex == plan.sheetIndex {
                     guard let blockHandle = blockUUIDByPlanName[insert.blockKey] else { continue }
                     setChain(insert.common.handle)
                     writer.writeInsert(
@@ -1185,6 +1594,65 @@ public enum DWGFileWriter {
                         xScale: insert.sx, yScale: insert.sy, zScale: insert.sz,
                         rotation: insert.rot, blockHandle: blockHandle,
                         attribs: insert.attribs, seqEndHandle: insert.seqEndHandle)
+                }
+            }
+            // VIEWPORT entities of this sheet.
+            if plan.isPaper {
+                for viewport in viewportWritesBySheet[plan.sheetIndex] {
+                    setChain(viewport.common.handle)
+                    writer.writeViewport(
+                        common: viewport.common, center: viewport.center,
+                        width: viewport.width, height: viewport.height,
+                        viewTarget: viewport.viewTarget,
+                        twistAngle: viewport.twistAngle,
+                        viewHeight: viewport.viewHeight,
+                        viewCenter: viewport.viewCenter,
+                        frozenLayerHandles: viewport.frozenLayerHandles,
+                        statusFlags: viewport.statusFlags)
+                }
+            }
+            // ACAD_TABLE entities of this block.
+            for entry in resolvedTables where entry.sheetIndex == plan.sheetIndex {
+                let table = entry.table
+                setChain(table.common.handle)
+                let data = table.data
+                let columnWidths = data.columns.map {
+                    $0.width > 0 ? $0.width : data.defaultColumnWidth
+                }
+                if isModernTableTarget {
+                    try writer.writeTableModern(
+                        common: table.common,
+                        insertPoint: table.insertPoint,
+                        blockHandle: table.displayHandle,
+                        styleHandle: table.styleHandle,
+                        rotation: table.rotation, scale: table.scale,
+                        columns: data.columns, rows: data.rows,
+                        rowHeights: data.rowHeights,
+                        textStyleHandle: table.textStyleHandle,
+                        textStyleHandleByName: styleHandleByUpper,
+                        defaultAlignment: table.defaultAlignment,
+                        defaultHeight: data.textHeight,
+                        breakSettings: data.breakSettings,
+                        blockHandleByName: blockHandleByUpper,
+                        attdefHandleByBlockTag: attdefHandleByBlockTag)
+                } else {
+                    try writer.writeTableLegacy(
+                        common: table.common,
+                        insertPoint: table.insertPoint,
+                        blockHandle: table.displayHandle,
+                        styleHandle: table.styleHandle,
+                        columns: data.columns, rows: data.rows,
+                        rowHeights: data.rowHeights,
+                        columnWidths: columnWidths,
+                        textStyleHandle: table.textStyleHandle,
+                        textStyleHandleByName: styleHandleByUpper,
+                        defaultAlignment: table.defaultAlignment,
+                        defaultHeight: data.textHeight,
+                        horizontalMargin: data.horizontalTextMargin,
+                        verticalMargin: data.verticalTextMargin,
+                        breakSettings: data.breakSettings,
+                        blockHandleByName: blockHandleByUpper,
+                        attdefHandleByBlockTag: attdefHandleByBlockTag)
                 }
             }
             var endCommon = DWGEntityWriteCommon(handle: plan.endHandle)
@@ -1200,28 +1668,66 @@ public enum DWGFileWriter {
         writer.writePlaceholder(handle: placeholderH, owner: plotStyleNameDictH)
         writer.writeDictionary(handle: groupDictH, owner: rootDictH, entries: [])
         writer.writeDictionary(handle: mlineDictH, owner: rootDictH, entries: [])
-        writer.writeDictionary(handle: layoutDictH, owner: rootDictH, entries: [
-            ("Model", modelLayoutH), ("Layout1", layout1H),
-        ])
-        writer.writeDictionary(handle: plotSettingsDictH, owner: rootDictH, entries: [])
+        var layoutDictEntries: [(name: String, handle: UInt64)] = [
+            ("Model", modelLayoutH)
+        ]
+        for (index, sheetView) in sheetViews.enumerated() {
+            layoutDictEntries.append((sheetView.name, sheetLayoutHandles[index]))
+        }
+        if sheetViews.isEmpty {
+            layoutDictEntries.append(("Layout1", sheetLayoutHandles[0]))
+        }
+        writer.writeDictionary(
+            handle: layoutDictH, owner: rootDictH, entries: layoutDictEntries)
+        writer.writeDictionary(
+            handle: plotSettingsDictH, owner: rootDictH,
+            entries: zip(namedSetups, namedSetupHandles).map {
+                (name: $0.name, handle: $1)
+            })
+        for (setup, handle) in zip(namedSetups, namedSetupHandles) {
+            var data = Self.layoutData(fromPlotSettings: setup.settings)
+            data.pageSetupName = setup.name
+            writer.writePlotSettingsObject(
+                handle: handle, owner: plotSettingsDictH,
+                data: data, isModel: setup.isModelType)
+        }
         writer.writeDictionaryWithDefault(
             handle: plotStyleNameDictH, owner: rootDictH,
             entries: [("Normal", placeholderH)], defaultHandle: placeholderH)
+        let modelView = views.first(where: { $0.kind == .model })
         writer.writeLayout(
             handle: modelLayoutH, owner: layoutDictH, name: "Model",
             tabOrder: 0, isModel: true, blockRecordHandle: modelPlan.headerHandle,
-            extentsMin: extMin, extentsMax: extMax)
-        writer.writeLayout(
-            handle: layout1H, owner: layoutDictH, name: "Layout1",
-            tabOrder: 1, isModel: false, blockRecordHandle: paperPlan.headerHandle,
-            extentsMin: extMin, extentsMax: extMax)
-        writer.writeDictionary(handle: rootDictH, owner: 0, entries: [
+            extentsMin: extMin, extentsMax: extMax,
+            settings: modelView.map { Self.layoutData(for: $0.document) })
+        for (index, plan) in paperPlans.enumerated() {
+            let sheetView = index < sheetViews.count ? sheetViews[index] : nil
+            writer.writeLayout(
+                handle: sheetLayoutHandles[index], owner: layoutDictH,
+                name: sheetView?.name ?? "Layout1",
+                tabOrder: Int16(index + 1), isModel: false,
+                blockRecordHandle: plan.headerHandle,
+                extentsMin: extMin, extentsMax: extMax,
+                settings: sheetView.map { Self.layoutData(for: $0.document) },
+                viewportHandles: viewportHandlesBySheet[index],
+                lastViewportHandle: viewportHandlesBySheet[index].first ?? 0)
+        }
+        if tableStyleDictH != 0 {
+            writer.writeDictionary(
+                handle: tableStyleDictH, owner: rootDictH,
+                entries: tableStyleDictEntries.map { ($0.name, $0.handle) })
+        }
+        var rootEntries = [
             ("ACAD_GROUP", groupDictH),
             ("ACAD_LAYOUT", layoutDictH),
             ("ACAD_MLINESTYLE", mlineDictH),
             ("ACAD_PLOTSETTINGS", plotSettingsDictH),
             ("ACAD_PLOTSTYLENAME", plotStyleNameDictH),
-        ])
+        ]
+        if tableStyleDictH != 0 {
+            rootEntries.append(("ACAD_TABLESTYLE", tableStyleDictH))
+        }
+        writer.writeDictionary(handle: rootDictH, owner: 0, entries: rootEntries)
 
         // MARK: Sections + file assembly
         let objectsData = writer.output
@@ -1246,7 +1752,12 @@ public enum DWGFileWriter {
         vars.appidControlHandle = appidControlH
         vars.dimstyleControlHandle = dimstyleControlH
         vars.vpentHdrControlHandle = vpentControlH
-        vars.paperSpaceBlockHandle = paperPlan.headerHandle
+        vars.paperSpaceBlockHandle = paperPlans[0].headerHandle
+        vars.psltscale = firstDoc.paperSpaceLinetypeScale != 0
+        vars.linetypeScale = firstDoc.globalLineTypeScale
+        vars.pstyleMode = firstDoc.pstyleMode != 0
+        vars.insertionUnits = Int16(firstDoc.unit.dxfINSUNITS)
+        vars.tilemodeModel = tileMode != 0
         vars.modelSpaceBlockHandle = modelPlan.headerHandle
         vars.byLayerLinetypeHandle = linetypeHandles["BYLAYER"] ?? 0
         vars.byBlockLinetypeHandle = linetypeHandles["BYBLOCK"] ?? 0
@@ -1671,6 +2182,93 @@ public enum DWGFileWriter {
         meta.append(contentsOf: magic[236..<256])
         out.replaceSubrange(0..<meta.count, with: meta)
         return out
+    }
+
+    /// Paper size in DWG layout units (plot-paper units of the
+    /// sheet's plot settings; inches when units == 0).
+    static func paperSizeDWGUnits(for document: CADDocument) -> (width: Double, height: Double) {
+        if let settings = document.plotSettings {
+            return (toDWGUnits(settings.paperWidthMM, units: settings.plotPaperUnits),
+                    toDWGUnits(settings.paperHeightMM, units: settings.plotPaperUnits))
+        }
+        if let layout = document.layoutSettings {
+            return (toDWGUnits(layout.paperWidthMM, units: layout.plotPaperUnits),
+                    toDWGUnits(layout.paperHeightMM, units: layout.plotPaperUnits))
+        }
+        return (420, 297)
+    }
+
+    private static func toDWGUnits(_ mm: Double, units: Int) -> Double {
+        units == 0 ? mm / 25.4 : mm
+    }
+
+    /// CADPlotSettings as raw DWG plot-settings data (inverse of
+    /// DWGDocumentBuilder.layoutEntry + CADPlotSettings(layout:)).
+    static func layoutData(fromPlotSettings s: CADPlotSettings) -> DWGLayoutData {
+        var data = DWGLayoutData()
+        do {
+            let units = s.plotPaperUnits
+            data.pageSetupName = s.pageSetupName
+            data.plotConfigName = s.plotConfigName
+            data.canonicalMediaName = s.canonicalMediaName
+            data.plotViewName = s.plotViewName
+            data.styleSheet = s.styleSheet
+            data.marginL = toDWGUnits(s.marginLM, units: units)
+            data.marginB = toDWGUnits(s.marginBM, units: units)
+            data.marginR = toDWGUnits(s.marginRM, units: units)
+            data.marginT = toDWGUnits(s.marginTM, units: units)
+            data.paperWidth = toDWGUnits(s.paperWidthMM, units: units)
+            data.paperHeight = toDWGUnits(s.paperHeightMM, units: units)
+            data.plotOriginX = toDWGUnits(s.plotOriginXMM, units: units)
+            data.plotOriginY = toDWGUnits(s.plotOriginYMM, units: units)
+            data.plotPaperUnits = Int16(clamping: units)
+            data.plotRotation = Int16(clamping: s.plotRotation)
+            data.plotType = Int16(clamping: s.plotType)
+            data.windowMinX = s.plotWindowMinX
+            data.windowMinY = s.plotWindowMinY
+            data.windowMaxX = s.plotWindowMaxX
+            data.windowMaxY = s.plotWindowMaxY
+            data.customScaleNumerator = s.customScaleNumerator
+            data.customScaleDenominator = s.customScaleDenominator
+            data.standardScaleType = Int16(clamping: s.standardScaleType)
+            data.standardScaleFactor = s.standardScaleFactor
+            data.paperImageOriginX = s.paperImageOriginX
+            data.paperImageOriginY = s.paperImageOriginY
+            data.shadePlotMode = Int16(clamping: s.shadePlotMode)
+            data.shadePlotResolution = Int16(clamping: s.shadePlotResolution)
+            data.shadePlotCustomDPI = Int16(clamping: s.shadePlotCustomDPI)
+            data.plotFlags = Int16(clamping: s.plotFlags)
+            data.layoutFlags = Int16(clamping: s.layoutFlags)
+        }
+        data.minimumLimits = Vector3(x: 0, y: 0, z: 0)
+        data.maximumLimits = Vector3(x: 12, y: 9, z: 0)
+        return data
+    }
+
+    /// View document's plot/layout settings as raw DWG layout data.
+    static func layoutData(for document: CADDocument) -> DWGLayoutData {
+        if let s = document.plotSettings {
+            return layoutData(fromPlotSettings: s)
+        }
+        var data = DWGLayoutData()
+        if let layout = document.layoutSettings {
+            let units = layout.plotPaperUnits
+            data.marginL = toDWGUnits(layout.marginLM, units: units)
+            data.marginB = toDWGUnits(layout.marginBM, units: units)
+            data.marginR = toDWGUnits(layout.marginRM, units: units)
+            data.marginT = toDWGUnits(layout.marginTM, units: units)
+            data.paperWidth = toDWGUnits(layout.paperWidthMM, units: units)
+            data.paperHeight = toDWGUnits(layout.paperHeightMM, units: units)
+            data.canonicalMediaName = layout.paperName ?? ""
+            data.plotPaperUnits = Int16(clamping: units)
+            data.plotRotation = Int16(clamping: layout.plotRotation)
+        } else {
+            data.paperWidth = 297
+            data.paperHeight = 210
+        }
+        data.minimumLimits = Vector3(x: 0, y: 0, z: 0)
+        data.maximumLimits = Vector3(x: 12, y: 9, z: 0)
+        return data
     }
 
     private static func lineWeightIndex(_ mm: Double) -> UInt8 {

@@ -10,7 +10,11 @@ Monthly digest condensed from the git history. Instead of per-release notes, all
 ### New Commands
 - **CHECKUPDATE / -CHECKUPDATE** - manual update check (`CHECKFORUPDATES`, `UPDATECHECK` aliases); `-CHECKUPDATE` reports to the command line only. Also in the ribbon menu next to Install DWG Converter.
 
+### Improvements
+- **UNGROUP completion** - `UNGROUP` now follows AutoCAD exactly: pick a group member to dissolve its group (through PICKSTYLE/selectable group selection, so unselectable groups and `PICKSTYLE=0` dissolves go through `Name`), `Accept`/`Next` cycling with the outermost group highlighted first when an object belongs to several groups, `ALL` with confirmation, and `Name` with `?` listing. Dissolving removes only the group definition — member geometry is untouched — and multiple groups dissolve in a single undo step. `UNGROUP` is also registered for command autocomplete.
+
 ### DXF & File Formats
+- **Native DWG header variables and table writing** - direct DWG import now reads the header-variables section (paper-space linetype scale, model/paper-space display, global linetype scale, insertion base, drawing extents, insertion units) instead of skipping it, and DWG save now encodes `ACAD_TABLE` entities with their `TABLESTYLE` and `CELLSTYLEMAP` objects (verified against ODA-generated AC1027/AC1018 records), so formatted tables survive a DWG round-trip instead of dropping on save.
 - **Native DWG lineweights and polyline widths** - direct DWG import now preserves `LWPOLYLINE` constant widths, 2D polyline default start/end widths, and per-entity lineweight overrides, and defaults older R13/R14 drawings without a stored lineweight to `ByLayer` instead of `0.00 mm`.
 - **Native DWG hatch loop flags and island styles** - direct DWG import now reads each hatch's island-detection style and boundary loop flags (including textbox exclusion loops), matching DXF import behavior.
 - **Native DWG tables** - direct DWG import now decodes `ACAD_TABLE`, `TABLESTYLE`, and `CELLSTYLEMAP` records (including cell content formats, overrides, and legacy row styles), so tables with formatting survive a round-trip instead of being skipped.

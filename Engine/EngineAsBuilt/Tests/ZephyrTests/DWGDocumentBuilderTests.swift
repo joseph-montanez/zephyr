@@ -198,7 +198,13 @@ final class DWGDocumentBuilderTests: XCTestCase {
             }
         }
         for view in result.views {
-            for entity in view.entities { count(entity.localGeometry ?? []) }
+            for entity in view.entities {
+                // Sheet views carry projected copies of model
+                // entities (viewport + synthetic fit projection);
+                // oracle totals count source entities once.
+                if entity.xdata["dxf.viewport.projected"] == .bool(true) { continue }
+                count(entity.localGeometry ?? [])
+            }
         }
         for block in result.blocks { count(block.geometry) }
         XCTAssertEqual(lines, 1788, "report: \(report)")

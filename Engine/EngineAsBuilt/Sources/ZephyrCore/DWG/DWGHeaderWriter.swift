@@ -38,6 +38,12 @@ public struct DWGHeaderWriteVars: Sendable {
     public var extentsMax: Vector3 = Vector3(x: -1e20, y: -1e20, z: -1e20)
     public var insertionUnits: Int16 = 0
     public var linetypeScale: Double = 1.0
+    /// $PSLTSCALE.
+    public var psltscale: Bool = true
+    /// $PSTYLEMODE (true = color-dependent): flags-long bit 0x2000.
+    public var pstyleMode: Bool = true
+    /// $TILEMODE (true = show model space).
+    public var tilemodeModel: Bool = true
 
     public init() {}
 }
@@ -138,7 +144,7 @@ public enum DWGHeaderWriter {
         w.writeBit(true)  // REGENMODE
         w.writeBit(true)  // FILLMODE
         w.writeBit(false) // QTEXTMODE
-        w.writeBit(true)  // PSLTSCALE
+        w.writeBit(h.psltscale) // PSLTSCALE
         w.writeBit(false) // LIMCHECK
         if r2004 { w.writeBit(false) } // undocumented
         w.writeBit(true)  // USRTIMER
@@ -147,7 +153,7 @@ public enum DWGHeaderWriter {
         w.writeBit(false) // SPLFRAME
         w.writeBit(false) // MIRRTEXT
         w.writeBit(true)  // WORLDVIEW
-        w.writeBit(true)  // show model space
+        w.writeBit(h.tilemodeModel) // TILEMODE (show model space)
         w.writeBit(false) // paper limit check
         w.writeBit(true)  // VISRETAIN
         w.writeBit(true)  // DISPSILH
@@ -282,7 +288,8 @@ public enum DWGHeaderWriter {
                 hp(0) // R2013+ unknown
             }
         }
-        w.writeBitLong(10783) // flags: lw ByLayer(31) | 0x200 | 0x800 | 0x2000
+        // flags: lw ByLayer(31) | 0x200 | 0x800 | PSTYLEMODE(0x2000)
+        w.writeBitLong(Int32(10783 & ~0x2000 | (h.pstyleMode ? 0x2000 : 0)))
         w.writeBitShort(h.insertionUnits)
         w.writeBitShort(0) // CEPSNTYPE
         w.writeVariableText(""); w.writeVariableText("")

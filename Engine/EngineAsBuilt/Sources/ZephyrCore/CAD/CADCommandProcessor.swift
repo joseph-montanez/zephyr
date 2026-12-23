@@ -457,6 +457,7 @@ public struct CommandDescriptor: Sendable {
         CommandDescriptor(canonicalName: "CHSPACE",    aliases: [],                 category: .modify,  syntax: "", description: "Move selected entities between paper and model space"),
         CommandDescriptor(canonicalName: "PROPERTIES", aliases: ["PROPS", "PR", "CH", "MO"], category: .view, syntax: "", description: "Show/hide the properties panel"),
         CommandDescriptor(canonicalName: "GROUP",      aliases: ["G"],             category: .modify,  syntax: "", description: "Create a lightweight named or unnamed object group"),
+        CommandDescriptor(canonicalName: "UNGROUP",    aliases: [],                category: .modify,  syntax: "[Name|All]", description: "Disassociate objects from a group"),
         CommandDescriptor(canonicalName: "NAV",        aliases: ["RADIALNAV"],     category: .view,    syntax: "", description: "Show/hide the radial navigation tool"),
         CommandDescriptor(canonicalName: "PAN",        aliases: ["P"],             category: .view,    syntax: "", description: "Pan the view by clicking and dragging"),
         CommandDescriptor(canonicalName: "-PAN",       aliases: [],                category: .view,    syntax: "", description: "Pan the view by specifying a displacement vector"),
@@ -1260,6 +1261,14 @@ public final class CADCommandProcessor {
         // awaiting an option/name, every line (including bare Enter)
         // is consumed as the prompt response.
         if activeFeatureCommand is LayoutCommand, let eng = engine {
+            _ = submitTextToActiveFeatureCommand(text, engine: eng)
+            return
+        }
+        // GROUP/UNGROUP prompts stay modal for the same reason: their
+        // keywords (ALL, N/Next, group names) must reach the active
+        // command, not the global switch below — "N" there would open
+        // a new drawing mid-command.
+        if activeFeatureCommand is GroupCommand, let eng = engine {
             _ = submitTextToActiveFeatureCommand(text, engine: eng)
             return
         }

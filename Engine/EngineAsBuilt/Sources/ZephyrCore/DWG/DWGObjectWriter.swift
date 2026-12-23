@@ -23,6 +23,9 @@ public struct DWGEntityWriteCommon: Sendable {
     public var linetypeScale: Double = 1.0
     public var linetypeHandle: UInt64 = 0
     public var lineWeightIndex: UInt8 = 0
+    /// Extended entity data (APPID handle + string items) written
+    /// in the common-data preamble; nil for most entities.
+    public var extendedData: DWGExtendedData? = nil
 
     public init(handle: UInt64) { self.handle = handle }
 }
@@ -50,9 +53,9 @@ public final class DWGObjectWriter: @unchecked Sendable {
 
     private var r2000Plus: Bool { writer.isAtLeast("AC1015") }
     private var r2004Plus: Bool { writer.isAtLeast("AC1018") }
-    private var r2007Plus: Bool { writer.isAtLeast("AC1021") }
+    var r2007Plus: Bool { writer.isAtLeast("AC1021") }
     private var r2010Plus: Bool { writer.isAtLeast("AC1024") }
-    private var r2013Plus: Bool { writer.isAtLeast("AC1027") }
+    var r2013Plus: Bool { writer.isAtLeast("AC1027") }
     private var r13_14Only: Bool { tier == .ac12 }
 
     // MARK: - Framing
@@ -96,17 +99,54 @@ public final class DWGObjectWriter: @unchecked Sendable {
 
     // MARK: - Common data
 
-    public func writeCommonData(typeCode: Int16, handle: UInt64) {
+    public func writeCommonData(
+        typeCode: Int16, handle: UInt64, extendedData: DWGExtendedData? = nil
+    ) {
         writer.writeObjectType(typeCode)
         if r2000Plus && !r2010Plus {
             writer.savePositionForSize()
         }
         writer.main.writeHandleUndefined(handle)
-        writer.writeBitShort(0) // no extended data
+        if let extendedData, !extendedData.strings.isEmpty {
+            let payload = Self.encodeExtendedStrings(
+                extendedData.strings, r2007Plus: r2007Plus)
+            writer.writeBitShort(Int16(payload.count))
+            writer.main.writeHandleUndefined(extendedData.appHandle)
+            writer.writeBytes(payload)
+        }
+        writer.writeBitShort(0) // extended-data terminator
+    }
+
+    /// Encode code-0 (string) EED items, mirroring
+    /// DWGObjectReader.decodeExtendedStrings (layout verified
+    /// against ODA-generated records). Pre-R2007 payloads are
+    /// single-byte under codepage 30 (ANSI_1252); Zephyr's EED
+    /// strings are ASCII by construction.
+    static func encodeExtendedStrings(_ strings: [String], r2007Plus: Bool) -> [UInt8] {
+        var out: [UInt8] = []
+        for string in strings {
+            out.append(0)
+            if r2007Plus {
+                let units = Array(string.utf16)
+                out.append(UInt8(units.count & 0xFF))
+                out.append(UInt8((units.count >> 8) & 0xFF))
+                for unit in units {
+                    out.append(UInt8(unit & 0xFF))
+                    out.append(UInt8((unit >> 8) & 0xFF))
+                }
+            } else {
+                let bytes = Array(string.utf8)
+                out.append(UInt8(bytes.count & 0xFF))
+                out.append(UInt8((bytes.count >> 8) & 0xFF))
+                out.append(30) // ANSI_1252 codepage
+                out.append(contentsOf: bytes)
+            }
+        }
+        return out
     }
 
     public func writeCommonEntityData(typeCode: Int16, common c: DWGEntityWriteCommon) {
-        writeCommonData(typeCode: typeCode, handle: c.handle)
+        writeCommonData(typeCode: typeCode, handle: c.handle, extendedData: c.extendedData)
         writer.writeBit(false) // has graphic data
         if r13_14Only { writer.savePositionForSize() }
         writer.main.write2Bits(c.entityMode)
@@ -287,14 +327,35 @@ public final class DWGObjectWriter: @unchecked Sendable {
         registerObject(handle: handle)
     }
 
-    public func writeLineTypeEntry(handle: UInt64, owner: UInt64, name: String) {
+    public func writeLineTypeEntry(
+        handle: UInt64, owner: UInt64, name: String, pattern: [Double] = []
+    ) {
         writeCommonNonEntityData(typeCode: DWGObjectType.ltype, handle: handle, ownerHandle: owner)
         writer.writeVariableText(name)
         writeXrefDependantBit()
-        writer.writeVariableText("")
-        writer.writeBitDouble(0) // pattern length
+        writer.writeVariableText("") // description
+        // Segment layout mirrors DWGTableDecoders.readLineType
+        // (verified bit-exactly against ODA-generated records):
+        // BD length, BS complex code, 2RD offset, BD scale,
+        // BD rotation, BS shape number.
+        let dashes = Array(pattern.prefix(255))
+        writer.writeBitDouble(dashes.reduce(0) { $0 + abs($1) }) // pattern length
         writer.writeByte(0x41) // 'A' alignment
-        writer.writeByte(0) // num dashes
+        writer.writeByte(UInt8(dashes.count)) // num dashes
+        for dash in dashes {
+            writer.writeBitDouble(dash)
+            writer.writeBitShort(0) // simple segment
+            writer.writeRawDouble(0) // offset x
+            writer.writeRawDouble(0) // offset y
+            writer.writeBitDouble(1) // scale
+            writer.writeBitDouble(0) // rotation
+            writer.writeBitShort(0) // shape number
+            // One (text/shape) style handle per segment — ODA
+            // records carry dashes+2 post-common handles total
+            // (verified by handle-stream census) and ODA rejects
+            // records missing them.
+            writer.writeHandle(refType: .hardPointer, handle: 0)
+        }
         if !r2007Plus {
             for _ in 0..<256 { writer.writeByte(0) }
         }
@@ -367,9 +428,83 @@ public final class DWGObjectWriter: @unchecked Sendable {
 
     // MARK: - Entities
 
-    private func entityPreamble(_ typeCode: Int16, _ c: DWGEntityWriteCommon) {
+    func entityPreamble(_ typeCode: Int16, _ c: DWGEntityWriteCommon) {
         writeCommonEntityData(typeCode: typeCode, common: c)
     }
+
+    /// VIEWPORT entity (type 34). Field order mirrors
+    /// DWGTableDecoders.readViewport (verified against ODA-generated
+    /// AC1027/AC1018 records); coordinates are DXF/DWG space.
+    public func writeViewport(
+        common c: DWGEntityWriteCommon,
+        center: Vector3, width: Double, height: Double,
+        viewTarget: Vector3, viewDirection: Vector3 = Vector3(x: 0, y: 0, z: 1),
+        twistAngle: Double, viewHeight: Double,
+        viewCenter: DWGPoint2, frozenLayerHandles: [UInt64],
+        statusFlags: Int32
+    ) {
+        entityPreamble(DWGObjectType.viewport, c)
+        writer.write3BitDouble(center) // 10,20,30
+        writer.writeBitDouble(width) // 40
+        writer.writeBitDouble(height) // 41
+        writer.write3BitDouble(viewTarget) // 17,27,37
+        writer.write3BitDouble(viewDirection) // 16,26,36
+        writer.writeBitDouble(twistAngle) // 51 (radians)
+        writer.writeBitDouble(viewHeight) // 45
+        writer.writeBitDouble(50) // lens length (42)
+        writer.writeBitDouble(0) // front clip (43)
+        writer.writeBitDouble(0) // back clip (44)
+        writer.writeBitDouble(0) // snap angle (50)
+        writer.write2RawDouble(viewCenter) // 12,22
+        writer.write2RawDouble(DWGPoint2(0, 0)) // snap base (13,23)
+        writer.write2RawDouble(DWGPoint2(0.5, 0.5)) // snap spacing (14,24)
+        writer.write2RawDouble(DWGPoint2(0, 0)) // grid spacing (15,25)
+        writer.writeBitShort(100) // circle sides (72)
+        if r2007Plus { writer.writeBitLong(5) } // unknown (61), R2007+
+        writer.writeBitLong(Int32(frozenLayerHandles.count))
+        for handle in frozenLayerHandles {
+            writer.writeHandle(refType: .hardPointer, handle: handle)
+        }
+        writer.writeBitLong(statusFlags) // 90
+        // Tail: style sheet, render mode, UCS and (R2007+)
+        // lighting/visual defaults. The field layout after the
+        // flags was verified bit-exactly against ODA-generated
+        // AC1027/AC1018 records: TV, RC render mode, two flag
+        // bits, UCS origin/X/Y (3BD each), BD elevation, BS
+        // ortho type, BS shade plot mode. The remaining R2007+
+        // lighting bits are emitted as the exact 57-bit default
+        // pattern ODA writes (Zephyr does not model non-default
+        // viewport UCS/lighting), followed by the tail handle
+        // slots (UCS/background/visual-style/clip placeholders).
+        writer.writeVariableText("") // style sheet (1)
+        writer.writeByte(0) // render mode (281)
+        writer.writeBit(false) // grid/UCS flag bits (71/74 area)
+        writer.writeBit(true)
+        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // UCS origin (110)
+        writer.write3BitDouble(Vector3(x: 1, y: 0, z: 0)) // UCS X (111)
+        writer.write3BitDouble(Vector3(x: 0, y: 1, z: 0)) // UCS Y (112)
+        writer.writeBitDouble(0) // UCS elevation (146)
+        writer.writeBitShort(0) // UCS ortho type (79)
+        writer.writeBitShort(0) // shade plot mode (170)
+        if r2007Plus {
+            for bit in Self.viewportTailR2007Bits { writer.writeBit(bit) }
+            for _ in 0..<8 {
+                writer.writeHandle(refType: .hardPointer, handle: 0)
+            }
+        } else {
+            for _ in 0..<4 {
+                writer.writeHandle(refType: .hardPointer, handle: 0)
+            }
+        }
+        registerObject(handle: c.handle)
+    }
+
+    /// Post-shade-plot tail bits (lighting/ambient defaults) of a
+    /// R2007+ VIEWPORT record, copied bit-exactly from
+    /// ODA-generated AC1027 records (all viewports share it).
+    private static let viewportTailR2007Bits: [Bool] =
+        "100000001101010000000000000000000000000001100000000000000"
+            .map { $0 == "1" }
 
     public func writePoint(common c: DWGEntityWriteCommon, location: Vector3) {
         entityPreamble(DWGObjectType.point, c)
@@ -1256,49 +1391,87 @@ public final class DWGObjectWriter: @unchecked Sendable {
         registerObject(handle: handle)
     }
 
-    /// LAYOUT object (class 502 pre-R2004) with default plot settings.
+    /// AcDbPlotSettings data (shared by LAYOUT and standalone
+    /// PLOTSETTINGS), mirroring DWGTableDecoders.readPlotSettingsPrefix.
+    public func writePlotSettingsData(_ d: DWGLayoutData, isModel: Bool) {
+        writer.writeVariableText(d.pageSetupName) // 1
+        writer.writeVariableText(d.plotConfigName) // 2 printer
+        var flags = d.plotFlags
+        if isModel { flags |= 0x400 } // model-type bit (DXF 70 bit 1024)
+        writer.writeBitShort(flags) // 70
+        writer.writeBitDouble(d.marginL) // 40
+        writer.writeBitDouble(d.marginB) // 41
+        writer.writeBitDouble(d.marginR) // 42
+        writer.writeBitDouble(d.marginT) // 43
+        writer.writeBitDouble(d.paperWidth) // 44
+        writer.writeBitDouble(d.paperHeight) // 45
+        writer.writeVariableText(d.canonicalMediaName) // 4 paper size
+        writer.writeBitDouble(d.plotOriginX) // 46
+        writer.writeBitDouble(d.plotOriginY) // 47
+        writer.writeBitShort(d.plotPaperUnits) // 72
+        writer.writeBitShort(d.plotRotation) // 73
+        writer.writeBitShort(d.plotType) // 74
+        writer.writeBitDouble(d.windowMinX) // 48
+        writer.writeBitDouble(d.windowMinY) // 49
+        writer.writeBitDouble(d.windowMaxX) // 140
+        writer.writeBitDouble(d.windowMaxY) // 141
+        if tier == .ac12 || tier == .ac15 {
+            writer.writeVariableText(d.plotViewName) // 6 (R13-R2000 only)
+        }
+        writer.writeBitDouble(d.customScaleNumerator) // 142
+        writer.writeBitDouble(d.customScaleDenominator) // 143
+        writer.writeVariableText(d.styleSheet) // 7
+        writer.writeBitShort(d.standardScaleType) // 75
+        writer.writeBitDouble(d.standardScaleFactor) // 147
+        writer.writeBitDouble(d.paperImageOriginX) // 148
+        writer.writeBitDouble(d.paperImageOriginY) // 149
+        if r2004Plus {
+            writer.writeBitShort(d.shadePlotMode) // 76
+            writer.writeBitShort(d.shadePlotResolution) // 77
+            writer.writeBitShort(d.shadePlotCustomDPI) // 78
+            writer.writeHandle(refType: .hardPointer, handle: 0) // plot view
+        }
+        if r2007Plus {
+            writer.writeHandle(refType: .hardPointer, handle: 0) // visual style
+        }
+    }
+
+    /// Standalone PLOTSETTINGS object (named page setup, class 504).
+    public func writePlotSettingsObject(
+        handle: UInt64, owner: UInt64, data: DWGLayoutData, isModel: Bool
+    ) {
+        writeCommonNonEntityData(typeCode: 504, handle: handle, ownerHandle: owner)
+        writePlotSettingsData(data, isModel: isModel)
+        registerObject(handle: handle)
+    }
+
+    /// LAYOUT object (class 502 pre-R2004) with plot settings and
+    /// an optional viewport handle list (R2004+).
     public func writeLayout(
         handle: UInt64, owner: UInt64, name: String, tabOrder: Int16,
         isModel: Bool, blockRecordHandle: UInt64,
-        extentsMin: Vector3, extentsMax: Vector3
+        extentsMin: Vector3, extentsMax: Vector3,
+        settings: DWGLayoutData? = nil,
+        viewportHandles: [UInt64] = [], lastViewportHandle: UInt64 = 0
     ) {
         // Pre-R2004 uses the DXF class number (502); R2004+ the fixed code 82.
         writeCommonNonEntityData(
             typeCode: r2004Plus ? 82 : 502, handle: handle, ownerHandle: owner)
-        // PlotSettings preamble
-        writer.writeVariableText("") // page setup name
-        writer.writeVariableText("") // printer
-        writer.writeBitShort(isModel ? 0x400 : 0) // plot flags (model type bit)
-        for _ in 0..<4 { writer.writeBitDouble(0) } // margins
-        writer.writeBitDouble(297) // paper width
-        writer.writeBitDouble(210) // paper height
-        writer.writeVariableText("") // paper size
-        writer.writeBitDouble(0); writer.writeBitDouble(0) // origin
-        writer.writeBitShort(0); writer.writeBitShort(0); writer.writeBitShort(0)
-        for _ in 0..<4 { writer.writeBitDouble(0) } // window
-        if tier == .ac12 || tier == .ac15 {
-            writer.writeVariableText("") // plot view name (R13-R2000 only)
+        var data = settings ?? DWGLayoutData()
+        if settings == nil {
+            data.paperWidth = 297
+            data.paperHeight = 210
         }
-        writer.writeBitDouble(1) // scale numerator
-        writer.writeBitDouble(1) // scale denominator
-        writer.writeVariableText("") // style sheet
-        writer.writeBitShort(0) // scale type
-        writer.writeBitDouble(1) // scale factor
-        writer.writeBitDouble(0); writer.writeBitDouble(0) // image origin
-        if r2004Plus {
-            writer.writeBitShort(0) // shade plot mode
-            writer.writeBitShort(0) // shade plot resolution
-            writer.writeBitShort(0) // shade plot DPI
-            writer.writeHandle(refType: .hardPointer, handle: 0) // plot view
-            writer.writeHandle(refType: .hardPointer, handle: 0) // visual style (R2007+)
-        }
+        writePlotSettingsData(data, isModel: isModel)
         // Layout data
         writer.writeVariableText(name)
         writer.writeBitShort(tabOrder)
-        writer.writeBitShort(0) // flags
-        writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // insertion base
-        writer.writeRawDouble(0); writer.writeRawDouble(0) // min limits
-        writer.writeRawDouble(0); writer.writeRawDouble(0) // max limits
+        writer.writeBitShort(data.layoutFlags) // flags
+        writer.write3BitDouble(data.insertionBase) // insertion base
+        writer.writeRawDouble(data.minimumLimits.x)
+        writer.writeRawDouble(data.minimumLimits.y)
+        writer.writeRawDouble(data.maximumLimits.x)
+        writer.writeRawDouble(data.maximumLimits.y)
         writer.write3BitDouble(Vector3(x: 0, y: 0, z: 0)) // ucs origin
         writer.write3BitDouble(Vector3(x: 1, y: 0, z: 0))
         writer.write3BitDouble(Vector3(x: 0, y: 1, z: 0))
@@ -1307,12 +1480,17 @@ public final class DWGObjectWriter: @unchecked Sendable {
         writer.write3BitDouble(extentsMin)
         writer.write3BitDouble(extentsMax)
         if r2004Plus {
-            writer.writeBitLong(0) // viewport count
+            writer.writeBitLong(Int32(viewportHandles.count))
         }
         writer.writeHandle(refType: .softPointer, handle: blockRecordHandle)
-        writer.writeHandle(refType: .softPointer, handle: 0) // last viewport
+        writer.writeHandle(refType: .softPointer, handle: lastViewportHandle)
         writer.writeHandle(refType: .hardPointer, handle: 0) // base UCS
         writer.writeHandle(refType: .hardPointer, handle: 0) // named UCS
+        if r2004Plus {
+            for viewport in viewportHandles {
+                writer.writeHandle(refType: .hardPointer, handle: viewport)
+            }
+        }
         registerObject(handle: handle)
     }
 

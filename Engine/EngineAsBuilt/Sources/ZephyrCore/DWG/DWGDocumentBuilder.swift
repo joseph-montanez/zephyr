@@ -180,6 +180,27 @@ public enum DWGDocumentBuilder {
                 uniquingKeysWith: { first, _ in first })
         }()
 
+        // Header variables (AcDb:Header): LTSCALE/PSLTSCALE/
+        // INSUNITS/INSBASE/extents drive DXFImportResult fields and
+        // entity linetype-scale stamping. Absent or unparsable
+        // sections fall back to AutoCAD defaults.
+        let headerVars: DWGHeaderVars = {
+            guard let headerData = try? DWGSectionReader.extract(
+                bytes: bytes, info: info, name: "AcDb:Header").data,
+                let vars = DWGHeaderReader.read(
+                    sectionData: headerData, tier: info.tier,
+                    dxfVersionRaw: info.versionString,
+                    maintenanceVersion: info.maintenanceVersion)
+            else {
+                var defaults = DWGHeaderVars()
+                defaults.flags = 0x2000 // $PSTYLEMODE default 1 (CTB)
+                return defaults
+            }
+            return vars
+        }()
+        let globalLTScale = headerVars.linetypeScale > 0
+            ? headerVars.linetypeScale : 1.0
+
         var report = DWGBuildReport()
         var layerDataByHandle: [UInt64: DWGLayerData] = [:]
         var layerOrder: [UInt64] = []
@@ -187,6 +208,8 @@ public enum DWGDocumentBuilder {
         var blockHeaders: [(handle: UInt64, data: DWGBlockHeaderData)] = []
         var textStyles: [String: CADTextStyle] = [:]
         var styleNameByHandle: [UInt64: String] = [:]
+        var linetypePatterns: [String: [Double]] = [:]
+        var ltypeNameByHandle: [UInt64: String] = [:]
         var decoded: [DWGDecodedEntity] = []
         var vertices2DByOwner: [UInt64: [CADPolylineVertex]] = [:]
         var vertices3DByOwner: [UInt64: [Vector3]] = [:]
@@ -201,6 +224,17 @@ public enum DWGDocumentBuilder {
         var tableStylesByHandle: [UInt64: (common: DWGNonEntityCommon, data: DWGTableStyleData)] = [:]
         var cellStyleMapsByHandle: [UInt64: [DWGNamedTableCellStyle]] = [:]
         var layouts: [DWGLayoutData] = []
+        var plotSettingsObjects: [DWGLayoutData] = []
+        // VIEWPORT entities (type 34) decoded into the DXF-side
+        // field carrier so sheet assembly reuses DXFImporter's
+        // normalization/projection helpers verbatim. Keyed by
+        // owning paper block and by DWG handle (for LAYOUT
+        // viewport-list association).
+        var sheetViewportEntitiesByBlock: [UInt64: [DXFViewportEntity]] = [:]
+        var sheetViewportEntitiesByHandle: [UInt64: DXFViewportEntity] = [:]
+        var sheetViewportLayerHandleByHandle: [UInt64: UInt64] = [:]
+        var sheetViewportXDataByHandle: [UInt64: [DWGExtendedData]] = [:]
+        var appNameByHandle: [UInt64: String] = [:]
         var activeVPort: DWGVPortData?
         var dictionariesByHandle: [UInt64: [(name: String, handle: UInt64)]] = [:]
         var xrecordTextByHandle: [UInt64: String] = [:]
@@ -215,6 +249,7 @@ public enum DWGDocumentBuilder {
         var dimensions: [(common: DWGEntityCommon, typeCode: Int16, data: DWGDimensionData)] = []
         var leaders: [(common: DWGEntityCommon, data: DWGEntityDecoders.DWGLeaderData)] = []
         var dimStyleNameByHandle: [UInt64: String] = [:]
+        var dimStyleEntries: [DXFDimstyleEntry] = []
 
         for (handle, offset) in reader.handlesByOffset() {
             let record: (typeCode: Int16, reader: DWGMergedReader)
@@ -266,6 +301,47 @@ public enum DWGDocumentBuilder {
                     obliqueAngle: style.obliqueAngle * 180.0 / .pi
                 ).normalized
                 styleNameByHandle[handle] = style.name
+            case DWGObjectType.ltype:
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                let ltype = DWGTableDecoders.readLineType(
+                    merged, r2007Plus: reader.r2007Plus)
+                if merged.hasError { report.failedRecords += 1; continue }
+                let key = ltype.name
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                if !key.isEmpty { linetypePatterns[key] = ltype.path }
+                ltypeNameByHandle[handle] = ltype.name
+            case DWGObjectType.appid:
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
+                let appName = merged.readVariableText()
+                if merged.hasError { report.failedRecords += 1; continue }
+                appNameByHandle[handle] = appName
+            case DWGObjectType.viewport:
+                let common = normalized(
+                    reader.readCommonEntityData(reader: merged, typeCode: type),
+                    mapHandle: handle, report: &report)
+                let viewport = DWGTableDecoders.readViewport(
+                    merged, r2000Plus: reader.r2000Plus,
+                    r2004Plus: reader.r2004Plus, r2007Plus: reader.r2007Plus)
+                if merged.hasError { report.failedRecords += 1; continue }
+                // Layer name resolved at sheet assembly (layer
+                // records may follow this record in offset order).
+                sheetViewportLayerHandleByHandle[handle] = common.layerHandle
+                if !common.common.extendedData.isEmpty {
+                    sheetViewportXDataByHandle[handle] = common.common.extendedData
+                }
+                viewport.handle = UInt32(clamping: handle)
+                viewport.space = 1
+                // Model-space tiled viewports (mode 2) are not
+                // sheet viewports; paper ones associate at assembly.
+                if common.entityMode != 2 {
+                    let owner = common.ownerHandle
+                    if common.entityMode == 0, owner != 0 {
+                        sheetViewportEntitiesByBlock[owner, default: []].append(viewport)
+                    }
+                    sheetViewportEntitiesByHandle[handle] = viewport
+                }
+                report.decodedEntities += 1
             case DWGObjectType.vport:
                 _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
                 let vport = DWGTableDecoders.readVPort(
@@ -284,11 +360,25 @@ public enum DWGDocumentBuilder {
                     r13_15Only: info.tier == .ac12 || info.tier == .ac15)
                 if merged.hasError { report.failedRecords += 1; continue }
                 if !layout.name.isEmpty { layouts.append(layout) }
+            case let t where t >= 500
+                && classNameByNumber[t]?.uppercased() == "PLOTSETTINGS":
+                _ = reader.readCommonNonEntityData(reader: merged, typeCode: t)
+                var settings = DWGLayoutData()
+                DWGTableDecoders.readPlotSettingsPrefix(
+                    merged, r2004Plus: reader.r2004Plus,
+                    r2007Plus: reader.r2007Plus,
+                    r13_15Only: info.tier == .ac12 || info.tier == .ac15,
+                    into: &settings)
+                if merged.hasError { report.failedRecords += 1; continue }
+                plotSettingsObjects.append(settings)
             case DWGObjectType.dimstyle:
                 _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
-                let styleName = merged.readVariableText()
+                let entry = DWGTableDecoders.readDimStyle(
+                    merged, r2007Plus: reader.r2007Plus,
+                    r2010Plus: reader.r2010Plus)
                 if merged.hasError { report.failedRecords += 1; continue }
-                dimStyleNameByHandle[handle] = styleName
+                dimStyleNameByHandle[handle] = entry.name
+                dimStyleEntries.append(entry)
             case DWGObjectType.dictionary:
                 _ = reader.readCommonNonEntityData(reader: merged, typeCode: type)
                 let entries = DWGTableDecoders.readDictionary(
@@ -451,6 +541,7 @@ public enum DWGDocumentBuilder {
                 isLocked: data.locked,
                 lineWeight: lineWeightMM(index: data.lineWeightIndex),
                 color: resolveColor(data.color, layerColor: nil) ?? .white,
+                lineType: ltypeNameByHandle[data.linetypeHandle] ?? "CONTINUOUS",
                 isPlottable: data.plottable)
             layers.append(layer)
             layerUUIDByHandle[handle] = layer.handle
@@ -551,6 +642,15 @@ public enum DWGDocumentBuilder {
                 if common.lineWeight < 24 {
                     entity.xdata["dxf.lineWeight"] = .double(lineWeightMM(index: common.lineWeight))
                 }
+                // Mirror DXFImporter.entityStyleXData linetype keys
+                // (entity factor x global $LTSCALE). DWG
+                // linetypeFlags: 0=ByLayer, 1=ByBlock, 2=Continuous,
+                // 3=explicit handle.
+                entity.xdata["dxf.lineType"] = .string(
+                    Self.linetypeName(common: common, nameByHandle: ltypeNameByHandle))
+                entity.xdata["dxf.lineTypeScale"] = .double(
+                    (common.linetypeScale > 0 ? common.linetypeScale : 1.0)
+                        * globalLTScale)
                 if let pw = polylineWidth, pw > 1e-12 {
                     entity.xdata["dxf.polylineWidth"] = .double(pw)
                 }
@@ -794,6 +894,14 @@ public enum DWGDocumentBuilder {
                 from: table.data,
                 tableStyle: tableStyle,
                 styleNameByHandle: styleNameByHandle,
+                blockNameByHandle: Dictionary(
+                    uniqueKeysWithValues: blockHeaders.map {
+                        ($0.handle, $0.data.name)
+                    }),
+                attdefTagByHandle: Dictionary(
+                    uniqueKeysWithValues: attdefByHandle.map {
+                        ($0.key, $0.value.tag)
+                    }),
                 displayBlockPrims: displayBlockPrims
             ) else {
                 if table.data.insert.blockHandle != 0 {
@@ -811,11 +919,36 @@ public enum DWGDocumentBuilder {
         }
 
         var blocks: [CADBlock] = []
+        var pendingXrefs: [DXFPendingXref] = []
         var blockBaseByHandle: [UInt64: Vector3] = [:]
         for header in blockHeaders {
             let upper = header.data.name.uppercased()
             if upper.hasPrefix("*MODEL_SPACE") || upper.hasPrefix("*PAPER_SPACE") { continue }
             let name = header.data.name.isEmpty ? "Block_\(header.handle)" : header.data.name
+            // External reference: descriptor only — geometry comes
+            // from the referenced file via the XrefLoader (same
+            // contract as DXFImporter).
+            if header.data.isXref {
+                let descriptor = CADXrefDescriptor(
+                    savedPath: header.data.xrefPath,
+                    isOverlay: header.data.isXrefOverlay)
+                let uuid = blockUUIDByHandle[header.handle] ?? UUID()
+                var flags = CADXrefDescriptor.Flags.xref
+                if descriptor.isOverlay {
+                    flags |= CADXrefDescriptor.Flags.xrefOverlay
+                }
+                if header.data.anonymous {
+                    flags |= CADXrefDescriptor.Flags.anonymous
+                }
+                blocks.append(CADBlock(
+                    handle: uuid, name: name, geometry: [],
+                    dxfFlags: flags, xrefDescriptor: descriptor))
+                pendingXrefs.append(DXFPendingXref(
+                    blockHandle: uuid, blockName: name,
+                    savedPath: descriptor.savedPath,
+                    isOverlay: descriptor.isOverlay))
+                continue
+            }
             let base = yflip(header.data.basePoint)
             blockBaseByHandle[header.handle] = base
             let geometry = (blockPrims[header.handle] ?? []).map { translatePrim($0, byNegating: base) }
@@ -1185,46 +1318,396 @@ public enum DWGDocumentBuilder {
             report.decodedEntities += 1
         }
 
-        var views: [DXFDrawingView] = [
-            DXFDrawingView(name: "Model", kind: .model, entities: modelEntities)
-        ]
-        // One sheet view per LAYOUT (tab order), falling back to a
-        // single Layout1 when the file has no layout objects.
-        let sheetLayouts = layouts
-            .filter { $0.blockRecordHandle != 0 && $0.blockRecordHandle != modelHandle }
-            .sorted { $0.tabOrder < $1.tabOrder }
-        if sheetLayouts.isEmpty {
-            if !paperEntities.isEmpty {
-                views.append(DXFDrawingView(name: "Layout1", kind: .sheet, entities: paperEntities))
+        // MARK: Views (Model + one sheet per LAYOUT)
+        //
+        // Mirrors DXFImporter.convertDXFToCAD sheet assembly: paper
+        // entities plus model entities projected through floating
+        // viewports, synthetic fit-projection for sheets with no
+        // drafted paper content, effective plot settings with the
+        // unconfigured-sheet fallback chain, white background, and
+        // stored viewport definitions (OFF viewports included).
+        let orderedLayouts = layouts.sorted { lhs, rhs in
+            if lhs.tabOrder != rhs.tabOrder { return lhs.tabOrder < rhs.tabOrder }
+            return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+        }
+        let layoutEntries = orderedLayouts.map { Self.layoutEntry(from: $0) }
+        let modelLayoutIndex = orderedLayouts.firstIndex {
+            $0.name.caseInsensitiveCompare("Model") == .orderedSame
+        }
+        let modelPlotSettings = modelLayoutIndex.map {
+            CADPlotSettings(layout: layoutEntries[$0])
+        }
+        var views: [DXFDrawingView] = [DXFDrawingView(
+            name: modelLayoutIndex.map { orderedLayouts[$0].name } ?? "Model",
+            kind: .model,
+            entities: modelEntities,
+            layoutSettings: modelPlotSettings?.layoutSettings,
+            plotSettings: modelPlotSettings)]
+
+        // Named page setups (standalone PLOTSETTINGS objects).
+        let namedPageSetups: [CADNamedPageSetup] = plotSettingsObjects.compactMap { data in
+            let name = data.pageSetupName
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            return CADNamedPageSetup(
+                name: name,
+                settings: CADPlotSettings(layout: Self.layoutEntry(from: data)),
+                isModelType: (data.plotFlags & 1024) != 0)
+        }
+
+        let fallbackSettings: CADPlotSettings? = {
+            if let idx = orderedLayouts.firstIndex(where: {
+                $0.name.caseInsensitiveCompare("Model") != .orderedSame
+                    && $0.paperWidth > 0 && $0.paperHeight > 0
+                    && ($0.plotPaperUnits == 0 || $0.plotPaperUnits == 1)
+            }) {
+                return CADPlotSettings(layout: layoutEntries[idx])
             }
-        } else {
-            var claimed = Set<UInt64>()
-            for layout in sheetLayouts {
-                claimed.insert(layout.blockRecordHandle)
-                views.append(DXFDrawingView(
-                    name: layout.name, kind: .sheet,
-                    entities: paperByBlock[layout.blockRecordHandle] ?? []))
+            if let modelPlotSettings, modelPlotSettings.paperWidthMM > 0,
+               modelPlotSettings.paperHeightMM > 0 {
+                return modelPlotSettings
             }
-            // Paper entities whose block has no layout object keep a
-            // fallback sheet instead of vanishing.
-            var orphanPaper: [CADEntity] = []
-            for (key, entities) in paperByBlock where !claimed.contains(key) {
-                orphanPaper.append(contentsOf: entities)
+            if let named = namedPageSetups.first(where: {
+                $0.settings.paperWidthMM > 0 && $0.settings.paperHeightMM > 0
+            }) {
+                return named.settings
             }
-            if !orphanPaper.isEmpty {
-                views.append(DXFDrawingView(
-                    name: "Layout1", kind: .sheet, entities: orphanPaper))
+            if let idx = orderedLayouts.firstIndex(where: {
+                $0.name.caseInsensitiveCompare("Model") != .orderedSame
+                    && $0.paperWidth > 0 && $0.paperHeight > 0
+            }) {
+                return CADPlotSettings(layout: layoutEntries[idx])
             }
+            return nil
+        }()
+
+        // Layer lookups for per-viewport frozen-layer overrides.
+        let layerIDByUpperName: [String: UUID] = Dictionary(
+            layers.map { ($0.name.uppercased(), $0.handle) },
+            uniquingKeysWith: { first, _ in first })
+        let layerNameByDWGHandle32: [UInt32: String] = Dictionary(
+            layerDataByHandle.map { (UInt32(clamping: $0.key), $0.value.name) },
+            uniquingKeysWith: { first, _ in first })
+
+        var claimedPaperBlocks = Set<UInt64>()
+        var sheetNameTaken = Set(views.map { $0.name.uppercased() })
+        for (index, layout) in orderedLayouts.enumerated()
+        where layout.name.caseInsensitiveCompare("Model") != .orderedSame {
+            let entry = layoutEntries[index]
+            claimedPaperBlocks.insert(layout.blockRecordHandle)
+            sheetNameTaken.insert(layout.name.uppercased())
+            var paper = paperByBlock[layout.blockRecordHandle] ?? []
+            let paperDrawOrderOffset = modelEntities.count + 1
+            for i in paper.indices where paper[i].drawOrder != Int.max {
+                paper[i].drawOrder += paperDrawOrderOffset
+            }
+
+            // Floating viewports owned by this layout's paper block
+            // (the layout's own viewport handle list disambiguates
+            // mode-1 viewports with no owner handle).
+            var viewportSources = sheetViewportEntitiesByBlock[layout.blockRecordHandle] ?? []
+            if !layout.viewportHandles.isEmpty {
+                // The LAYOUT viewport list is authoritative for
+                // both membership and order (mode-1 viewports carry
+                // no owner handle to group by).
+                let byLayoutList = layout.viewportHandles.compactMap {
+                    sheetViewportEntitiesByHandle[$0]
+                }
+                if !byLayoutList.isEmpty {
+                    viewportSources = byLayoutList
+                }
+            }
+            if layout.viewportHandles.isEmpty {
+                viewportSources.sort { $0.handle < $1.handle }
+            }
+            // DWG stores no viewport ID: the first viewport in
+            // layout order is the overall (system) viewport, as
+            // AutoCAD/ODA number them on DXF export.
+            if let system = viewportSources.first {
+                system.vpID = 1
+                system.vpStatus = 1
+            }
+            for source in viewportSources {
+                if let layerHandle = sheetViewportLayerHandleByHandle[
+                    UInt64(source.handle)],
+                   let name = layerDataByHandle[layerHandle]?.name {
+                    source.layer = name
+                }
+                // ZEPHYR_VP extended data (display-locked, stable
+                // id, override records) mirrors DXFReader's xdata
+                // handling; APPID names may be defined after the
+                // viewport record, so resolution happens here.
+                if let blocks = sheetViewportXDataByHandle[UInt64(source.handle)] {
+                    for block in blocks
+                    where appNameByHandle[block.appHandle]?
+                        .caseInsensitiveCompare("ZEPHYR_VP") == .orderedSame {
+                        for text in block.strings {
+                            if text.hasPrefix("VPLOCKED:") {
+                                source.displayLocked = text.dropFirst("VPLOCKED:".count) == "1"
+                            } else if text.hasPrefix("VPSTABLEID:") {
+                                source.stableID = String(text.dropFirst("VPSTABLEID:".count))
+                            } else if text.hasPrefix("VPOVR:") {
+                                source.overrideRecords.append(String(text.dropFirst("VPOVR:".count)))
+                            }
+                        }
+                    }
+                }
+            }
+            let floatingPairs = DXFImporter.normalizedFloatingViewports(
+                from: viewportSources.map { $0 as DXFEntity })
+            let usableFloating = floatingPairs.map(\.viewport).filter(\.isUsable)
+            let viewports = DXFImporter.recenteredLegacyFloatingViewports(
+                usableFloating,
+                settings: CADPlotSettings(layout: entry),
+                modelEntities: modelEntities,
+                sheetName: layout.name)
+            let storedSheetViewports = floatingPairs.map { pair in
+                viewports.first(where: { $0.id == pair.viewport.id }) ?? pair.viewport
+            }
+            let sheetViewportOverrides: ViewportOverrideMap = {
+                var map: ViewportOverrideMap = [:]
+                for (source, viewport) in floatingPairs where viewport.isUsable {
+                    var deltas: [String: ViewportLayerOverride] = [:]
+                    for handle in source.frozenLayerHandles where handle != 0 {
+                        guard let name = layerNameByDWGHandle32[handle],
+                              let layerID = layerIDByUpperName[name.uppercased()]
+                        else { continue }
+                        let key = ViewportIdentity.layerKey(layerID)
+                        var current = deltas[key] ?? ViewportLayerOverride()
+                        current.frozen = true
+                        deltas[key] = current
+                    }
+                    // VPOVR records mirror DXFImporter's merge:
+                    // parsed deltas replace, frozen state unions.
+                    for record in source.overrideRecords {
+                        guard let (name, parsed) = ViewportOverrideRecord.decode(record),
+                              let layerID = layerIDByUpperName[
+                                name.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .uppercased()]
+                        else { continue }
+                        let key = ViewportIdentity.layerKey(layerID)
+                        var current = deltas[key] ?? ViewportLayerOverride()
+                        let wasFrozen = current.frozen
+                        current = parsed
+                        current.frozen = wasFrozen || parsed.frozen
+                        if !current.isEmpty { deltas[key] = current }
+                    }
+                    if !deltas.isEmpty { map[viewport.stableID] = deltas }
+                }
+                return map
+            }()
+
+            var projectedEntities: [CADEntity] = []
+            let xrefBlockIDs = Set(pendingXrefs.map(\.blockHandle))
+            for viewport in viewports {
+                let projection = viewport.modelToPaperTransform
+                for modelEntity in modelEntities {
+                    // Xref inserts carry no local geometry until the
+                    // XrefLoader resolves them, so they cannot be
+                    // bounds-tested — project unconditionally, same
+                    // as DXFImporter.
+                    let isXrefInsert = modelEntity.blockID.map {
+                        xrefBlockIDs.contains($0)
+                    } ?? false
+                    guard isXrefInsert || viewport.intersects(modelEntity) else {
+                        continue
+                    }
+                    let projectedDrawOrder = modelEntity.drawOrder == Int.max
+                        ? Int.max
+                        : modelEntity.drawOrder + 1
+                    projectedEntities.append(CADEntity(
+                        layerID: modelEntity.layerID,
+                        blockID: modelEntity.blockID,
+                        localGeometry: modelEntity.localGeometry,
+                        dimensionMetadata: modelEntity.dimensionMetadata,
+                        leaderData: modelEntity.leaderData,
+                        arrayData: modelEntity.arrayData,
+                        transform: projection.multiplying(by: modelEntity.transform),
+                        xdata: viewport.projectedXData(modelEntity.xdata),
+                        drawOrder: projectedDrawOrder,
+                        localBoundingBox: modelEntity.localBoundingBox,
+                        anchorPoints: modelEntity.anchorPoints))
+                }
+            }
+
+            // Synthetic fit projection only for effectively empty
+            // sheets (mirrors DXFImporter: VIEWPORT-only or empty
+            // paper still gets the model fit; drafted sheets don't).
+            let paperHasDraftedContent = paper.contains {
+                ($0.localGeometry?.isEmpty == false)
+                    || $0.blockID != nil
+                    || $0.dimensionMetadata != nil
+                    || $0.leaderData != nil
+            }
+            let hasConfiguredPaper = layout.paperWidth > 0 && layout.paperHeight > 0
+            let effectivePlotSettings: CADPlotSettings
+            if hasConfiguredPaper {
+                effectivePlotSettings = CADPlotSettings(layout: entry)
+            } else if let fallback = fallbackSettings {
+                var s = fallback
+                s.pageSetupName = layout.pageSetupName.isEmpty
+                    ? fallback.pageSetupName : layout.pageSetupName
+                s.plotType = 5 // Layout
+                s.useStandardScale = true
+                s.standardScaleType = 16 // 1:1
+                s.standardScaleFactor = 1.0
+                s.customScaleNumerator = 1.0
+                s.customScaleDenominator = 1.0
+                s.plotOriginXMM = 0.0
+                s.plotOriginYMM = 0.0
+                s.plotFlags &= ~4
+                effectivePlotSettings = s
+            } else {
+                effectivePlotSettings = CADPlotSettings(layout: entry)
+            }
+
+            if viewports.isEmpty, !paperHasDraftedContent,
+               let projection = DXFImporter.defaultLayoutProjection(
+                layout: entry,
+                effectivePlotSettings: effectivePlotSettings,
+                modelEntities: modelEntities,
+                header: {
+                    var header = DXFHeaderData()
+                    header.extMin = headerVars.extMin
+                    header.extMax = headerVars.extMax
+                    return header
+                }()) {
+                let projectionString = DXFImporter.viewportProjectionString(projection)
+                for modelEntity in modelEntities {
+                    let projectedDrawOrder = modelEntity.drawOrder == Int.max
+                        ? Int.max
+                        : modelEntity.drawOrder + 1
+                    projectedEntities.append(CADEntity(
+                        layerID: modelEntity.layerID,
+                        blockID: modelEntity.blockID,
+                        localGeometry: modelEntity.localGeometry,
+                        dimensionMetadata: modelEntity.dimensionMetadata,
+                        leaderData: modelEntity.leaderData,
+                        arrayData: modelEntity.arrayData,
+                        transform: projection.multiplying(by: modelEntity.transform),
+                        xdata: DXFImporter.syntheticViewportXData(
+                            modelEntity.xdata, projectionString: projectionString),
+                        drawOrder: projectedDrawOrder,
+                        localBoundingBox: modelEntity.localBoundingBox,
+                        anchorPoints: modelEntity.anchorPoints))
+                }
+            }
+
+            views.append(DXFDrawingView(
+                name: layout.name,
+                kind: .sheet,
+                entities: projectedEntities + paper,
+                backgroundColor: .white,
+                layoutSettings: effectivePlotSettings.layoutSettings,
+                plotSettings: effectivePlotSettings,
+                viewportOverrides: sheetViewportOverrides,
+                storedViewportDefinitions: storedSheetViewports))
+        }
+
+        // Paper entities whose block has no layout object (or files
+        // with no LAYOUT objects at all) keep a fallback sheet
+        // instead of vanishing.
+        var orphanPaper: [CADEntity] = []
+        for (key, entities) in paperByBlock where !claimedPaperBlocks.contains(key) {
+            orphanPaper.append(contentsOf: entities)
+        }
+        if !orphanPaper.isEmpty {
+            var orphanName = "Layout1"
+            var suffix = 1
+            while sheetNameTaken.contains(orphanName.uppercased()) {
+                suffix += 1
+                orphanName = "Layout\(suffix)"
+            }
+            views.append(DXFDrawingView(
+                name: orphanName, kind: .sheet, entities: orphanPaper,
+                backgroundColor: .white))
         }
 
         if textStyles.isEmpty { textStyles = ["Standard": .standard] }
         let result = DXFImportResult(
             layers: layers, blocks: blocks, entities: modelEntities,
-            textStyles: textStyles, linetypePatterns: [:],
-            dimensionStyles: ["Standard": .default],
+            textStyles: textStyles, linetypePatterns: linetypePatterns,
+            dimensionStyles: DXFImporter.convertDimensionStyles(
+                dimStyleEntries,
+                blockNameByHandle: Dictionary(
+                    blockHeaders.map {
+                        (UInt32(clamping: $0.handle), $0.data.name)
+                    }, uniquingKeysWith: { first, _ in first }),
+                textStyleNameByHandle: Dictionary(
+                    styleNameByHandle.map {
+                        (UInt32(clamping: $0.key), $0.value)
+                    }, uniquingKeysWith: { first, _ in first })),
             views: views,
+            insBase: Vector3(
+                x: headerVars.insBase.x, y: -headerVars.insBase.y,
+                z: headerVars.insBase.z),
+            insUnits: Int(headerVars.insertionUnits),
+            pendingXrefs: pendingXrefs,
+            paperSpaceLinetypeScale: headerVars.psltscale ? 1 : 0,
+            pstyleMode: headerVars.pstyleMode,
+            namedPageSetups: namedPageSetups,
             modelSavedView: activeVPort.flatMap(savedModelView(from:)))
         return (result, report)
+    }
+
+    /// Entity linetype name from DWG common data, using the same
+    /// strings DXF group 6 carries (DXFReader defaults absent to
+    /// BYLAYER; DWG flags 0/1/2 are ByLayer/ByBlock/Continuous).
+    static func linetypeName(
+        common: DWGEntityCommon, nameByHandle: [UInt64: String]
+    ) -> String {
+        switch common.linetypeFlags {
+        case 1: return "BYBLOCK"
+        case 2: return "Continuous"
+        case 3: return nameByHandle[common.linetypeHandle] ?? "BYLAYER"
+        default: return "BYLAYER"
+        }
+    }
+
+    /// Map a decoded DWG LAYOUT onto the DXF-side layout entry so
+    /// CADPlotSettings(layout:) and the sheet fallback chain behave
+    /// identically on both import paths. Plot flags mask bit 1024
+    /// exactly like DXFReader.parseLayout.
+    static func layoutEntry(from layout: DWGLayoutData) -> DXFLayoutEntry {
+        DXFLayoutEntry(
+            name: layout.name,
+            tabOrder: Int(layout.tabOrder),
+            blockRecordHandle: UInt32(clamping: layout.blockRecordHandle),
+            minimumLimits: layout.minimumLimits,
+            maximumLimits: layout.maximumLimits,
+            paperName: layout.canonicalMediaName.isEmpty
+                ? nil : layout.canonicalMediaName,
+            paperWidthMM: layout.paperWidth,
+            paperHeightMM: layout.paperHeight,
+            marginLM: layout.marginL,
+            marginBM: layout.marginB,
+            marginRM: layout.marginR,
+            marginTM: layout.marginT,
+            plotPaperUnits: Int(layout.plotPaperUnits),
+            plotRotation: Int(layout.plotRotation),
+            pageSetupName: layout.pageSetupName,
+            plotConfigName: layout.plotConfigName,
+            canonicalMediaName: layout.canonicalMediaName,
+            plotViewName: layout.plotViewName,
+            styleSheet: layout.styleSheet,
+            plotOriginXMM: layout.plotOriginX,
+            plotOriginYMM: layout.plotOriginY,
+            plotWindowMinX: layout.windowMinX,
+            plotWindowMinY: layout.windowMinY,
+            plotWindowMaxX: layout.windowMaxX,
+            plotWindowMaxY: layout.windowMaxY,
+            customScaleNumerator: layout.customScaleNumerator,
+            customScaleDenominator: layout.customScaleDenominator,
+            plotFlags: Int(layout.plotFlags) & ~1024,
+            plotType: Int(layout.plotType),
+            standardScaleType: Int(layout.standardScaleType),
+            shadePlotMode: Int(layout.shadePlotMode),
+            shadePlotResolution: Int(layout.shadePlotResolution),
+            shadePlotCustomDPI: Int(layout.shadePlotCustomDPI),
+            standardScaleFactor: layout.standardScaleFactor,
+            paperImageOriginX: layout.paperImageOriginX,
+            paperImageOriginY: layout.paperImageOriginY,
+            layoutFlags: Int(layout.layoutFlags))
     }
 
     /// Saved model view from a VPORT entry, with the same sanity
@@ -1284,6 +1767,8 @@ public enum DWGDocumentBuilder {
         from table: DWGTableEntityData,
         tableStyle: DWGTableStyleData?,
         styleNameByHandle: [UInt64: String],
+        blockNameByHandle: [UInt64: String] = [:],
+        attdefTagByHandle: [UInt64: String] = [:],
         displayBlockPrims: [CADPrimitive]
     ) -> DataTableData? {
         let safeRowCount = max(0, min(table.rows.count, 100_000))
@@ -1479,11 +1964,50 @@ public enum DWGDocumentBuilder {
                 let rawCell = c < rowCells.count ? rowCells[c] : nil
                 let primaryContent = rawCell?.contents.first(where: { $0.contentType == 1 })
                     ?? rawCell?.contents.first
-                let display = primaryContent?.value.displayText ?? ""
-                let rawText = primaryContent?.value.rawText ?? ""
+                let fieldContent = rawCell?.contents.first(where: { $0.contentType == 2 })
+                let blockContent = rawCell?.contents.first(where: { $0.contentType == 4 })
+                let display = primaryContent?.value.displayText
+                    ?? fieldContent?.value.displayText ?? ""
+                let rawText = primaryContent?.value.rawText
+                    ?? fieldContent?.value.rawText ?? ""
                 let formula = rawText.hasPrefix("=") ? rawText : nil
                 let covered = coveredCells.contains(idx)
                 let align = cellAlignments[idx]
+                var borders: [DataTableBorderEdge]? = nil
+                if let styleBorders = rawCell?.style?.borders, !styleBorders.isEmpty {
+                    borders = styleBorders.map { b in
+                        DataTableBorderEdge(
+                            edge: b.edge, borderType: b.borderType,
+                            color: resolveColor(b.color, layerColor: nil),
+                            lineWeight: b.lineWeight,
+                            visible: b.invisible == 0,
+                            doubleSpacing: b.doubleSpacing)
+                    }
+                }
+                var blockRef: DataTableBlockReference? = nil
+                if let block = blockContent?.block {
+                    // Attribute handles resolve to ATTDEF tags so the
+                    // writer can re-resolve live handles; unknown
+                    // handles keep an opaque hex key (values preserved).
+                    let keys = block.attributeHandles.map {
+                        attdefTagByHandle[$0] ?? String($0, radix: 16)
+                    }
+                    blockRef = DataTableBlockReference(
+                        blockName: blockNameByHandle[block.blockHandle] ?? "",
+                        scale: block.scale,
+                        attributeValues: Dictionary(
+                            uniqueKeysWithValues: zip(keys, block.attributeValues)))
+                }
+                // Per-cell text overrides (style handle resolved via
+                // styleNameByHandle; the writer maps names to handles).
+                let cellFormat = primaryContent?.format
+                let cellHeight = cellFormat?.explicitTextHeight()
+                    ?? rawCell?.style?.explicitTextHeight()
+                var cellStyleName: String?
+                if let handle = cellFormat?.explicitTextStyleHandle()
+                    ?? rawCell?.style?.explicitTextStyleHandle() {
+                    cellStyleName = styleNameByHandle[handle]
+                }
                 cells.append(DataTableCell(
                     columnID: columns[c].id,
                     value: display.isEmpty ? .empty : .string(display),
@@ -1493,7 +2017,12 @@ public enum DWGDocumentBuilder {
                     colSpan: covered ? 1 : colSpans[idx],
                     coveredByMerge: covered,
                     horizontalAlignment: align?.horizontal,
-                    verticalAlignment: align?.vertical ?? .middle))
+                    verticalAlignment: align?.vertical ?? .middle,
+                    borders: borders,
+                    blockContent: blockRef,
+                    isFieldContent: fieldContent != nil,
+                    textHeight: cellHeight,
+                    textStyleName: cellStyleName))
             }
             rows.append(DataTableRow(cells: cells))
         }
@@ -1507,6 +2036,29 @@ public enum DWGDocumentBuilder {
             ?? columns.first?.alignment
             ?? .left
 
+        var breakSettings: DataTableBreakSettings?
+        // Present-but-all-default break blocks (what ODA/AutoCAD
+        // emit for unbroken tables) decode to nil: only real break
+        // content counts as enabled.
+        if let breaks = table.breakData,
+           breaks.options != 0 || breaks.flowDirection != 0
+            || !breaks.segments.isEmpty {
+            let rangeByPosition = Dictionary(
+                uniqueKeysWithValues: breaks.ranges.map {
+                    ("\($0.position.x),\($0.position.y),\($0.position.z)",
+                     (Int($0.startRow), Int($0.endRow)))
+                })
+            breakSettings = DataTableBreakSettings(
+                enabled: true, options: breaks.options,
+                flowDirection: breaks.flowDirection, spacing: breaks.spacing,
+                segments: breaks.segments.map { seg in
+                    let key = "\(seg.position.x),\(seg.position.y),\(seg.position.z)"
+                    let (startRow, endRow) = rangeByPosition[key] ?? (0, 0)
+                    return DataTableBreakSegmentData(
+                        position: seg.position, height: seg.height,
+                        startRow: startRow, endRow: endRow)
+                })
+        }
         return DataTableData(
             columns: columns,
             rows: rows,
@@ -1525,7 +2077,10 @@ public enum DWGDocumentBuilder {
             gridLineWeight: nil,
             headerFillColor: nil,
             backgroundFillColor: nil,
-            cellAlignment: defaultTableAlignment)
+            cellAlignment: defaultTableAlignment,
+            tableStyleName: tableStyle?.name.isEmpty == false ? tableStyle?.name : nil,
+            breakSettings: breakSettings,
+            hasLinkedData: table.hasLinkedData || !table.fieldHandles.isEmpty)
     }
 
     // MARK: - Entity bodies -> primitives (DXF Y-flip conventions)

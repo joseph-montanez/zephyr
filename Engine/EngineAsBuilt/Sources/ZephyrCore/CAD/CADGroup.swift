@@ -41,6 +41,36 @@ extension CADDocument {
         }
     }
 
+    /// Groups an UNGROUP pick resolves to for a handle: the selectable
+    /// groups containing it (`selectableGroups(containing:)`), ordered
+    /// for AutoCAD's Accept/Next prompt — highest level first. In the
+    /// flat member model, level is containment: a candidate's depth is
+    /// how many other candidates strictly contain its member set, so
+    /// outermost groups (depth 0) come first, then larger groups, then
+    /// name for a deterministic tie-break.
+    public func ungroupCandidates(containing handle: UUID) -> [CADGroup] {
+        let candidates = selectableGroups(containing: handle)
+        guard candidates.count > 1 else { return candidates }
+        let memberSets = candidates.map { Set($0.members) }
+        func depth(of index: Int) -> Int {
+            memberSets.indices.reduce(0) { count, other in
+                count + (other != index
+                    && memberSets[index].isStrictSubset(of: memberSets[other]) ? 1 : 0)
+            }
+        }
+        return candidates.enumerated()
+            .sorted { lhs, rhs in
+                let lhsDepth = depth(of: lhs.offset)
+                let rhsDepth = depth(of: rhs.offset)
+                if lhsDepth != rhsDepth { return lhsDepth < rhsDepth }
+                if lhs.element.members.count != rhs.element.members.count {
+                    return lhs.element.members.count > rhs.element.members.count
+                }
+                return lhs.element.name < rhs.element.name
+            }
+            .map(\.element)
+    }
+
     /// Handles one add-to-selection expands to under PICKSTYLE: the union
     /// of every selectable group containing the handle, restricted to
     /// members that still exist. Without the PICKSTYLE group bit, or when
@@ -89,12 +119,35 @@ extension CADDocument {
     /// no group of that name exists (case-insensitive).
     @discardableResult
     public func ungroup(named name: String) -> Bool {
-        guard let key = groups.keys.first(where: {
-            $0.caseInsensitiveCompare(name) == .orderedSame
-        }) else { return false }
+        ungroupGroups(named: [name]) == 1
+    }
+
+    /// Removes every named group that exists (members stay), as ONE
+    /// undo entry. Names match case-insensitively; unknown names and
+    /// duplicates are ignored. Returns how many groups were removed;
+    /// zero removals push no undo.
+    @discardableResult
+    public func ungroupGroups(named names: [String]) -> Int {
+        var keys: [String] = []
+        for name in names {
+            guard let key = groups.keys.first(where: {
+                $0.caseInsensitiveCompare(name) == .orderedSame
+            }), !keys.contains(key) else { continue }
+            keys.append(key)
+        }
+        guard !keys.isEmpty else { return 0 }
         pushUndo()
-        groups.removeValue(forKey: key)
+        for key in keys {
+            groups.removeValue(forKey: key)
+        }
         markEdited(regenerate: true)
-        return true
+        return keys.count
+    }
+
+    /// Removes every group in the document (members stay) as ONE undo
+    /// entry. Returns how many groups were removed.
+    @discardableResult
+    public func ungroupAllGroups() -> Int {
+        ungroupGroups(named: Array(groups.keys))
     }
 }

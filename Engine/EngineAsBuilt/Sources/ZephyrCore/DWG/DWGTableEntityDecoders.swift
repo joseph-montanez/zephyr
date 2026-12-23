@@ -17,6 +17,90 @@ import Foundation
 //     (`CELLSTYLEMAP`)
 // =========================================================================
 
+public struct DWGTableBorderRecord: Sendable {
+    public var edge: Int32 = 0
+    public var overrideFlags: Int32 = 0
+    public var borderType: Int32 = 0
+    public var color: DWGColorValue = .byBlock
+    public var lineWeight: Int32 = 0
+    public var lineTypeHandle: UInt64 = 0
+    public var invisible: Int32 = 0
+    public var doubleSpacing: Double = 0
+
+    public init(
+        edge: Int32 = 0, overrideFlags: Int32 = 0, borderType: Int32 = 0,
+        color: DWGColorValue = .byBlock, lineWeight: Int32 = 0,
+        lineTypeHandle: UInt64 = 0, invisible: Int32 = 0, doubleSpacing: Double = 0
+    ) {
+        self.edge = edge
+        self.overrideFlags = overrideFlags
+        self.borderType = borderType
+        self.color = color
+        self.lineWeight = lineWeight
+        self.lineTypeHandle = lineTypeHandle
+        self.invisible = invisible
+        self.doubleSpacing = doubleSpacing
+    }
+}
+
+public struct DWGTableBreakSegment: Sendable {
+    public var position: Vector3 = .zero
+    public var height: Double = 0
+    public var unknown: Int32 = 0
+
+    public init(position: Vector3 = .zero, height: Double = 0, unknown: Int32 = 0) {
+        self.position = position
+        self.height = height
+        self.unknown = unknown
+    }
+}
+
+public struct DWGTableBreakRange: Sendable {
+    public var position: Vector3 = .zero
+    public var startRow: Int32 = 0
+    public var endRow: Int32 = 0
+
+    public init(position: Vector3 = .zero, startRow: Int32 = 0, endRow: Int32 = 0) {
+        self.position = position
+        self.startRow = startRow
+        self.endRow = endRow
+    }
+}
+
+public struct DWGTableBreakData: Sendable {
+    public var options: Int32 = 0
+    public var flowDirection: Int32 = 0
+    public var spacing: Double = 0
+    public var unknown1: Int32 = 0
+    public var unknown2: Int32 = 0
+    public var segments: [DWGTableBreakSegment] = []
+    public var ranges: [DWGTableBreakRange] = []
+
+    public init() {}
+}
+
+public struct DWGTableFieldReference: Sendable {
+    public var fieldHandle: UInt64 = 0
+    public var evaluatorID: String = ""
+    public var fieldCode: String = ""
+    public var childHandles: [UInt64] = []
+
+    public init(fieldHandle: UInt64 = 0) {
+        self.fieldHandle = fieldHandle
+    }
+}
+
+public struct DWGTableBlockContent: Sendable {
+    public var blockHandle: UInt64 = 0
+    public var scale: Double = 1
+    public var attributeHandles: [UInt64] = []
+    public var attributeValues: [String] = []
+
+    public init(blockHandle: UInt64 = 0) {
+        self.blockHandle = blockHandle
+    }
+}
+
 public struct DWGTableCellContentFormatData: Sendable {
     public static let alignmentBit: UInt32 = 0x10
     public static let textStyleBit: UInt32 = 0x40
@@ -73,6 +157,9 @@ public struct DWGTableCellStyleData: Sendable {
     public var hasMargins: Bool = false
     public var verticalMargin: Double = 0
     public var horizontalMargin: Double = 0
+    public var backgroundColor: DWGColorValue? = nil
+    public var contentLayout: Int32 = 0
+    public var borders: [DWGTableBorderRecord] = []
 
     public init(
         overrideFlags: Int32 = 0,
@@ -81,7 +168,10 @@ public struct DWGTableCellStyleData: Sendable {
         contentFormat: DWGTableCellContentFormatData = DWGTableCellContentFormatData(),
         hasMargins: Bool = false,
         verticalMargin: Double = 0,
-        horizontalMargin: Double = 0
+        horizontalMargin: Double = 0,
+        backgroundColor: DWGColorValue? = nil,
+        contentLayout: Int32 = 0,
+        borders: [DWGTableBorderRecord] = []
     ) {
         self.overrideFlags = overrideFlags
         self.propertyFlags = propertyFlags
@@ -90,6 +180,9 @@ public struct DWGTableCellStyleData: Sendable {
         self.hasMargins = hasMargins
         self.verticalMargin = verticalMargin
         self.horizontalMargin = horizontalMargin
+        self.backgroundColor = backgroundColor
+        self.contentLayout = contentLayout
+        self.borders = borders
     }
 
     public func explicitAlignment() -> Int? {
@@ -190,15 +283,21 @@ public struct DWGTableCellContentData: Sendable {
     public var contentType: Int32 = 0
     public var value: DWGTableCellValue = DWGTableCellValue()
     public var format: DWGTableCellContentFormatData? = nil
+    public var field: DWGTableFieldReference? = nil
+    public var block: DWGTableBlockContent? = nil
 
     public init(
         contentType: Int32 = 0,
         value: DWGTableCellValue = DWGTableCellValue(),
-        format: DWGTableCellContentFormatData? = nil
+        format: DWGTableCellContentFormatData? = nil,
+        field: DWGTableFieldReference? = nil,
+        block: DWGTableBlockContent? = nil
     ) {
         self.contentType = contentType
         self.value = value
         self.format = format
+        self.field = field
+        self.block = block
     }
 }
 
@@ -294,6 +393,9 @@ public struct DWGTableEntityData: Sendable {
     public var baseStyle: DWGTableCellStyleData?
     public var mergedRanges: [DWGTableCellRange]
     public var legacyStyleOverride: DWGLegacyTableStyleOverride?
+    public var breakData: DWGTableBreakData? = nil
+    public var fieldHandles: [UInt64] = []
+    public var hasLinkedData: Bool = false
 
     public init(
         insert: DWGInsertData,
@@ -303,7 +405,10 @@ public struct DWGTableEntityData: Sendable {
         rows: [DWGTableRowData],
         baseStyle: DWGTableCellStyleData? = nil,
         mergedRanges: [DWGTableCellRange] = [],
-        legacyStyleOverride: DWGLegacyTableStyleOverride? = nil
+        legacyStyleOverride: DWGLegacyTableStyleOverride? = nil,
+        breakData: DWGTableBreakData? = nil,
+        fieldHandles: [UInt64] = [],
+        hasLinkedData: Bool = false
     ) {
         self.insert = insert
         self.horizontalDirection = horizontalDirection
@@ -313,6 +418,9 @@ public struct DWGTableEntityData: Sendable {
         self.baseStyle = baseStyle
         self.mergedRanges = mergedRanges
         self.legacyStyleOverride = legacyStyleOverride
+        self.breakData = breakData
+        self.fieldHandles = fieldHandles
+        self.hasLinkedData = hasLinkedData
     }
 }
 
@@ -434,8 +542,8 @@ enum DWGTableStreamHelpers {
         if dataFlags == 0 { return nil }
         let overrideFlags = r.readBitLong()
         let propertyFlags = r.readBitLong() // merge_flags in TABLESTYLE
-        _ = r.readCmTrueColor() // background_color
-        _ = r.readBitLong() // content_layout
+        let backgroundColor = r.readCmTrueColor()
+        let contentLayout = r.readBitLong()
         let contentFormat = readCellContentFormat(r)
         let marginFlags = r.readBitShort()
         let hasMargins = forTableStyle ? (marginFlags != 0) : ((marginFlags & 0x01) != 0)
@@ -449,6 +557,7 @@ enum DWGTableStreamHelpers {
             _ = r.readBitDouble() // horizontal spacing
             _ = r.readBitDouble() // vertical spacing
         }
+        var borders: [DWGTableBorderRecord] = []
         let nborders = Int(r.checkedCount(Int64(r.readBitLong())))
         for _ in 0..<nborders {
             let edge = r.readBitLong()
@@ -456,13 +565,18 @@ enum DWGTableStreamHelpers {
                 ? (edge != 0)
                 : (edge == 1 || edge == 2 || edge == 4 || edge == 8 || edge == 0x10 || edge == 0x20)
             if validEdge {
-                _ = r.readBitLong() // override_flags / property_flags
-                _ = r.readBitLong() // border_type
-                _ = r.readCmTrueColor() // color
-                _ = r.readBitLong() // line_weight
-                _ = r.readHandle() // line_type
-                _ = r.readBitLong() // invisible / visible
-                _ = r.readBitDouble() // double_spacing
+                let borderOverride = r.readBitLong()
+                let borderType = r.readBitLong()
+                let borderColor = r.readCmTrueColor()
+                let lineWeight = r.readBitLong()
+                let lineTypeHandle = r.readHandle()
+                let invisible = r.readBitLong()
+                let doubleSpacing = r.readBitDouble()
+                borders.append(DWGTableBorderRecord(
+                    edge: edge, overrideFlags: borderOverride, borderType: borderType,
+                    color: borderColor, lineWeight: lineWeight,
+                    lineTypeHandle: lineTypeHandle, invisible: invisible,
+                    doubleSpacing: doubleSpacing))
             }
             if r.hasError { break }
         }
@@ -473,7 +587,10 @@ enum DWGTableStreamHelpers {
             contentFormat: contentFormat,
             hasMargins: hasMargins,
             verticalMargin: vMargin,
-            horizontalMargin: hMargin)
+            horizontalMargin: hMargin,
+            backgroundColor: backgroundColor,
+            contentLayout: contentLayout,
+            borders: borders)
     }
 
     static func readNamedTableCellStyle(_ r: DWGMergedReader) -> DWGNamedTableCellStyle {
@@ -513,28 +630,38 @@ extension DWGEntityDecoders {
     ) -> DWGTableCellContentData {
         let contentType = r.readBitLong()
         var value = DWGTableCellValue()
+        var field: DWGTableFieldReference?
+        var block: DWGTableBlockContent?
         switch contentType {
         case 1:
             value = DWGTableStreamHelpers.readCADValue(r, r2007Plus: r2007Plus, modernSchema: true)
         case 2:
-            _ = r.readHandle() // field handle
+            field = DWGTableFieldReference(fieldHandle: r.readHandle())
         case 4:
-            _ = r.readHandle() // block handle
+            block = DWGTableBlockContent(blockHandle: r.readHandle())
         default:
             break
         }
         let natts = Int(r.checkedCount(Int64(r.readBitLong())))
+        var attHandles: [UInt64] = []
+        var attValues: [String] = []
         for _ in 0..<natts {
-            _ = r.readHandle()
-            _ = r.readVariableText()
+            attHandles.append(r.readHandle())
+            attValues.append(r.readVariableText())
             _ = r.readBitLong()
             if r.hasError { break }
+        }
+        if block != nil {
+            block?.attributeHandles = attHandles
+            block?.attributeValues = attValues
         }
         var format: DWGTableCellContentFormatData?
         if r.readBitShort() != 0 {
             format = DWGTableStreamHelpers.readCellContentFormat(r)
         }
-        return DWGTableCellContentData(contentType: contentType, value: value, format: format)
+        return DWGTableCellContentData(
+            contentType: contentType, value: value, format: format,
+            field: field, block: block)
     }
 
     private static func readTableCell(
@@ -591,7 +718,8 @@ extension DWGEntityDecoders {
         rows: [DWGTableRowData],
         baseStyle: DWGTableCellStyleData?,
         mergedRanges: [DWGTableCellRange],
-        styleHandle: UInt64
+        styleHandle: UInt64,
+        fieldHandles: [UInt64]
     ) {
         _ = r.readVariableText() // name
         _ = r.readVariableText() // description
@@ -640,9 +768,10 @@ extension DWGEntityDecoders {
             if r.hasError { break }
         }
 
+        var fieldHandles: [UInt64] = []
         let nfields = Int(r.checkedCount(Int64(r.readBitLong())))
         for _ in 0..<nfields {
-            _ = r.readHandle()
+            fieldHandles.append(r.readHandle())
             if r.hasError { break }
         }
         let baseStyle = DWGTableStreamHelpers.readCellStyle(r)
@@ -659,7 +788,7 @@ extension DWGEntityDecoders {
             if r.hasError { break }
         }
         let styleHandle = r.readHandle()
-        return (columns, rows, baseStyle, mergedRanges, styleHandle)
+        return (columns, rows, baseStyle, mergedRanges, styleHandle, fieldHandles)
     }
 
     private static func readLegacyTableCellData(
@@ -681,18 +810,27 @@ extension DWGEntityDecoders {
                 let text = r.readVariableText()
                 contents.append(DWGTableCellContentData(
                     contentType: 1, value: DWGTableCellValue(rawText: text)))
+            } else if valueHandle != 0 {
+                // R2007+ legacy text cells reference a FIELD/text
+                // value object; retain the handle for write-back.
+                contents.append(DWGTableCellContentData(
+                    contentType: 1, value: DWGTableCellValue(),
+                    field: DWGTableFieldReference(fieldHandle: valueHandle)))
             }
         case 2:
-            _ = r.readBitDouble() // block_scale
+            let blockScale = r.readBitDouble()
+            var block = DWGTableBlockContent(blockHandle: valueHandle)
+            block.scale = blockScale
             if r.readBit() {
                 let natts = Int(r.checkedCount(Int64(r.readBitShort())))
                 for _ in 0..<natts {
-                    _ = r.readHandle()
+                    block.attributeHandles.append(r.readHandle())
                     _ = r.readBitShort()
-                    _ = r.readVariableText()
+                    block.attributeValues.append(r.readVariableText())
                     if r.hasError { break }
                 }
             }
+            contents.append(DWGTableCellContentData(contentType: 4, block: block))
         default:
             break
         }
@@ -789,26 +927,41 @@ extension DWGEntityDecoders {
             _ = r.readBitShort() // unknown_short
             let horizontalDirection = r.read3BitDouble()
 
+            var breakData: DWGTableBreakData?
             if r.readBitLong() != 0 { // break data present
-                _ = r.readBitLong() // break_options
-                _ = r.readBitLong() // break_flow_direction
-                _ = r.readBitDouble() // break_spacing
-                _ = r.readBitLong()
-                _ = r.readBitLong()
+                var breaks = DWGTableBreakData()
+                breaks.options = r.readBitLong()
+                breaks.flowDirection = r.readBitLong()
+                breaks.spacing = r.readBitDouble()
+                breaks.unknown1 = r.readBitLong()
+                breaks.unknown2 = r.readBitLong()
                 let num = Int(r.checkedCount(Int64(r.readBitLong())))
                 for _ in 0..<num {
-                    _ = r.read3BitDouble()
-                    _ = r.readBitDouble()
-                    _ = r.readBitLong()
+                    let pos = r.read3BitDouble()
+                    let height = r.readBitDouble()
+                    let unknown = r.readBitLong()
+                    breaks.segments.append(DWGTableBreakSegment(
+                        position: pos, height: height, unknown: unknown))
                     if r.hasError { break }
                 }
+                breakData = breaks
             }
+            var breakRanges: [DWGTableBreakRange] = []
             let nranges = Int(r.checkedCount(Int64(r.readBitLong())))
             for _ in 0..<nranges {
-                _ = r.read3BitDouble()
-                _ = r.readBitLong()
-                _ = r.readBitLong()
+                let pos = r.read3BitDouble()
+                let startRow = r.readBitLong()
+                let endRow = r.readBitLong()
+                breakRanges.append(DWGTableBreakRange(
+                    position: pos, startRow: startRow, endRow: endRow))
                 if r.hasError { break }
+            }
+            if breakData != nil {
+                breakData?.ranges = breakRanges
+            } else if !breakRanges.isEmpty {
+                var breaks = DWGTableBreakData()
+                breaks.ranges = breakRanges
+                breakData = breaks
             }
 
             return DWGTableEntityData(
@@ -818,7 +971,10 @@ extension DWGEntityDecoders {
                 columns: content.columns,
                 rows: content.rows,
                 baseStyle: content.baseStyle,
-                mergedRanges: content.mergedRanges)
+                mergedRanges: content.mergedRanges,
+                breakData: breakData,
+                fieldHandles: content.fieldHandles,
+                hasLinkedData: content.fieldHandles.isEmpty == false)
         }
 
         // Pre-R2010 flat format.

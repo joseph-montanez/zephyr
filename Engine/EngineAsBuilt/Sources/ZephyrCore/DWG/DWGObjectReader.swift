@@ -12,10 +12,19 @@ import Foundation
 // Record framing: [MS size][R2010+: MC handle_bits][merged data][CRC16]
 // =========================================================================
 
+/// One extended-entity-data (EED) block: the APPID handle it is
+/// registered under plus its decoded string items (code 0). Other
+/// EED item codes are framing-skipped, not decoded.
+public struct DWGExtendedData: Sendable {
+    public var appHandle: UInt64
+    public var strings: [String]
+}
+
 public struct DWGObjectCommon: Sendable {
     public var typeCode: Int16
     public var handle: UInt64
     public var eedCount: Int
+    public var extendedData: [DWGExtendedData] = []
 }
 
 public struct DWGEntityCommon: Sendable {
@@ -291,18 +300,65 @@ public final class DWGObjectReader: @unchecked Sendable {
         }
         let handle = reader.main.readHandle()
         reader.setRefHandle(handle)
-        let eedCount = readExtendedDataRaw(reader).count
-        return DWGObjectCommon(typeCode: typeCode, handle: handle, eedCount: eedCount)
+        let extended = readExtendedDataRaw(reader)
+        var common = DWGObjectCommon(
+            typeCode: typeCode, handle: handle, eedCount: extended.count)
+        common.extendedData = extended
+        return common
     }
 
-    private func readExtendedDataRaw(_ reader: DWGMergedReader) -> [(UInt64, [UInt8])] {
-        var result: [(UInt64, [UInt8])] = []
+    private func readExtendedDataRaw(_ reader: DWGMergedReader) -> [DWGExtendedData] {
+        var result: [DWGExtendedData] = []
         while true {
             let size = reader.readBitShort()
             if size < 0 { reader.invalidate("Negative DWG extended-data length") }
             if size <= 0 { break }
             let appHandle = reader.main.readHandle()
-            result.append((appHandle, reader.readBytes(Int(size))))
+            let bytes = reader.readBytes(Int(size))
+            result.append(DWGExtendedData(
+                appHandle: appHandle,
+                strings: Self.decodeExtendedStrings(
+                    bytes: bytes, r2007Plus: r2007Plus)))
+        }
+        return result
+    }
+
+    /// Decode code-0 (string) EED items. Item layout verified
+    /// against ODA-generated AC1027/AC1018 records: RC code 0,
+    /// raw LE UInt16 character count, then the characters —
+    /// UTF-16LE for R2007+, single-byte with a leading codepage
+    /// byte (30 = ANSI_1252) before that. Unknown item codes
+    /// stop decoding (their payload sizes are not modeled);
+    /// framing already consumed the block, so the record stays
+    /// intact.
+    static func decodeExtendedStrings(bytes: [UInt8], r2007Plus: Bool) -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < bytes.count {
+            let code = bytes[index]
+            index += 1
+            guard code == 0, index + 2 <= bytes.count else { break }
+            let count = Int(bytes[index]) | Int(bytes[index + 1]) << 8
+            index += 2
+            if r2007Plus {
+                guard index + count * 2 <= bytes.count else { break }
+                var units: [UInt16] = []
+                units.reserveCapacity(count)
+                for offset in 0..<count {
+                    units.append(
+                        UInt16(bytes[index + offset * 2])
+                        | UInt16(bytes[index + offset * 2 + 1]) << 8)
+                }
+                index += count * 2
+                result.append(String(utf16CodeUnits: units, count: units.count))
+            } else {
+                // Codepage byte precedes the single-byte payload.
+                guard index + 1 + count <= bytes.count else { break }
+                index += 1
+                result.append(String(
+                    decoding: bytes[index..<index + count], as: UTF8.self))
+                index += count
+            }
         }
         return result
     }

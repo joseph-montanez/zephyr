@@ -93,18 +93,25 @@ final class DWGBackendTests: XCTestCase {
         }
     }
 
-    func testNativeRawDXFHelperThrowsNotImplemented() {
+    func testNativeRawDXFHelperMaterializesDXF() throws {
         let saved = savedBackend()
         defer { restoreBackend(saved) }
         DWGBackend.current = .native
-        let url = URL(fileURLWithPath: "/tmp/native-stub-probe.dwg")
-        XCTAssertThrowsError(
-            try DWGFileIO.withSyncDXF(fromDWG: url) { _ in 0 }
-        ) { error in
-            // Native decodes DWG directly, so raw-DXF materialization has no
-            // meaning there; callers must use the read-import entry points.
-            XCTAssertTrue(error is NativeDWGError, "got \(type(of: error)): \(error)")
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Tools/bench/golden/twolines-AC1021.dwg")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("missing fixture twolines-AC1021.dwg")
         }
+        // Materialization decodes natively and re-exports DXF; the
+        // result must be a real DXF that imports back.
+        let byteCount = try DWGFileIO.withSyncDXF(fromDWG: url) { tmp in
+            let imported = try DXFImporter.importDXFViews(filePath: tmp.path)
+            return imported.entities.count
+        }
+        XCTAssertEqual(byteCount, 2)
     }
 
     func testNativeVersionTiers() throws {

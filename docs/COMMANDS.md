@@ -178,6 +178,8 @@ At the side prompt, **Multiple (`M`)** offsets the same object repeatedly with e
 | ARRAYEDITSTATE | | Display whether array source editing is active |
 | ARRAYTYPE | | Set the default array type (`[0\|1\|2]`: rectangular, path, polar) |
 | EXPLODE | `X` | Break compound objects into component elements |
+| GROUP | `G` | Create a lightweight named or unnamed object group |
+| UNGROUP | | Disassociate objects from a group (`[Name\|All]`) |
 
 ## Clipboard (Copy/Paste)
 

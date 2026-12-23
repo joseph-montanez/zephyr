@@ -1368,6 +1368,45 @@ public struct DWGLayoutData: Sendable {
     public var name: String = ""
     public var tabOrder: Int16 = 0
     public var blockRecordHandle: UInt64 = 0
+    // AcDbPlotSettings prefix (field order mirrors the DXF codes in
+    // DXFReader.parseLayout; verified against ODA DXF exports).
+    public var pageSetupName: String = "" // 1
+    public var plotConfigName: String = "" // 2 (printer)
+    public var plotFlags: Int16 = 0 // 70
+    public var marginL: Double = 0 // 40
+    public var marginB: Double = 0 // 41
+    public var marginR: Double = 0 // 42
+    public var marginT: Double = 0 // 43
+    public var paperWidth: Double = 0 // 44
+    public var paperHeight: Double = 0 // 45
+    public var canonicalMediaName: String = "" // 4 (paper size name)
+    public var plotOriginX: Double = 0 // 46
+    public var plotOriginY: Double = 0 // 47
+    public var plotPaperUnits: Int16 = 0 // 72
+    public var plotRotation: Int16 = 0 // 73
+    public var plotType: Int16 = 5 // 74
+    public var windowMinX: Double = 0 // 48
+    public var windowMinY: Double = 0 // 49
+    public var windowMaxX: Double = 0 // 140
+    public var windowMaxY: Double = 0 // 141
+    public var plotViewName: String = "" // 6 (string form, R13-R2000 only)
+    public var customScaleNumerator: Double = 1 // 142
+    public var customScaleDenominator: Double = 1 // 143
+    public var styleSheet: String = "" // 7
+    public var standardScaleType: Int16 = 0 // 75
+    public var standardScaleFactor: Double = 1 // 147
+    public var paperImageOriginX: Double = 0 // 148
+    public var paperImageOriginY: Double = 0 // 149
+    public var shadePlotMode: Int16 = 0 // 76
+    public var shadePlotResolution: Int16 = 2 // 77
+    public var shadePlotCustomDPI: Int16 = 300 // 78
+    // AcDbLayout half.
+    public var layoutFlags: Int16 = 0 // 70 (post-marker)
+    public var insertionBase: Vector3 = .zero // 12,22,32
+    public var minimumLimits: Vector3 = .zero // 10,20
+    public var maximumLimits: Vector3 = Vector3(x: 12, y: 9, z: 0) // 11,21
+    public var lastViewportHandle: UInt64 = 0 // 331
+    public var viewportHandles: [UInt64] = [] // R2004+ viewport list
 }
 
 public struct DWGBlockHeaderData: Sendable {
@@ -1452,6 +1491,197 @@ public enum DWGTableDecoders {
             color: color, linetypeHandle: linetypeHandle)
     }
 
+    /// DIMSTYLE entry (type 45), decoded into the DXF-side entry
+    /// so DXFImporter.convertDimensionStyles applies unchanged.
+    /// Field order mirrors DWGObjectWriter.writeDimStyleEntry
+    /// (DXF group codes in comments).
+    public static func readDimStyle(
+        _ r: DWGMergedReader, r2007Plus: Bool, r2010Plus: Bool
+    ) -> DXFDimstyleEntry {
+        let e = DXFDimstyleEntry()
+        e.name = r.readVariableText()
+        _ = readXrefTableFlags(r, r2007Plus: r2007Plus)
+        e.dimpost = r.readVariableText() // 3
+        e.dimapost = r.readVariableText() // 4
+        e.dimscale = r.readBitDouble() // 40
+        e.dimasz = r.readBitDouble() // 41
+        e.dimexo = r.readBitDouble() // 42
+        e.dimdli = r.readBitDouble() // 43
+        e.dimexe = r.readBitDouble() // 44
+        e.dimrnd = r.readBitDouble() // 45
+        e.dimdle = r.readBitDouble() // 46
+        e.dimtp = r.readBitDouble() // 47
+        e.dimtm = r.readBitDouble() // 48
+        if r2007Plus {
+            e.dimfxl = r.readBitDouble() // 49
+            _ = r.readBitDouble() // DIMJOGANG (50)
+            _ = r.readBitShort() // DIMTFILL (69)
+            _ = r.readCmColor() // DIMTFILLCLR (70)
+        }
+        e.dimtol = r.readBit() ? 1 : 0 // 71
+        e.dimlim = r.readBit() ? 1 : 0 // 72
+        e.dimtih = r.readBit() ? 1 : 0 // 73
+        e.dimtoh = r.readBit() ? 1 : 0 // 74
+        e.dimse1 = r.readBit() ? 1 : 0 // 75
+        e.dimse2 = r.readBit() ? 1 : 0 // 76
+        e.dimtad = Int(r.readBitShort()) // 77
+        e.dimzin = Int(r.readBitShort()) // 78
+        e.dimazin = Int(r.readBitShort()) // 79
+        if r2007Plus { _ = r.readBitShort() } // DIMARCSYM
+        e.dimtxt = r.readBitDouble() // 140
+        e.dimcen = r.readBitDouble() // 141
+        e.dimtsz = r.readBitDouble() // 142
+        e.dimaltf = r.readBitDouble() // 143
+        e.dimlfac = r.readBitDouble() // 144
+        e.dimtvp = r.readBitDouble() // 145
+        e.dimtfac = r.readBitDouble() // 146
+        e.dimgap = r.readBitDouble() // 147
+        e.dimaltrnd = r.readBitDouble() // 148
+        e.dimalt = r.readBit() ? 1 : 0 // 170
+        e.dimaltd = Int(r.readBitShort()) // 171
+        e.dimtofl = r.readBit() ? 1 : 0 // 172
+        e.dimsah = r.readBit() ? 1 : 0 // 173
+        e.dimtix = r.readBit() ? 1 : 0 // 174
+        e.dimsoxd = r.readBit() ? 1 : 0 // 175
+        _ = r.readCmColor() // DIMCLRD (176)
+        _ = r.readCmColor() // DIMCLRE (177)
+        _ = r.readCmColor() // DIMCLRT (178)
+        e.dimadec = Int(r.readBitShort()) // 179
+        e.dimdec = Int(r.readBitShort()) // 271
+        e.dimtdec = Int(r.readBitShort()) // 272
+        e.dimaltu = Int(r.readBitShort()) // 273
+        e.dimalttd = Int(r.readBitShort()) // 274
+        e.dimaunit = Int(r.readBitShort()) // 275
+        e.dimfrac = Int(r.readBitShort()) // 276
+        e.dimlunit = Int(r.readBitShort()) // 277
+        e.dimdsep = Int(r.readBitShort()) // 278
+        e.dimtmove = Int(r.readBitShort()) // 279
+        e.dimjust = Int(r.readBitShort()) // 280
+        e.dimsd1 = r.readBit() ? 1 : 0 // 281
+        e.dimsd2 = r.readBit() ? 1 : 0 // 282
+        e.dimtolj = Int(r.readBitShort()) // 283
+        e.dimtzin = Int(r.readBitShort()) // 284
+        e.dimaltz = Int(r.readBitShort()) // 285
+        e.dimaltttz = Int(r.readBitShort()) // 286
+        e.dimupt = r.readBit() ? 1 : 0 // 288
+        e.dimatfit = Int(r.readBitShort()) // 289
+        if r2007Plus { e.dimfxlon = r.readBit() ? 1 : 0 } // 290
+        if r2010Plus {
+            _ = r.readBit() // DIMTXTDIRECTION
+            _ = r.readBitDouble() // DIMALTMZF
+            _ = r.readVariableText() // DIMALTMZS
+            _ = r.readBitDouble() // DIMMZF
+            _ = r.readVariableText() // DIMMZS
+        }
+        e.dimlwd = Int(r.readBitShort()) // 371
+        e.dimlwe = Int(r.readBitShort()) // 372
+        _ = r.readBit() // unknown
+        _ = r.readHandle() // xref
+        e.dimtxstyHandle = UInt32(clamping: r.readHandle()) // 340
+        e.dimldrblkHandle = UInt32(clamping: r.readHandle()) // 341
+        e.dimblkHandle = UInt32(clamping: r.readHandle()) // 342
+        e.dimblk1Handle = UInt32(clamping: r.readHandle()) // 343
+        e.dimblk2Handle = UInt32(clamping: r.readHandle()) // 344
+        if r2007Plus {
+            _ = r.readHandle() // DIMLTYPE (345)
+            _ = r.readHandle() // DIMLTEX1 (346)
+            _ = r.readHandle() // DIMLTEX2 (347)
+        }
+        return e
+    }
+
+    /// VIEWPORT entity (type 34), decoded into the DXF-side field
+    /// carrier (DXF group semantics: paper center/size in DXF Y-up
+    /// paper space, view center/target in DXF model space, twist
+    /// in degrees) so DXFImporter's SheetViewport pipeline applies
+    /// unchanged. Only sheet-assembly fields are retained; the
+    /// remaining UCS/shade/lighting tail is not consumed (records
+    /// are size-framed, so under-reading is safe).
+    public static func readViewport(
+        _ r: DWGMergedReader, r2000Plus: Bool, r2004Plus: Bool,
+        r2007Plus: Bool
+    ) -> DXFViewportEntity {
+        // Field order verified bit-exactly against ODA-generated
+        // AC1027/AC1018 fixtures (distinctive center/size/target/
+        // twist/height/frozen-handle/flags values round-tripped
+        // DXF->DWG->DXF). DWG stores no DXF 68/69: ODA renumbers
+        // IDs on DXF export, so status derives from flags bit
+        // 0x20000 ("turns the viewport off") and IDs are assigned
+        // by the builder in layout order (first = system ID 1).
+        let vp = DXFViewportEntity()
+        vp.basePoint = r.read3BitDouble() // 10,20,30 paper center
+        vp.psWidth = r.readBitDouble() // 40
+        vp.psHeight = r.readBitDouble() // 41
+        vp.viewTarget = r.read3BitDouble() // 17,27,37
+        _ = r.read3BitDouble() // view direction (16,26,36)
+        vp.twistAngle = r.readBitDouble() * 180.0 / .pi // 51 (DWG radians -> DXF degrees)
+        vp.viewHeight = r.readBitDouble() // 45
+        _ = r.readBitDouble() // perspective lens length (42)
+        _ = r.readBitDouble() // front clip Z (43)
+        _ = r.readBitDouble() // back clip Z (44)
+        _ = r.readBitDouble() // snap angle (50)
+        let viewCenter = r.read2RawDouble() // 12,22
+        vp.centerPX = viewCenter.x
+        vp.centerPY = viewCenter.y
+        _ = r.read2RawDouble() // snap base (13,23)
+        _ = r.read2RawDouble() // snap spacing (14,24)
+        _ = r.read2RawDouble() // grid spacing (15,25)
+        _ = r.readBitShort() // circle sides (72)
+        // R2007+ only (DXF code 61 in ODA/Zephyr emission order);
+        // AC1018 records go straight to the frozen-layer count
+        // (verified: pre-R2007 the next BL reads as the count and
+        // the flags BL follows immediately).
+        if r2007Plus { _ = r.readBitLong() }
+        // Frozen layers (331): count + handles.
+        let frozenCount = Int(r.checkedCount(Int64(r.readBitLong())))
+        for _ in 0..<frozenCount {
+            vp.frozenLayerHandles.append(UInt32(clamping: r.readHandle()))
+            if r.hasError { break }
+        }
+        vp.vpStatusFlags = Int(r.readBitLong()) // 90
+        // Remaining tail (style sheet, render mode, UCS, lighting,
+        // clip/background handles) is not consumed.
+        vp.vpStatus = (vp.vpStatusFlags & 0x20000) != 0 ? 0 : 2
+        vp.vpID = 0 // builder assigns (system = 1, then DXF normalization)
+        return vp
+    }
+
+    /// LTYPE entry (type 57): name + dash lengths. Complex dash
+    /// elements (shape/text) are consumed per the DWG spec dash
+    /// sub-record so the stream stays aligned; only the signed
+    /// dash lengths are retained (matching DXFReader's `path`).
+    public static func readLineType(
+        _ r: DWGMergedReader, r2007Plus: Bool
+    ) -> (name: String, path: [Double]) {
+        let name = r.readVariableText()
+        _ = readXrefTableFlags(r, r2007Plus: r2007Plus)
+        _ = r.readVariableText() // description (3)
+        _ = r.readBitDouble() // pattern length (40)
+        _ = r.readByte() // alignment (72)
+        let numDashes = Int(r.readByte()) // number of dashes (73)
+        var path: [Double] = []
+        for _ in 0..<min(numDashes, 256) {
+            // Segment layout (136-bit tail for zero segments,
+            // verified bit-exactly against ODA DXF dash values):
+            // BD length, BS complex code, 2RD offset, BD scale,
+            // BD rotation, BS shape number.
+            let length = r.readBitDouble() // dash length (49)
+            let code = r.readBitShort() // complex code (74)
+            _ = r.readRawDouble() // offset x (44)
+            _ = r.readRawDouble() // offset y (45)
+            _ = r.readBitDouble() // scale (46)
+            _ = r.readBitDouble() // rotation (50)
+            _ = r.readBitShort() // shape number (75)
+            if code & 4 != 0 { _ = r.readVariableText() } // text (9)
+            _ = r.readHandle() // segment style handle (340), always present
+            path.append(length)
+            if r.hasError { break }
+        }
+        if !r2007Plus { _ = r.readBytes(256) }
+        _ = r.readHandle() // xref handle
+        return (name, path)
+    }
+
     public static func readTextStyle(
         _ r: DWGMergedReader, r2007Plus: Bool
     ) -> DWGTextStyleData {
@@ -1492,40 +1722,73 @@ public enum DWGTableDecoders {
         return vport
     }
 
-    /// LAYOUT object (type 82), minimal fields for sheet views:
-    /// name, tab order, and the paper-space block record handle.
-    /// Plot-settings prefix is skipped field-by-field (port of
-    /// acadrust read_layout + read_plot_settings_data).
+    /// AcDbPlotSettings data shared by LAYOUT (type 82) and
+    /// standalone PLOTSETTINGS objects (named page setups),
+    /// retained field-by-field (port of acadrust
+    /// read_plot_settings_data, cross-checked against
+    /// DXFReader.parseLayout codes and ODA DXF exports).
+    public static func readPlotSettingsPrefix(
+        _ r: DWGMergedReader, r2004Plus: Bool, r2007Plus: Bool,
+        r13_15Only: Bool, into layout: inout DWGLayoutData
+    ) {
+        layout.pageSetupName = r.readVariableText() // 1
+        layout.plotConfigName = r.readVariableText() // 2 printer name
+        layout.plotFlags = r.readBitShort() // 70
+        layout.marginL = r.readBitDouble() // 40
+        layout.marginB = r.readBitDouble() // 41
+        layout.marginR = r.readBitDouble() // 42
+        layout.marginT = r.readBitDouble() // 43
+        layout.paperWidth = r.readBitDouble() // 44
+        layout.paperHeight = r.readBitDouble() // 45
+        layout.canonicalMediaName = r.readVariableText() // 4 paper size name
+        layout.plotOriginX = r.readBitDouble() // 46
+        layout.plotOriginY = r.readBitDouble() // 47
+        layout.plotPaperUnits = r.readBitShort() // 72
+        layout.plotRotation = r.readBitShort() // 73
+        layout.plotType = r.readBitShort() // 74
+        layout.windowMinX = r.readBitDouble() // 48
+        layout.windowMinY = r.readBitDouble() // 49
+        layout.windowMaxX = r.readBitDouble() // 140
+        layout.windowMaxY = r.readBitDouble() // 141
+        if r13_15Only { layout.plotViewName = r.readVariableText() } // 6
+        layout.customScaleNumerator = r.readBitDouble() // 142
+        layout.customScaleDenominator = r.readBitDouble() // 143
+        layout.styleSheet = r.readVariableText() // 7
+        layout.standardScaleType = r.readBitShort() // 75
+        layout.standardScaleFactor = r.readBitDouble() // 147
+        layout.paperImageOriginX = r.readBitDouble() // 148
+        layout.paperImageOriginY = r.readBitDouble() // 149
+        if r2004Plus {
+            layout.shadePlotMode = r.readBitShort() // 76
+            layout.shadePlotResolution = r.readBitShort() // 77
+            layout.shadePlotCustomDPI = r.readBitShort() // 78
+            _ = r.readHandle() // plot view
+        }
+        if r2007Plus { _ = r.readHandle() } // visual style
+    }
+
+    /// LAYOUT object (type 82): plot-settings prefix, then the
+    /// layout half (name, tab order, limits, block record and
+    /// viewport handles).
     public static func readLayout(
         _ r: DWGMergedReader, r2004Plus: Bool, r2007Plus: Bool,
         r13_15Only: Bool
     ) -> DWGLayoutData {
-        // Plot settings prefix.
-        _ = r.readVariableText() // page setup name
-        _ = r.readVariableText() // printer name
-        _ = r.readBitShort() // plot flags
-        for _ in 0..<6 { _ = r.readBitDouble() } // margins + paper size
-        _ = r.readVariableText() // paper size name
-        for _ in 0..<2 { _ = r.readBitDouble() } // origin
-        for _ in 0..<3 { _ = r.readBitShort() } // units/rotation/type
-        for _ in 0..<4 { _ = r.readBitDouble() } // window
-        if r13_15Only { _ = r.readVariableText() } // plot view name
-        for _ in 0..<2 { _ = r.readBitDouble() } // scale num/den
-        _ = r.readVariableText() // style sheet
-        _ = r.readBitShort() // scale type
-        for _ in 0..<3 { _ = r.readBitDouble() } // scale factor + paper image origin
-        if r2004Plus {
-            for _ in 0..<3 { _ = r.readBitShort() } // shade plot
-            _ = r.readHandle() // plot view
-        }
-        if r2007Plus { _ = r.readHandle() } // visual style
-
         var layout = DWGLayoutData()
+        readPlotSettingsPrefix(
+            r, r2004Plus: r2004Plus, r2007Plus: r2007Plus,
+            r13_15Only: r13_15Only, into: &layout)
+
         layout.name = r.readVariableText()
         layout.tabOrder = r.readBitShort()
-        _ = r.readBitShort() // flags
-        _ = r.read3BitDouble() // insertion base
-        for _ in 0..<4 { _ = r.readRawDouble() } // limits
+        layout.layoutFlags = r.readBitShort() // 70 post-marker
+        layout.insertionBase = r.read3BitDouble() // 12,22,32
+        let limitMinX = r.readRawDouble() // 10
+        let limitMinY = r.readRawDouble() // 20
+        let limitMaxX = r.readRawDouble() // 11
+        let limitMaxY = r.readRawDouble() // 21
+        layout.minimumLimits = Vector3(x: limitMinX, y: limitMinY, z: 0)
+        layout.maximumLimits = Vector3(x: limitMaxX, y: limitMaxY, z: 0)
         _ = r.read3BitDouble() // ucs origin
         _ = r.read3BitDouble() // x axis
         _ = r.read3BitDouble() // y axis
@@ -1536,11 +1799,13 @@ public enum DWGTableDecoders {
         let viewportCount = r2004Plus
             ? Int(r.checkedCount(Int64(r.readBitLong()))) : 0
         layout.blockRecordHandle = r.readHandle()
-        _ = r.readHandle() // viewport
+        layout.lastViewportHandle = r.readHandle() // 331
         _ = r.readHandle() // base ucs
         _ = r.readHandle() // named ucs
         if r2004Plus {
-            for _ in 0..<viewportCount { _ = r.readHandle() }
+            for _ in 0..<viewportCount {
+                layout.viewportHandles.append(r.readHandle())
+            }
         }
         return layout
     }

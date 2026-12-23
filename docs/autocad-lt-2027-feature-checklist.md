@@ -518,7 +518,7 @@ Appendices: A. Commands · B. System variables · C. Explicitly not in LT · D. 
 - [x] **Select Similar** — `SELECTSIMILAR`, settings for matching properties.
 - [ ] **Select by count** — `SELECTCOUNT` (adds matching count objects to selection).
 - [~] **Selection settings** — `PICKADD`, `PICKAUTO`, `PICKDRAG`, `PICKBOX`, selection preview.
-- [~] **Groups** — `GROUP`, `UNGROUP`, `GROUPEDIT`, named/unnamed groups, selectable toggle, legacy group manager `PKFSTGROUP`.
+- [~] **Groups** — `GROUP`, `UNGROUP` (pick/`Name`/`ALL`/`Accept`/`Next`, PICKSTYLE+selectable pick gating), named/unnamed groups, selectable toggle; still open: `GROUPEDIT`, legacy group manager `PKFSTGROUP`.
 - [~] **Grips** — grip display, colors/size, multifunctional grips, grip tips, dynamic grip menu, multiple copies, grip editing; polyline grip **Lengthen** `(2027.1)`.
 - [ ] **Selection filtering (pre-highlight filter)** — **not available in LT**.
 
